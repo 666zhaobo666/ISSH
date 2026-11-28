@@ -3,7 +3,7 @@ use std::collections::HashMap;
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 pub const METRICS_PROBE_CMD: &str = r#"
-echo "===HOST==="; hostname 2>/dev/null; ( . /etc/os-release 2>/dev/null; echo "${PRETTY_NAME:-${NAME:-Linux}}" ); cat /proc/uptime 2>/dev/null || echo "0 0"
+echo "===HOST==="; hostname 2>/dev/null; ( . /etc/os-release 2>/dev/null; echo "${PRETTY_NAME:-${NAME:-Linux}}" ); tz=$(readlink /etc/localtime 2>/dev/null | sed 's|.*/zoneinfo/||'); echo "${tz:-UTC}"; cat /proc/uptime 2>/dev/null || echo "0 0"
 echo "===CPU==="; head -n 1 /proc/stat 2>/dev/null; nproc 2>/dev/null || echo 1; cat /proc/loadavg 2>/dev/null || echo "0 0 0"
 echo "===MEM==="; grep -E '^(MemTotal|MemFree|MemAvailable|Buffers|Cached|SwapTotal|SwapFree):' /proc/meminfo 2>/dev/null
 echo "===NET==="; cat /proc/net/dev 2>/dev/null
@@ -64,6 +64,7 @@ pub struct SystemMetrics {
     pub timestamp: u64,
     pub hostname: String,
     pub os_name: String,
+    pub timezone: String,
     pub uptime_seconds: u64,
     pub cpu: CpuMetrics,
     pub memory: MemoryMetrics,
@@ -97,8 +98,9 @@ impl MetricsTracker {
         let host_lines = sections.get("HOST").map(|v| v.as_slice()).unwrap_or(&[]);
         let hostname = host_lines.first().copied().unwrap_or("unknown").to_string();
         let os_name = host_lines.get(1).copied().unwrap_or("Linux").to_string();
+        let timezone = host_lines.get(2).copied().unwrap_or("UTC").to_string();
         let uptime_seconds = host_lines
-            .get(2)
+            .get(3)
             .and_then(|l| l.split_whitespace().next())
             .and_then(|s| s.parse::<f64>().ok())
             .unwrap_or(0.0) as u64;
@@ -260,6 +262,7 @@ impl MetricsTracker {
             timestamp,
             hostname,
             os_name,
+            timezone,
             uptime_seconds,
             cpu: CpuMetrics {
                 usage_percent: (usage_percent * 10.0).round() / 10.0,

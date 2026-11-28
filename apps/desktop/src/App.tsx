@@ -38,7 +38,7 @@ import { SavedCommandsPane } from './components/SavedCommandsPane';
 import { ProcessManagerPane } from './components/ProcessManagerPane';
 import { FileManagerPane } from './components/FileManagerPane';
 import { HostsManagerPane } from './components/HostsManagerPane';
-import { inferOsType } from './components/HostBadges';
+import { inferCountryCode, inferCountryFromTimezone, inferOsType } from './components/HostBadges';
 import { AiSidebar } from './components/AiSidebar';
 import { useDeviceLayout } from './hooks/useDeviceLayout';
 import { MobileShell, type MobileNavTab } from './mobile/MobileShell';
@@ -901,6 +901,35 @@ export function App() {
                 prev.map((t) =>
                   t.host.id === targetId
                     ? { ...t, host: { ...t.host, osType: detectedOs } }
+                    : t
+                )
+              );
+            }
+          }
+
+          // Auto-detect and persist country flag from server timezone when not yet set
+          if (
+            data.timezone &&
+            activeTab?.host &&
+            !activeTab.host.countryCode &&
+            !inferCountryCode(activeTab.host)
+          ) {
+            const detectedCountry = inferCountryFromTimezone(data.timezone);
+            if (detectedCountry) {
+              const targetId = activeTab.host.id;
+              setHosts((prev) => {
+                const exists = prev.find((h) => h.id === targetId);
+                if (!exists || exists.countryCode) return prev;
+                const next = prev.map((h) =>
+                  h.id === targetId ? { ...h, countryCode: detectedCountry } : h
+                );
+                localStorage.setItem(HOSTS_STORAGE_KEY, JSON.stringify(next));
+                return next;
+              });
+              setTabs((prev) =>
+                prev.map((t) =>
+                  t.host.id === targetId
+                    ? { ...t, host: { ...t.host, countryCode: detectedCountry } }
                     : t
                 )
               );

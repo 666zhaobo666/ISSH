@@ -3,9 +3,10 @@ import { invoke } from '@tauri-apps/api/core';
 import { getCurrentWebview } from '@tauri-apps/api/webview';
 import { isTauriRuntime } from '../transport/runtime';
 import { FileKey2, KeyRound, Lock, Plus, Save, Upload, X } from 'lucide-react';
-import type { AuthMethod, HostConfig } from '@issh/core';
+import type { AuthMethod, HostConfig, SshKey } from '@issh/core';
 import { COUNTRY_OPTIONS, OS_OPTIONS } from './HostBadges';
 import { addSshKey, readSshKeys, useSshKeys } from '../keys/sshKeyStore';
+import { KeyPickerModal } from './KeyPickerModal';
 
 interface ConnectModalProps {
   open: boolean;
@@ -30,7 +31,9 @@ export function ConnectModal({
   const [host, setHost] = useState('');
   const [port, setPort] = useState('22');
   const [username, setUsername] = useState('root');
-  const [authType, setAuthType] = useState<'password' | 'privateKey' | 'managedKey'>('password');
+  const [authType, setAuthType] = useState<'password' | 'privateKey'>('password');
+  const [keySource, setKeySource] = useState<'manual' | 'managed'>('manual');
+  const [keyPickerOpen, setKeyPickerOpen] = useState(false);
   const [password, setPassword] = useState('');
   const [privateKey, setPrivateKey] = useState('');
   const [passphrase, setPassphrase] = useState('');
@@ -40,6 +43,7 @@ export function ConnectModal({
   const [draggingKey, setDraggingKey] = useState(false);
   const keyFileInputRef = useRef<HTMLInputElement>(null);
   const sshKeys = useSshKeys();
+  const selectedKey = sshKeys.find((k) => k.id === selectedKeyId);
 
   useEffect(() => {
     if (!open || authType !== 'privateKey' || !isTauriRuntime()) return;
@@ -95,18 +99,21 @@ export function ConnectModal({
       setUsername(editingHost.username);
       if (editingHost.auth.type === 'privateKey') {
         setAuthType('privateKey');
+        setKeySource('manual');
         setPrivateKey(editingHost.auth.privateKey);
         setPassphrase(editingHost.auth.passphrase ?? '');
         setPassword('');
         setSelectedKeyId('');
       } else if (editingHost.auth.type === 'managedKey') {
-        setAuthType('managedKey');
+        setAuthType('privateKey');
+        setKeySource('managed');
         setSelectedKeyId(editingHost.auth.keyId);
         setPassword('');
         setPrivateKey('');
         setPassphrase('');
       } else {
         setAuthType('password');
+        setKeySource('manual');
         setPassword(editingHost.auth.type === 'password' ? editingHost.auth.password : '');
         setPrivateKey('');
         setPassphrase('');
@@ -122,6 +129,7 @@ export function ConnectModal({
       setPort('22');
       setUsername('root');
       setAuthType('password');
+      setKeySource('manual');
       setPassword('');
       setPrivateKey('');
       setPassphrase('');
@@ -137,7 +145,7 @@ export function ConnectModal({
     const auth: AuthMethod =
       authType === 'password'
         ? { type: 'password', password }
-        : authType === 'managedKey'
+        : keySource === 'managed' && selectedKeyId
           ? { type: 'managedKey', keyId: selectedKeyId }
           : {
               type: 'privateKey',
@@ -187,11 +195,11 @@ export function ConnectModal({
 
   const doSave = (connectNow: boolean) => {
     if (!host.trim() || !username.trim()) return;
-    if (authType === 'managedKey' && !selectedKeyId) {
+    if (authType === 'privateKey' && keySource === 'managed' && !selectedKeyId) {
       setKeyError('请选择一个受管密钥');
       return;
     }
-    if (authType === 'privateKey') autoAddManualKey();
+    if (authType === 'privateKey' && keySource === 'manual') autoAddManualKey();
     onSaveHost(buildConfig(), connectNow);
     onClose();
   };
@@ -199,6 +207,13 @@ export function ConnectModal({
   const handleSubmit = (e: React.FormEvent) => {
     e.preventDefault();
     doSave(!editingHost);
+  };
+
+  const handleSelectKey = (key: SshKey) => {
+    setSelectedKeyId(key.id);
+    setKeySource('managed');
+    setKeyError(null);
+    setKeyPickerOpen(false);
   };
 
   return (
@@ -353,18 +368,6 @@ export function ConnectModal({
               <KeyRound className="h-3.5 w-3.5" />
               私钥认证
             </button>
-            <button
-              type="button"
-              onClick={() => setAuthType('managedKey')}
-              className={`flex flex-1 items-center justify-center gap-1.5 rounded-lg border py-1.5 transition ${
-                authType === 'managedKey'
-                  ? 'border-sky-500/50 bg-sky-500/15 text-sky-300'
-                  : 'border-white/10 bg-white/5 text-slate-400'
-              }`}
-            >
-              <FileKey2 className="h-3.5 w-3.5" />
-              受管密钥
-            </button>
           </div>
 
           {authType === 'password' ? (
@@ -378,116 +381,146 @@ export function ConnectModal({
                 className="w-full rounded-lg border border-white/10 bg-white/5 px-3 py-2 text-slate-200 outline-none focus:border-sky-500"
               />
             </div>
-          ) : authType === 'managedKey' ? (
-            <div className="space-y-2">
-              <label className="text-slate-400">选择受管密钥</label>
-              {sshKeys.length === 0 ? (
-                <div className="rounded-lg border border-dashed border-white/10 px-3 py-4 text-center text-[11px] text-slate-500">
-                  还没有受管密钥，请在「设置 → SSH 密钥管理」中生成或导入
-                </div>
-              ) : (
-                <select
-                  value={selectedKeyId}
-                  onChange={(e) => setSelectedKeyId(e.target.value)}
-                  className="w-full rounded-lg border border-white/10 bg-[#0b0f17] px-3 py-2 text-slate-200 outline-none focus:border-sky-500"
-                >
-                  <option value="">请选择密钥…</option>
-                  {sshKeys.map((k) => (
-                    <option key={k.id} value={k.id}>
-                      {k.name}
-                    </option>
-                  ))}
-                </select>
-              )}
-              {keyError && (
-                <div className="rounded bg-rose-500/15 px-2.5 py-1 text-[11px] text-rose-300">
-                  {keyError}
-                </div>
-              )}
-            </div>
           ) : (
             <div className="space-y-2">
-              <div className="flex items-center justify-between">
-                <label className="text-slate-400">
-                  私钥内容 / 密钥文件 (支持直接拖入文件)
-                </label>
+              <div className="flex gap-2">
                 <button
                   type="button"
-                  onClick={() => keyFileInputRef.current?.click()}
-                  className="flex items-center gap-1 rounded border border-white/10 bg-white/5 px-2 py-1 text-[11px] text-sky-300 transition hover:bg-white/10"
+                  onClick={() => {
+                    setKeySource('manual');
+                    keyFileInputRef.current?.click();
+                  }}
+                  className={`flex flex-1 items-center justify-center gap-1.5 rounded-lg border py-1.5 transition ${
+                    keySource === 'manual'
+                      ? 'border-sky-500/50 bg-sky-500/15 text-sky-300'
+                      : 'border-white/10 bg-white/5 text-slate-400'
+                  }`}
                 >
-                  <Upload className="h-3 w-3" />
+                  <Upload className="h-3.5 w-3.5" />
                   选择密钥文件
                 </button>
-                <input
-                  ref={keyFileInputRef}
-                  type="file"
-                  className="hidden"
-                  onChange={async (e) => {
-                    const f = e.target.files?.[0];
-                    if (!f) return;
-                    setKeyError(null);
-                    try {
+                <button
+                  type="button"
+                  onClick={() => {
+                    setKeySource('managed');
+                    setKeyPickerOpen(true);
+                  }}
+                  className={`flex flex-1 items-center justify-center gap-1.5 rounded-lg border py-1.5 transition ${
+                    keySource === 'managed'
+                      ? 'border-sky-500/50 bg-sky-500/15 text-sky-300'
+                      : 'border-white/10 bg-white/5 text-slate-400'
+                  }`}
+                >
+                  <FileKey2 className="h-3.5 w-3.5" />
+                  选择已有密钥
+                </button>
+              </div>
+
+              <input
+                ref={keyFileInputRef}
+                type="file"
+                className="hidden"
+                onChange={async (e) => {
+                  const f = e.target.files?.[0];
+                  if (!f) return;
+                  setKeyError(null);
+                  try {
+                    const txt = await f.text();
+                    setPrivateKey(txt.trim());
+                    setKeyFileName(f.name);
+                    setKeySource('manual');
+                  } catch (err) {
+                    setKeyError(err instanceof Error ? err.message : String(err));
+                  }
+                  e.target.value = '';
+                }}
+              />
+
+              {keySource === 'managed' ? (
+                selectedKey ? (
+                  <div className="flex items-center gap-2.5 rounded-lg border border-sky-500/30 bg-sky-500/10 px-3 py-2.5">
+                    <FileKey2 className="h-4 w-4 shrink-0 text-sky-400" />
+                    <div className="min-w-0 flex-1">
+                      <div className="truncate text-sm text-slate-200">{selectedKey.name}</div>
+                      <div className="truncate font-mono text-[11px] text-slate-500">
+                        {selectedKey.publicKey
+                          ? selectedKey.publicKey.split(' ')[0]
+                          : 'OpenSSH 私钥'}
+                        {selectedKey.passphrase ? ' · 有密码' : ''}
+                      </div>
+                    </div>
+                    <button
+                      type="button"
+                      onClick={() => setKeyPickerOpen(true)}
+                      className="shrink-0 rounded border border-white/10 px-2 py-1 text-[11px] text-sky-300 transition hover:bg-white/10"
+                    >
+                      更换
+                    </button>
+                  </div>
+                ) : (
+                  <button
+                    type="button"
+                    onClick={() => setKeyPickerOpen(true)}
+                    className="flex w-full items-center justify-center gap-2 rounded-lg border border-dashed border-white/15 px-3 py-3.5 text-xs text-slate-400 transition hover:border-sky-500/50 hover:text-sky-300"
+                  >
+                    <FileKey2 className="h-3.5 w-3.5" />
+                    选择一个受管密钥
+                  </button>
+                )
+              ) : (
+                <>
+                  {keyFileName && (
+                    <div className="flex items-center gap-1.5 rounded bg-emerald-500/15 px-2.5 py-1 text-[11px] text-emerald-300">
+                      <FileKey2 className="h-3.5 w-3.5 shrink-0" />
+                      <span className="truncate">已加载密钥文件：{keyFileName}</span>
+                    </div>
+                  )}
+
+                  <textarea
+                    rows={3}
+                    value={privateKey}
+                    onChange={(e) => {
+                      setPrivateKey(e.target.value);
+                      setKeyFileName(null);
+                    }}
+                    onDragOver={(e) => {
+                      e.preventDefault();
+                      setDraggingKey(true);
+                    }}
+                    onDragLeave={() => setDraggingKey(false)}
+                    onDrop={async (e) => {
+                      e.preventDefault();
+                      setDraggingKey(false);
+                      const f = e.dataTransfer.files?.[0];
+                      if (!f) return;
                       const txt = await f.text();
                       setPrivateKey(txt.trim());
                       setKeyFileName(f.name);
-                    } catch (err) {
-                      setKeyError(err instanceof Error ? err.message : String(err));
-                    }
-                    e.target.value = '';
-                  }}
-                />
-              </div>
-
-              {keyFileName && (
-                <div className="flex items-center gap-1.5 rounded bg-emerald-500/15 px-2.5 py-1 text-[11px] text-emerald-300">
-                  <FileKey2 className="h-3.5 w-3.5 shrink-0" />
-                  <span className="truncate">已加载密钥文件：{keyFileName}</span>
-                </div>
+                    }}
+                    placeholder="粘贴 -----BEGIN OPENSSH PRIVATE KEY----- 或直接将密钥文件拖到这里"
+                    className={`max-h-48 min-h-[72px] w-full resize-y rounded-lg border bg-white/5 px-3 py-2 font-mono text-[11px] text-slate-200 outline-none transition focus:border-sky-500 ${
+                      draggingKey
+                        ? 'border-sky-400 ring-2 ring-sky-400/40'
+                        : 'border-white/10'
+                    }`}
+                  />
+                  <div>
+                    <label className="mb-1 block text-slate-400">私钥密码 (可选)</label>
+                    <input
+                      type="password"
+                      value={passphrase}
+                      onChange={(e) => setPassphrase(e.target.value)}
+                      className="w-full rounded-lg border border-white/10 bg-white/5 px-3 py-2 text-slate-200 outline-none focus:border-sky-500"
+                    />
+                  </div>
+                </>
               )}
+
               {keyError && (
                 <div className="rounded bg-rose-500/15 px-2.5 py-1 text-[11px] text-rose-300">
                   {keyError}
                 </div>
               )}
-
-              <textarea
-                rows={3}
-                value={privateKey}
-                onChange={(e) => {
-                  setPrivateKey(e.target.value);
-                  setKeyFileName(null);
-                }}
-                onDragOver={(e) => {
-                  e.preventDefault();
-                  setDraggingKey(true);
-                }}
-                onDragLeave={() => setDraggingKey(false)}
-                onDrop={async (e) => {
-                  e.preventDefault();
-                  setDraggingKey(false);
-                  const f = e.dataTransfer.files?.[0];
-                  if (!f) return;
-                  const txt = await f.text();
-                  setPrivateKey(txt.trim());
-                  setKeyFileName(f.name);
-                }}
-                placeholder="粘贴 -----BEGIN OPENSSH PRIVATE KEY----- 或直接将密钥文件拖到这里"
-                className={`max-h-48 min-h-[72px] w-full resize-y rounded-lg border bg-white/5 px-3 py-2 font-mono text-[11px] text-slate-200 outline-none transition focus:border-sky-500 ${
-                  draggingKey
-                    ? 'border-sky-400 ring-2 ring-sky-400/40'
-                    : 'border-white/10'
-                }`}
-              />
-              <div>
-                <label className="mb-1 block text-slate-400">私钥密码 (可选)</label>
-                <input
-                  type="password"
-                  value={passphrase}
-                  onChange={(e) => setPassphrase(e.target.value)}
-                  className="w-full rounded-lg border border-white/10 bg-white/5 px-3 py-2 text-slate-200 outline-none focus:border-sky-500"
-                />
-              </div>
             </div>
           )}
         </div>
@@ -517,6 +550,14 @@ export function ConnectModal({
           </button>
         </div>
       </form>
+
+      {keyPickerOpen && (
+        <KeyPickerModal
+          keys={sshKeys}
+          onSelect={handleSelectKey}
+          onClose={() => setKeyPickerOpen(false)}
+        />
+      )}
     </div>
   );
 }

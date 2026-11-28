@@ -42,6 +42,25 @@ export function inferOsType(osName?: string): string | undefined {
   return 'linux';
 }
 
+export function inferCountryFromTimezone(tz?: string): string | undefined {
+  if (!tz) return undefined;
+  const t = tz.toLowerCase();
+  if (t.startsWith('asia/shanghai') || t.startsWith('asia/chongqing') || t.startsWith('asia/harbin') || t.startsWith('asia/urumqi')) return 'CN';
+  if (t.startsWith('asia/hong_kong') || t.startsWith('asia/macau')) return 'HK';
+  if (t.startsWith('asia/taipei')) return 'TW';
+  if (t.startsWith('asia/tokyo')) return 'JP';
+  if (t.startsWith('asia/seoul')) return 'KR';
+  if (t.startsWith('asia/singapore')) return 'SG';
+  if (t.startsWith('america/los_angeles') || t.startsWith('america/new_york') || t.startsWith('america/chicago') || t.startsWith('america/denver') || t.startsWith('america/anchorage') || t.startsWith('america/honolulu')) return 'US';
+  if (t.startsWith('europe/london')) return 'GB';
+  if (t.startsWith('europe/berlin')) return 'DE';
+  if (t.startsWith('europe/paris')) return 'FR';
+  if (t.startsWith('europe/amsterdam')) return 'NL';
+  if (t.startsWith('america/toronto') || t.startsWith('america/vancouver')) return 'CA';
+  if (t.startsWith('australia/sydney') || t.startsWith('australia/melbourne') || t.startsWith('australia/perth')) return 'AU';
+  return undefined;
+}
+
 export function inferCountryCode(host: Pick<HostConfig, 'name' | 'countryCode' | 'tags'>): string {
   if (host.countryCode) return host.countryCode.toUpperCase();
   const hay = `${host.name} ${(host.tags ?? []).join(' ')}`.toUpperCase();

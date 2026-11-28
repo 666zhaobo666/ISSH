@@ -1,4 +1,5 @@
 import { useEffect, useRef, useState } from 'react';
+import { createPortal } from 'react-dom';
 import { invoke } from '@tauri-apps/api/core';
 import { Terminal, type ITheme } from '@xterm/xterm';
 import { FitAddon } from '@xterm/addon-fit';
@@ -51,8 +52,10 @@ export function TerminalPane({
   const [ctxMenu, setCtxMenu] = useState<{ x: number; y: number } | null>(null);
   const [copiedToast, setCopiedToast] = useState(false);
   const toastTimerRef = useRef<number | null>(null);
-  const [selectMode, setSelectMode] = useState(false);
-  const selectModeRef = useRef(false);
+  const [textSelectMode, setTextSelectMode] = useState(false);
+  const textSelectModeRef = useRef(false);
+  const [terminalText, setTerminalText] = useState('');
+  const textSelectRef = useRef<HTMLTextAreaElement>(null);
   const longPressTimerRef = useRef<number | null>(null);
   const lineBufferRef = useRef<string[]>([]);
   const ctxDecoderRef = useRef(new TextDecoder('utf-8', { fatal: false }));
@@ -84,6 +87,29 @@ export function TerminalPane({
     if (toastTimerRef.current) window.clearTimeout(toastTimerRef.current);
     toastTimerRef.current = window.setTimeout(() => setCopiedToast(false), 1200);
   };
+
+  const closeTextSelect = () => {
+    textSelectModeRef.current = false;
+    setTextSelectMode(false);
+  };
+
+  const handleCopySelection = () => {
+    const ta = textSelectRef.current;
+    const selected = ta ? ta.value.substring(ta.selectionStart, ta.selectionEnd) : '';
+    void navigator.clipboard.writeText(selected || terminalText);
+    closeTextSelect();
+    triggerCopiedToast();
+  };
+
+  // When the text-select overlay opens, focus and pre-select all text so the
+  // native selection handles appear immediately (drag to refine).
+  useEffect(() => {
+    if (textSelectMode && textSelectRef.current) {
+      const ta = textSelectRef.current;
+      ta.focus();
+      ta.setSelectionRange(0, ta.value.length);
+    }
+  }, [textSelectMode]);
 
   useEffect(() => {
     const container = containerRef.current;
@@ -182,13 +208,19 @@ export function TerminalPane({
     let lastTapX = 0;
     let lastTapY = 0;
 
-    const enterSelectMode = () => {
-      selectModeRef.current = true;
-      setSelectMode(true);
-    };
-    const exitSelectMode = () => {
-      selectModeRef.current = false;
-      setSelectMode(false);
+    const openTextSelect = () => {
+      const term = termRef.current;
+      if (term) {
+        const buffer = term.buffer.active;
+        const lines: string[] = [];
+        for (let i = 0; i < buffer.length; i++) {
+          const line = buffer.getLine(i);
+          lines.push(line ? line.translateToString(true) : '');
+        }
+        setTerminalText(lines.join('\n'));
+      }
+      textSelectModeRef.current = true;
+      setTextSelectMode(true);
     };
     const clearLongPress = () => {
       if (longPressTimerRef.current) {
@@ -198,8 +230,8 @@ export function TerminalPane({
     };
 
     const onTouchStart = (e: TouchEvent) => {
-      // In selection mode, do not intercept touches — let native (mouse) selection work
-      if (selectModeRef.current) {
+      // Text-select overlay open: ignore terminal touches
+      if (textSelectModeRef.current) {
         touchMode = 'none';
         return;
       }
@@ -213,7 +245,7 @@ export function TerminalPane({
         clearLongPress();
         longPressTimerRef.current = window.setTimeout(() => {
           if (touchMode === 'single' && totalMoved < 12) {
-            enterSelectMode();
+            openTextSelect();
           }
         }, 500);
       } else if (e.touches.length === 2) {
@@ -226,8 +258,8 @@ export function TerminalPane({
     };
 
     const onTouchMove = (e: TouchEvent) => {
-      // Selection mode: pass through so the browser synthesizes mouse events for xterm drag-select
-      if (selectModeRef.current) return;
+      // Text-select overlay open: ignore
+      if (textSelectModeRef.current) return;
       const sid = sessionIdRef.current;
       if (touchMode === 'history' && e.touches.length === 2) {
         // 2-finger vertical swipe: Up/Down arrow command history switching
@@ -289,12 +321,8 @@ export function TerminalPane({
 
     const onTouchEnd = (e: TouchEvent) => {
       clearLongPress();
-      if (selectModeRef.current) {
-        // End of a drag-select: xterm's mouseup handler already auto-copies the selection
-        exitSelectMode();
-        if (e.touches.length === 0) {
-          touchMode = 'none';
-        }
+      if (textSelectModeRef.current) {
+        touchMode = 'none';
         return;
       }
       if (touchMode === 'single' && totalMoved < 16 && e.changedTouches.length === 1) {
@@ -456,11 +484,44 @@ export function TerminalPane({
           ✓ 已复制到剪贴板
         </div>
       )}
-      {selectMode && (
-        <div className="pointer-events-none absolute left-1/2 top-3 z-40 -translate-x-1/2 rounded-md border border-sky-500/30 bg-sky-500/20 px-3 py-1 text-[11px] font-medium text-sky-300 shadow-lg backdrop-blur-sm">
-          选择模式 · 拖动选择 · 松手复制
-        </div>
-      )}
+      {textSelectMode &&
+        createPortal(
+          <div className="fixed inset-0 z-[100] flex flex-col bg-[#0b0f17]">
+            <div className="flex items-center justify-between gap-2 border-b border-white/10 px-3 py-2">
+              <span className="truncate text-xs text-slate-400">
+                选择文本 · 拖动选择 · 点「复制」
+              </span>
+              <div className="flex shrink-0 items-center gap-2">
+                <button
+                  type="button"
+                  onClick={handleCopySelection}
+                  className="rounded-md bg-sky-500 px-3.5 py-1.5 text-xs font-medium text-white transition hover:bg-sky-400 active:scale-95"
+                >
+                  复制
+                </button>
+                <button
+                  type="button"
+                  onClick={closeTextSelect}
+                  className="rounded-md border border-white/10 px-3 py-1.5 text-xs text-slate-300 transition hover:bg-white/10"
+                >
+                  关闭
+                </button>
+              </div>
+            </div>
+            <textarea
+              ref={textSelectRef}
+              readOnly
+              defaultValue={terminalText}
+              inputMode="none"
+              spellCheck={false}
+              autoCapitalize="off"
+              autoCorrect="off"
+              className="w-full flex-1 resize-none bg-transparent px-3 py-2 font-mono text-[12px] leading-relaxed text-slate-200 outline-none"
+              style={{ touchAction: 'auto', WebkitUserSelect: 'text', userSelect: 'text' }}
+            />
+          </div>,
+          document.body
+        )}
       {(status === 'disconnected' || status === 'error') && onReconnect && (
         <div className="absolute inset-0 z-30 flex flex-col items-center justify-center gap-3 bg-black/40 backdrop-blur-[1px]">
           <p className="max-w-[80%] text-center text-sm text-slate-300">
