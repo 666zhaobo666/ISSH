@@ -18,6 +18,7 @@ pub enum AuthMethodInput {
         password: String,
     },
     PrivateKey {
+        #[serde(rename = "privateKey")]
         private_key: String,
         passphrase: Option<String>,
     },

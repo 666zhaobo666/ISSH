@@ -519,14 +519,9 @@ export function FileManagerPane({
   const handleDownload = async (entry: SftpEntry) => {
     if (!sessionId || entry.type === 'directory') return;
     try {
-      const res = await transport.sftpRead(sessionId, entry.path);
-      const blob = new Blob([res.bytes.buffer as ArrayBuffer]);
-      const url = URL.createObjectURL(blob);
-      const a = document.createElement('a');
-      a.href = url;
-      a.download = entry.name;
-      a.click();
-      URL.revokeObjectURL(url);
+      const result = await transport.sftpDownload(sessionId, entry.path, entry.name);
+      const isPath = result.includes('/') || result.includes('\\');
+      showSyncToast('ok', isPath ? `已保存到: ${result}` : `已开始下载: ${entry.name}`);
     } catch (err) {
       setError(err instanceof Error ? err.message : String(err));
     }

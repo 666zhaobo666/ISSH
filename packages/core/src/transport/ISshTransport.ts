@@ -47,6 +47,8 @@ export interface ISshTransport {
   /** SFTP operations */
   sftpList(sessionId: string, remotePath: string): Promise<SftpEntry[]>;
   sftpRead(sessionId: string, remotePath: string): Promise<SftpReadResult>;
+  /** Download a remote file to the local device (Downloads folder / browser download) and return the local path or name */
+  sftpDownload(sessionId: string, remotePath: string, fileName: string): Promise<string>;
   sftpWrite(
     sessionId: string,
     remotePath: string,

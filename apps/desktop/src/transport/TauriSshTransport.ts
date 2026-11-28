@@ -243,6 +243,10 @@ export class TauriSshTransport implements ISshTransport {
     };
   }
 
+  async sftpDownload(sessionId: string, remotePath: string, _fileName: string): Promise<string> {
+    return await invoke<string>('sftp_download_to_local', { sessionId, remotePath });
+  }
+
   async sftpWrite(
     sessionId: string,
     remotePath: string,

@@ -49,6 +49,9 @@ export function TerminalPane({
   const [ctxMenu, setCtxMenu] = useState<{ x: number; y: number } | null>(null);
   const [copiedToast, setCopiedToast] = useState(false);
   const toastTimerRef = useRef<number | null>(null);
+  const [selectMode, setSelectMode] = useState(false);
+  const selectModeRef = useRef(false);
+  const longPressTimerRef = useRef<number | null>(null);
   const lineBufferRef = useRef<string[]>([]);
   const ctxDecoderRef = useRef(new TextDecoder('utf-8', { fatal: false }));
   sessionIdRef.current = sessionId;
@@ -177,7 +180,27 @@ export function TerminalPane({
     let lastTapX = 0;
     let lastTapY = 0;
 
+    const enterSelectMode = () => {
+      selectModeRef.current = true;
+      setSelectMode(true);
+    };
+    const exitSelectMode = () => {
+      selectModeRef.current = false;
+      setSelectMode(false);
+    };
+    const clearLongPress = () => {
+      if (longPressTimerRef.current) {
+        window.clearTimeout(longPressTimerRef.current);
+        longPressTimerRef.current = null;
+      }
+    };
+
     const onTouchStart = (e: TouchEvent) => {
+      // In selection mode, do not intercept touches — let native (mouse) selection work
+      if (selectModeRef.current) {
+        touchMode = 'none';
+        return;
+      }
       if (e.touches.length === 1) {
         touchMode = 'single';
         lastX = e.touches[0].clientX;
@@ -185,6 +208,12 @@ export function TerminalPane({
         accumX = 0;
         accumY = 0;
         totalMoved = 0;
+        clearLongPress();
+        longPressTimerRef.current = window.setTimeout(() => {
+          if (touchMode === 'single' && totalMoved < 12) {
+            enterSelectMode();
+          }
+        }, 500);
       } else if (e.touches.length === 2) {
         touchMode = 'history';
         lastY = (e.touches[0].clientY + e.touches[1].clientY) / 2;
@@ -195,6 +224,8 @@ export function TerminalPane({
     };
 
     const onTouchMove = (e: TouchEvent) => {
+      // Selection mode: pass through so the browser synthesizes mouse events for xterm drag-select
+      if (selectModeRef.current) return;
       const sid = sessionIdRef.current;
       if (touchMode === 'history' && e.touches.length === 2) {
         // 2-finger vertical swipe: Up/Down arrow command history switching
@@ -223,6 +254,7 @@ export function TerminalPane({
         lastX = curX;
         lastY = curY;
         totalMoved += Math.abs(dx) + Math.abs(dy);
+        if (totalMoved >= 12) clearLongPress();
         accumX += dx;
         accumY += dy;
 
@@ -254,6 +286,15 @@ export function TerminalPane({
     };
 
     const onTouchEnd = (e: TouchEvent) => {
+      clearLongPress();
+      if (selectModeRef.current) {
+        // End of a drag-select: xterm's mouseup handler already auto-copies the selection
+        exitSelectMode();
+        if (e.touches.length === 0) {
+          touchMode = 'none';
+        }
+        return;
+      }
       if (touchMode === 'single' && totalMoved < 16 && e.changedTouches.length === 1) {
         const now = Date.now();
         const tx = e.changedTouches[0].clientX;
@@ -286,6 +327,7 @@ export function TerminalPane({
     fitRef.current = fitAddon;
 
     return () => {
+      clearLongPress();
       container.removeEventListener('mouseup', onMouseUp);
       container.removeEventListener('touchstart', onTouchStart);
       container.removeEventListener('touchmove', onTouchMove);
@@ -401,7 +443,7 @@ export function TerminalPane({
         e.stopPropagation();
         setCtxMenu({ x: e.clientX, y: e.clientY });
       }}
-      style={{ backgroundColor: theme.background ?? '#090d14' }}
+      style={{ backgroundColor: theme.background ?? '#090d14', touchAction: 'none' }}
       className={`relative h-full w-full overflow-hidden px-2 py-1.5 ${
         active ? 'block' : 'hidden'
       }`}
@@ -410,6 +452,11 @@ export function TerminalPane({
       {copiedToast && (
         <div className="pointer-events-none absolute right-4 top-3 z-40 rounded-md border border-emerald-500/30 bg-emerald-500/20 px-2.5 py-1 text-[11px] font-medium text-emerald-300 shadow-lg backdrop-blur-sm">
           ✓ 已复制到剪贴板
+        </div>
+      )}
+      {selectMode && (
+        <div className="pointer-events-none absolute left-1/2 top-3 z-40 -translate-x-1/2 rounded-md border border-sky-500/30 bg-sky-500/20 px-3 py-1 text-[11px] font-medium text-sky-300 shadow-lg backdrop-blur-sm">
+          选择模式 · 拖动选择 · 松手复制
         </div>
       )}
       {ctxMenu && (

@@ -45,6 +45,7 @@ export function MobileFileManager({
   const [entries, setEntries] = useState<SftpEntry[]>([]);
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  const [notice, setNotice] = useState<string | null>(null);
   const [followTerminal, setFollowTerminal] = useState(true);
   const [sheetEntry, setSheetEntry] = useState<SftpEntry | null>(null);
   const [editorFile, setEditorFile] = useState<SftpReadResult | null>(null);
@@ -116,19 +117,13 @@ export function MobileFileManager({
   };
 
   const handleDownload = async (entry: SftpEntry) => {
-    if (!sessionId) return;
+    if (!sessionId || entry.type === 'directory') return;
     setLoading(true);
+    setNotice(null);
     try {
-      const file = await transport.sftpRead(sessionId, entry.path);
-      const copy = new Uint8Array(file.bytes.length);
-      copy.set(file.bytes);
-      const blob = new Blob([copy], { type: 'application/octet-stream' });
-      const url = URL.createObjectURL(blob);
-      const a = document.createElement('a');
-      a.href = url;
-      a.download = entry.name;
-      a.click();
-      URL.revokeObjectURL(url);
+      const result = await transport.sftpDownload(sessionId, entry.path, entry.name);
+      const isPath = result.includes('/') || result.includes('\\');
+      setNotice(isPath ? `已保存到: ${result}` : `已开始下载: ${entry.name}`);
     } catch (err) {
       setError(err instanceof Error ? err.message : String(err));
     } finally {
@@ -316,6 +311,12 @@ export function MobileFileManager({
       {error && (
         <div className="border-b border-rose-500/25 bg-rose-500/10 px-4 py-2 text-xs text-rose-300">
           {error}
+        </div>
+      )}
+
+      {notice && !error && (
+        <div className="border-b border-emerald-500/25 bg-emerald-500/10 px-4 py-2 text-xs text-emerald-300">
+          {notice}
         </div>
       )}
 

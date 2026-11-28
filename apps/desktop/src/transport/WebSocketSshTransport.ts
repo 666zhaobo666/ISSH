@@ -301,6 +301,23 @@ export class WebSocketSshTransport implements ISshTransport {
     };
   }
 
+  async sftpDownload(sessionId: string, remotePath: string, fileName: string): Promise<string> {
+    const res = await this.sftpRead(sessionId, remotePath);
+    const copy = new Uint8Array(res.bytes.length);
+    copy.set(res.bytes);
+    const blob = new Blob([copy], { type: 'application/octet-stream' });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement('a');
+    a.href = url;
+    a.download = fileName;
+    a.rel = 'noopener';
+    document.body.appendChild(a);
+    a.click();
+    a.remove();
+    window.setTimeout(() => URL.revokeObjectURL(url), 1000);
+    return fileName;
+  }
+
   async sftpWrite(
     sessionId: string,
     remotePath: string,

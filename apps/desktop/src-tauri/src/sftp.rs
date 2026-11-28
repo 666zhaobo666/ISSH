@@ -266,6 +266,45 @@ pub async fn sftp_upload_local_file(
 }
 
 #[tauri::command]
+pub async fn sftp_download_to_local(
+    app: AppHandle,
+    state: State<'_, SshManager>,
+    session_id: String,
+    remote_path: String,
+) -> Result<String, String> {
+    let session = state.get_session(&session_id).await?;
+    let sftp = session.get_sftp().await?;
+
+    let file_name = remote_path
+        .rsplit('/')
+        .next()
+        .filter(|s| !s.is_empty())
+        .unwrap_or("remote_file")
+        .to_string();
+
+    let bytes = sftp
+        .read(&remote_path)
+        .await
+        .map_err(|e| format!("SFTP 读取失败: {e}"))?;
+
+    let download_dir = app
+        .path()
+        .download_dir()
+        .map_err(|e| format!("无法获取下载目录: {e}"))?;
+
+    tokio::fs::create_dir_all(&download_dir)
+        .await
+        .map_err(|e| format!("创建下载目录失败: {e}"))?;
+
+    let local_path = download_dir.join(&file_name);
+    tokio::fs::write(&local_path, &bytes)
+        .await
+        .map_err(|e| format!("写入下载目录失败: {e}"))?;
+
+    Ok(local_path.to_string_lossy().to_string())
+}
+
+#[tauri::command]
 pub async fn sftp_rename(
     state: State<'_, SshManager>,
     session_id: String,

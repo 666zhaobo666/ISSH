@@ -140,6 +140,7 @@ pub fn run() {
             sftp::sftp_realpath,
             sftp::sftp_list,
             sftp::sftp_read,
+            sftp::sftp_download_to_local,
             sftp::sftp_write,
             sftp::sftp_mkdir,
             sftp::sftp_remove,
