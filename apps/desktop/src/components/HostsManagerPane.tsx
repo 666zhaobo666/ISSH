@@ -221,6 +221,10 @@ export function HostsManagerPane({
                       <>
                         <Lock className="h-3 w-3 shrink-0" /> 密码
                       </>
+                    ) : h.auth.type === 'managedKey' ? (
+                      <>
+                        <KeyRound className="h-3 w-3 shrink-0" /> 受管密钥
+                      </>
                     ) : (
                       <>
                         <KeyRound className="h-3 w-3 shrink-0" /> 私钥

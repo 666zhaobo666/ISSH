@@ -96,6 +96,7 @@ import {
   saveAiSettings,
   type AiSettingsState,
 } from './ai/settingsStore';
+import { resolveHostForConnect } from './keys/sshKeyStore';
 import {
   TERMINAL_THEMES,
   getTerminalThemeById,
@@ -779,7 +780,8 @@ export function App() {
     setMetrics(null);
 
     try {
-      const sessionId = await appTransport.connect(host, ptySize);
+      const resolvedHost = resolveHostForConnect(host);
+      const sessionId = await appTransport.connect(resolvedHost, ptySize);
       setTabs((prev) =>
         prev.map((t) =>
           t.tabId === tabId ? { ...t, sessionId, status: 'connected' } : t

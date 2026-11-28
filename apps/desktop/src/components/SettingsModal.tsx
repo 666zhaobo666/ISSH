@@ -11,6 +11,7 @@ import {
   Download,
   Eye,
   Info,
+  KeyRound,
   Palette,
   Plus,
   RefreshCw,
@@ -53,12 +54,14 @@ import {
 } from '../utils/appVersion';
 import { isTauriRuntime } from '../transport/runtime';
 import { useDeviceLayout } from '../hooks/useDeviceLayout';
+import { SshKeyManager } from './SshKeyManager';
 
 export type SettingsTab =
   | 'providers'
   | 'skills'
   | 'permissions'
   | 'appearance'
+  | 'keys'
   | 'sync'
   | 'about';
 
@@ -491,6 +494,7 @@ export function SettingsModal({
     { id: 'skills' as const, label: '自定义 Skills', desc: '管理运维规范与 Prompt', icon: Sparkles },
     { id: 'permissions' as const, label: '命令权限与安全', desc: '危险命令分级审批策略', icon: ShieldCheck },
     { id: 'appearance' as const, label: '外观与终端', desc: '浅色/深色与终端配色', icon: Palette },
+    { id: 'keys' as const, label: 'SSH 密钥管理', desc: '生成、导入与选择受管密钥', icon: KeyRound },
     { id: 'sync' as const, label: '账号与数据同步', desc: '云端同步与配置导入导出', icon: Cloud },
     {
       id: 'about' as const,
@@ -509,11 +513,13 @@ export function SettingsModal({
           ? '命令权限与安全'
           : tab === 'appearance'
             ? '外观与终端偏好'
-            : tab === 'sync'
-              ? '账号与数据同步'
-              : isWeb
-                ? '关于 ISSH'
-                : '关于 ISSH 与版本更新';
+            : tab === 'keys'
+              ? 'SSH 密钥管理'
+              : tab === 'sync'
+                ? '账号与数据同步'
+                : isWeb
+                  ? '关于 ISSH'
+                  : '关于 ISSH 与版本更新';
 
   return (
     <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/65 p-0 pt-[env(safe-area-inset-top)] backdrop-blur-sm md:p-4">
@@ -1397,6 +1403,13 @@ export function SettingsModal({
                     })}
                   </div>
                 </div>
+              </div>
+            )}
+
+            {/* TAB 4.5: SSH KEYS */}
+            {tab === 'keys' && (
+              <div className="space-y-4">
+                <SshKeyManager />
               </div>
             )}
 

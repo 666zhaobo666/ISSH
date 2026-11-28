@@ -299,11 +299,13 @@ export function mergeUserProfiles(
     local.aiSettings?.skills ?? [],
     cloud.aiSettings?.skills ?? []
   );
+  const mergedKeys = mergeById(local.sshKeys ?? [], cloud.sshKeys ?? []);
 
   return {
     schemaVersion: 1,
     exportedAt: Date.now(),
     hosts: mergedHosts,
+    sshKeys: mergedKeys,
     savedCommands: mergedCommands,
     aiSettings: {
       ...cloud.aiSettings,

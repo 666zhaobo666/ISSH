@@ -1,6 +1,7 @@
 export type AuthMethod =
   | { type: 'password'; password: string }
   | { type: 'privateKey'; privateKey: string; passphrase?: string }
+  | { type: 'managedKey'; keyId: string }
   | { type: 'agent' };
 
 export interface HostConfig {

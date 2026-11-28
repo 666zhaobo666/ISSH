@@ -5,6 +5,7 @@ import { isTauriRuntime } from '../transport/runtime';
 import { FileKey2, KeyRound, Lock, Plus, Save, Upload, X } from 'lucide-react';
 import type { AuthMethod, HostConfig } from '@issh/core';
 import { COUNTRY_OPTIONS, OS_OPTIONS } from './HostBadges';
+import { addSshKey, readSshKeys, useSshKeys } from '../keys/sshKeyStore';
 
 interface ConnectModalProps {
   open: boolean;
@@ -29,14 +30,16 @@ export function ConnectModal({
   const [host, setHost] = useState('');
   const [port, setPort] = useState('22');
   const [username, setUsername] = useState('root');
-  const [authType, setAuthType] = useState<'password' | 'privateKey'>('password');
+  const [authType, setAuthType] = useState<'password' | 'privateKey' | 'managedKey'>('password');
   const [password, setPassword] = useState('');
   const [privateKey, setPrivateKey] = useState('');
   const [passphrase, setPassphrase] = useState('');
+  const [selectedKeyId, setSelectedKeyId] = useState('');
   const [keyFileName, setKeyFileName] = useState<string | null>(null);
   const [keyError, setKeyError] = useState<string | null>(null);
   const [draggingKey, setDraggingKey] = useState(false);
   const keyFileInputRef = useRef<HTMLInputElement>(null);
+  const sshKeys = useSshKeys();
 
   useEffect(() => {
     if (!open || authType !== 'privateKey' || !isTauriRuntime()) return;
@@ -95,11 +98,19 @@ export function ConnectModal({
         setPrivateKey(editingHost.auth.privateKey);
         setPassphrase(editingHost.auth.passphrase ?? '');
         setPassword('');
+        setSelectedKeyId('');
+      } else if (editingHost.auth.type === 'managedKey') {
+        setAuthType('managedKey');
+        setSelectedKeyId(editingHost.auth.keyId);
+        setPassword('');
+        setPrivateKey('');
+        setPassphrase('');
       } else {
         setAuthType('password');
         setPassword(editingHost.auth.type === 'password' ? editingHost.auth.password : '');
         setPrivateKey('');
         setPassphrase('');
+        setSelectedKeyId('');
       }
     } else {
       setName('');
@@ -114,6 +125,7 @@ export function ConnectModal({
       setPassword('');
       setPrivateKey('');
       setPassphrase('');
+      setSelectedKeyId('');
       setKeyFileName(null);
       setKeyError(null);
     }
@@ -125,11 +137,13 @@ export function ConnectModal({
     const auth: AuthMethod =
       authType === 'password'
         ? { type: 'password', password }
-        : {
-            type: 'privateKey',
-            privateKey,
-            passphrase: passphrase || undefined,
-          };
+        : authType === 'managedKey'
+          ? { type: 'managedKey', keyId: selectedKeyId }
+          : {
+              type: 'privateKey',
+              privateKey,
+              passphrase: passphrase || undefined,
+            };
 
     const tags = tagsInput
       .split(/[,，\s]+/)
@@ -154,11 +168,37 @@ export function ConnectModal({
     };
   };
 
+  const autoAddManualKey = () => {
+    const content = privateKey.trim();
+    if (!content) return;
+    const existing = readSshKeys();
+    if (existing.some((k) => k.privateKey.trim() === content)) return;
+    const now = Date.now();
+    addSshKey({
+      id: crypto.randomUUID(),
+      name: keyFileName || `${name.trim() || username.trim()} 密钥`,
+      privateKey: content,
+      publicKey: undefined,
+      passphrase: passphrase || undefined,
+      createdAt: now,
+      updatedAt: now,
+    });
+  };
+
+  const doSave = (connectNow: boolean) => {
+    if (!host.trim() || !username.trim()) return;
+    if (authType === 'managedKey' && !selectedKeyId) {
+      setKeyError('请选择一个受管密钥');
+      return;
+    }
+    if (authType === 'privateKey') autoAddManualKey();
+    onSaveHost(buildConfig(), connectNow);
+    onClose();
+  };
+
   const handleSubmit = (e: React.FormEvent) => {
     e.preventDefault();
-    if (!host.trim() || !username.trim()) return;
-    onSaveHost(buildConfig(), !editingHost);
-    onClose();
+    doSave(!editingHost);
   };
 
   return (
@@ -313,6 +353,18 @@ export function ConnectModal({
               <KeyRound className="h-3.5 w-3.5" />
               私钥认证
             </button>
+            <button
+              type="button"
+              onClick={() => setAuthType('managedKey')}
+              className={`flex flex-1 items-center justify-center gap-1.5 rounded-lg border py-1.5 transition ${
+                authType === 'managedKey'
+                  ? 'border-sky-500/50 bg-sky-500/15 text-sky-300'
+                  : 'border-white/10 bg-white/5 text-slate-400'
+              }`}
+            >
+              <FileKey2 className="h-3.5 w-3.5" />
+              受管密钥
+            </button>
           </div>
 
           {authType === 'password' ? (
@@ -325,6 +377,33 @@ export function ConnectModal({
                 placeholder="输入 SSH 密码"
                 className="w-full rounded-lg border border-white/10 bg-white/5 px-3 py-2 text-slate-200 outline-none focus:border-sky-500"
               />
+            </div>
+          ) : authType === 'managedKey' ? (
+            <div className="space-y-2">
+              <label className="text-slate-400">选择受管密钥</label>
+              {sshKeys.length === 0 ? (
+                <div className="rounded-lg border border-dashed border-white/10 px-3 py-4 text-center text-[11px] text-slate-500">
+                  还没有受管密钥，请在「设置 → SSH 密钥管理」中生成或导入
+                </div>
+              ) : (
+                <select
+                  value={selectedKeyId}
+                  onChange={(e) => setSelectedKeyId(e.target.value)}
+                  className="w-full rounded-lg border border-white/10 bg-[#0b0f17] px-3 py-2 text-slate-200 outline-none focus:border-sky-500"
+                >
+                  <option value="">请选择密钥…</option>
+                  {sshKeys.map((k) => (
+                    <option key={k.id} value={k.id}>
+                      {k.name}
+                    </option>
+                  ))}
+                </select>
+              )}
+              {keyError && (
+                <div className="rounded bg-rose-500/15 px-2.5 py-1 text-[11px] text-rose-300">
+                  {keyError}
+                </div>
+              )}
             </div>
           ) : (
             <div className="space-y-2">
@@ -424,11 +503,7 @@ export function ConnectModal({
           {!editingHost && (
             <button
               type="button"
-              onClick={() => {
-                if (!host.trim() || !username.trim()) return;
-                onSaveHost(buildConfig(), false);
-                onClose();
-              }}
+              onClick={() => doSave(false)}
               className="rounded-lg border border-sky-500/40 bg-sky-500/15 px-4 py-2 text-xs font-medium text-sky-300 transition hover:bg-sky-500/25"
             >
               仅保存

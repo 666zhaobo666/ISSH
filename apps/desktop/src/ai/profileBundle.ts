@@ -1,6 +1,7 @@
-import type { HostConfig } from '@issh/core';
+import type { HostConfig, SshKey } from '@issh/core';
 import type { AiSettingsState } from './settingsStore';
 import { loadAiSettings, saveAiSettings } from './settingsStore';
+import { readSshKeys, writeSshKeys } from '../keys/sshKeyStore';
 
 /**
  * Account-ready unified user profile bundle (Schema v1).
@@ -13,6 +14,7 @@ export interface IsshUserProfileBundle {
   exportedAt: number;
   accountId?: string;
   hosts: HostConfig[];
+  sshKeys: SshKey[];
   savedCommands: Array<{
     id: string;
     title: string;
@@ -72,10 +74,17 @@ export function exportUserProfile(includeSecrets: boolean): IsshUserProfileBundl
     (localStorage.getItem(UI_MODE_KEY) as 'dark' | 'light') ?? 'dark';
   const terminalThemeId = localStorage.getItem(THEME_KEY) ?? 'tokyo-night';
 
+  const sshKeys: SshKey[] = (() => {
+    const keys = readSshKeys();
+    if (includeSecrets) return keys;
+    return keys.map((k) => ({ ...k, privateKey: '', passphrase: undefined }));
+  })();
+
   return {
     schemaVersion: 1,
     exportedAt: Date.now(),
     hosts,
+    sshKeys,
     savedCommands,
     aiSettings: sanitizedAi,
     appearance: { uiMode, terminalThemeId },
@@ -90,6 +99,9 @@ export function importUserProfile(rawJson: string): IsshUserProfileBundle {
 
   if (Array.isArray(parsed.hosts)) {
     localStorage.setItem(HOSTS_KEY, JSON.stringify(parsed.hosts));
+  }
+  if (Array.isArray(parsed.sshKeys)) {
+    writeSshKeys(parsed.sshKeys as SshKey[]);
   }
   if (Array.isArray(parsed.savedCommands)) {
     localStorage.setItem(COMMANDS_KEY, JSON.stringify(parsed.savedCommands));
