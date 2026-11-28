@@ -1130,6 +1130,9 @@ export function App() {
                   <button
                     type="button"
                     onClick={() => {
+                      if (tab.status === 'disconnected' || tab.status === 'error') {
+                        handleReconnect(tab);
+                      }
                       setActiveTabId(tab.tabId);
                       setActiveView('terminal');
                     }}

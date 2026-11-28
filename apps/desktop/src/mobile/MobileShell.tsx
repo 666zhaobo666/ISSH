@@ -259,6 +259,10 @@ export function MobileShell({
                       <div
                         key={t.tabId}
                         onClick={() => {
+                          // 断连/失败时，点击主机名直接重连恢复
+                          if (t.status === 'disconnected' || t.status === 'error') {
+                            onReconnectTab(t);
+                          }
                           onSelectSessionTab(t.tabId);
                           if (activeTab === 'hosts') onChangeTab('terminal');
                         }}
