@@ -71,6 +71,7 @@ interface MobileShellProps {
   aiSettings: AiSettingsState;
   onChangeAiSettings: (next: AiSettingsState) => void;
   onConnectHost: (host: HostConfig) => void;
+  onReconnectTab: (tab: MobileSessionTab) => void;
   onNewHost: () => void;
   onEditHost: (host: HostConfig) => void;
   onDuplicateHost: (host: HostConfig) => void;
@@ -117,6 +118,7 @@ export function MobileShell({
   aiSettings,
   onChangeAiSettings,
   onConnectHost,
+  onReconnectTab,
   onNewHost,
   onEditHost,
   onDuplicateHost,
@@ -377,6 +379,7 @@ export function MobileShell({
                       onRegisterContext={(handle) =>
                         onRegisterTermContext(tab.tabId, handle)
                       }
+                      onReconnect={() => onReconnectTab(tab)}
                     />
                   ))
                 ) : (

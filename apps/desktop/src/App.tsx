@@ -629,6 +629,9 @@ export function App() {
   const hostsRef = useRef(hosts);
   hostsRef.current = hosts;
   const connectRef = useRef<(host: HostConfig) => Promise<void>>(async () => {});
+  const tabsRef = useRef(tabs);
+  tabsRef.current = tabs;
+  const reconnectRef = useRef<(tab: SessionTab) => void>(() => {});
 
   useEffect(() => {
     let unlistenReq: (() => void) | null = null;
@@ -764,19 +767,14 @@ export function App() {
     });
   };
 
-  const handleConnect = async (host: HostConfig) => {
-    const tabId = crypto.randomUUID();
-    const newTab: SessionTab = {
-      tabId,
-      host,
-      sessionId: null,
-      status: 'connecting',
-      cwd: '~',
-    };
-    setTabs((prev) => [...prev, newTab]);
-    setActiveTabId(tabId);
-    setActiveView('terminal');
-    setMobileTab('terminal');
+  const connectHostToTab = async (tabId: string, host: HostConfig) => {
+    setTabs((prev) =>
+      prev.map((t) =>
+        t.tabId === tabId
+          ? { ...t, status: 'connecting', error: undefined }
+          : t
+      )
+    );
     setMetrics(null);
 
     try {
@@ -784,7 +782,9 @@ export function App() {
       const sessionId = await appTransport.connect(resolvedHost, ptySize);
       setTabs((prev) =>
         prev.map((t) =>
-          t.tabId === tabId ? { ...t, sessionId, status: 'connected' } : t
+          t.tabId === tabId
+            ? { ...t, sessionId, status: 'connected', error: undefined }
+            : t
         )
       );
 
@@ -808,7 +808,34 @@ export function App() {
       );
     }
   };
+
+  const handleConnect = async (host: HostConfig) => {
+    const tabId = crypto.randomUUID();
+    const newTab: SessionTab = {
+      tabId,
+      host,
+      sessionId: null,
+      status: 'connecting',
+      cwd: '~',
+    };
+    setTabs((prev) => [...prev, newTab]);
+    setActiveTabId(tabId);
+    setActiveView('terminal');
+    setMobileTab('terminal');
+    setMetrics(null);
+
+    await connectHostToTab(tabId, host);
+  };
   connectRef.current = handleConnect;
+
+  const handleReconnect = (tab: SessionTab) => {
+    // Drop the dead session (cleans up its listeners) then reconnect in-place
+    if (tab.sessionId) {
+      void appTransport.disconnect(tab.sessionId).catch(() => {});
+    }
+    void connectHostToTab(tab.tabId, tab.host);
+  };
+  reconnectRef.current = handleReconnect;
 
   const handleCloseTab = async (tab: SessionTab) => {
     if (tab.sessionId) {
@@ -824,6 +851,23 @@ export function App() {
       return remaining;
     });
   };
+
+  // Auto-reconnect sessions dropped while the app was backgrounded. Android
+  // suspends sockets when the app leaves the foreground, killing the SSH
+  // connection; desktop/web benefit from the same recovery path.
+  useEffect(() => {
+    const onForeground = () => {
+      if (document.visibilityState !== 'visible') return;
+      const dropped = tabsRef.current.filter((t) => t.status === 'disconnected');
+      for (const t of dropped) reconnectRef.current(t);
+    };
+    document.addEventListener('visibilitychange', onForeground);
+    window.addEventListener('focus', onForeground);
+    return () => {
+      document.removeEventListener('visibilitychange', onForeground);
+      window.removeEventListener('focus', onForeground);
+    };
+  }, []);
 
   // Poll zero-intrusion system metrics every 1.5s for the active connected tab
   useEffect(() => {
@@ -941,6 +985,7 @@ export function App() {
           aiSettings={aiSettings}
           onChangeAiSettings={handleUpdateAiSettings}
           onConnectHost={(h) => void handleConnect(h)}
+          onReconnectTab={handleReconnect}
           onNewHost={() => {
             setEditingHost(null);
             setConnectModalOpen(true);
@@ -1365,6 +1410,7 @@ export function App() {
                     onRegisterContext={(handle) => {
                       termContextMapRef.current.set(tab.tabId, handle);
                     }}
+                    onReconnect={() => handleReconnect(tab)}
                   />
                 ))
               ) : (

@@ -204,7 +204,7 @@ export function MobileFileManager({
   if (!sessionId) {
     return (
       <div className="flex h-full items-center justify-center bg-[#0b0f17] p-6 text-center text-sm text-slate-400">
-        请先在「主机」页连接一台 Linux 服务器
+        未连接主机
       </div>
     );
   }

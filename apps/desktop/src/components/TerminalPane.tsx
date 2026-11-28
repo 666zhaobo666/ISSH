@@ -27,6 +27,7 @@ interface TerminalPaneProps {
   transport: ISshTransport;
   onReady?: (size: PtySize) => void;
   onRegisterContext?: (handle: TerminalContextHandle) => void;
+  onReconnect?: () => void;
 }
 
 export function TerminalPane({
@@ -39,6 +40,7 @@ export function TerminalPane({
   transport,
   onReady,
   onRegisterContext,
+  onReconnect,
 }: TerminalPaneProps) {
   const containerRef = useRef<HTMLDivElement>(null);
   const termRef = useRef<Terminal | null>(null);
@@ -457,6 +459,20 @@ export function TerminalPane({
       {selectMode && (
         <div className="pointer-events-none absolute left-1/2 top-3 z-40 -translate-x-1/2 rounded-md border border-sky-500/30 bg-sky-500/20 px-3 py-1 text-[11px] font-medium text-sky-300 shadow-lg backdrop-blur-sm">
           选择模式 · 拖动选择 · 松手复制
+        </div>
+      )}
+      {(status === 'disconnected' || status === 'error') && onReconnect && (
+        <div className="absolute inset-0 z-30 flex flex-col items-center justify-center gap-3 bg-black/40 backdrop-blur-[1px]">
+          <p className="max-w-[80%] text-center text-sm text-slate-300">
+            {status === 'error' ? error || '连接失败' : '会话已断开'}
+          </p>
+          <button
+            type="button"
+            onClick={onReconnect}
+            className="rounded-lg bg-sky-500 px-5 py-2 text-sm font-medium text-white shadow-lg transition hover:bg-sky-400 active:scale-95"
+          >
+            重连
+          </button>
         </div>
       )}
       {ctxMenu && (

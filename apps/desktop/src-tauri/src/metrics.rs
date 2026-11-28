@@ -3,7 +3,7 @@ use std::collections::HashMap;
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 pub const METRICS_PROBE_CMD: &str = r#"
-echo "===HOST==="; hostname 2>/dev/null; uname -sr 2>/dev/null; cat /proc/uptime 2>/dev/null || echo "0 0"
+echo "===HOST==="; hostname 2>/dev/null; ( . /etc/os-release 2>/dev/null; echo "${PRETTY_NAME:-${NAME:-Linux}}" ); cat /proc/uptime 2>/dev/null || echo "0 0"
 echo "===CPU==="; head -n 1 /proc/stat 2>/dev/null; nproc 2>/dev/null || echo 1; cat /proc/loadavg 2>/dev/null || echo "0 0 0"
 echo "===MEM==="; grep -E '^(MemTotal|MemFree|MemAvailable|Buffers|Cached|SwapTotal|SwapFree):' /proc/meminfo 2>/dev/null
 echo "===NET==="; cat /proc/net/dev 2>/dev/null
