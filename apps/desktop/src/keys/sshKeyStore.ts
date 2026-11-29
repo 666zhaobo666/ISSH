@@ -13,13 +13,19 @@ export function readSshKeys(): SshKey[] {
   }
 }
 
-export function writeSshKeys(keys: SshKey[]) {
+export function writeSshKeys(
+  keys: SshKey[],
+  options: { notifySync?: boolean } = {}
+) {
+  const { notifySync = true } = options;
   const serialized = JSON.stringify(keys);
   localStorage.setItem(SSH_KEYS_KEY, serialized);
   window.dispatchEvent(new CustomEvent(SSH_KEYS_UPDATED_EVENT));
-  // Trigger unified profile sync push (matches PROFILE_LOCAL_CHANGED_EVENT in syncEngine;
-  // kept as a literal to avoid a circular import).
-  window.dispatchEvent(new CustomEvent('issh-profile-local-changed'));
+  if (notifySync) {
+    // Trigger unified profile sync push (matches PROFILE_LOCAL_CHANGED_EVENT in syncEngine;
+    // kept as a literal to avoid a circular import).
+    window.dispatchEvent(new CustomEvent('issh-profile-local-changed'));
+  }
   try {
     window.dispatchEvent(
       new StorageEvent('storage', { key: SSH_KEYS_KEY, newValue: serialized })

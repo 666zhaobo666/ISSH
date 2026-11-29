@@ -2,9 +2,24 @@ import { useEffect, useRef, useState } from 'react';
 import { invoke } from '@tauri-apps/api/core';
 import { getCurrentWebview } from '@tauri-apps/api/webview';
 import { isTauriRuntime } from '../transport/runtime';
-import { FileKey2, KeyRound, Lock, Plus, Save, Upload, X } from 'lucide-react';
+import {
+  ChevronDown,
+  FileKey2,
+  KeyRound,
+  Lock,
+  Plus,
+  Save,
+  Upload,
+  X,
+} from 'lucide-react';
 import type { AuthMethod, HostConfig, SshKey } from '@issh/core';
-import { COUNTRY_OPTIONS, OS_OPTIONS } from './HostBadges';
+import {
+  COUNTRY_OPTIONS,
+  CountryFlagSvg,
+  OS_OPTIONS,
+  OsBrandSvg,
+} from './HostBadges';
+import { BadgePickerModal, type BadgePickerOption } from './BadgePickerModal';
 import { addSshKey, readSshKeys, useSshKeys } from '../keys/sshKeyStore';
 import { KeyPickerModal } from './KeyPickerModal';
 
@@ -28,6 +43,8 @@ export function ConnectModal({
   const [tagsInput, setTagsInput] = useState('');
   const [osType, setOsType] = useState('');
   const [countryCode, setCountryCode] = useState('');
+  const [osPickerOpen, setOsPickerOpen] = useState(false);
+  const [countryPickerOpen, setCountryPickerOpen] = useState(false);
   const [host, setHost] = useState('');
   const [port, setPort] = useState('22');
   const [username, setUsername] = useState('root');
@@ -281,33 +298,39 @@ export function ConnectModal({
           <div className="grid grid-cols-2 gap-2.5">
             <div>
               <label className="mb-1 block text-slate-400">操作系统图标</label>
-              <select
-                value={osType}
-                onChange={(e) => setOsType(e.target.value)}
-                className="w-full rounded-lg border border-white/10 bg-[#0b0f17] px-2.5 py-2 text-slate-200 outline-none focus:border-sky-500"
+              <button
+                type="button"
+                onClick={() => setOsPickerOpen(true)}
+                className="flex w-full items-center justify-between gap-2 rounded-lg border border-white/10 bg-white/5 px-2.5 py-1.5 text-left text-slate-200 transition hover:border-white/20 focus:border-sky-500"
               >
-                <option value="">自动识别</option>
-                {OS_OPTIONS.map((o) => (
-                  <option key={o.id} value={o.id}>
-                    {o.label}
-                  </option>
-                ))}
-              </select>
+                <span className="flex min-w-0 items-center gap-2">
+                  <span className="h-5 w-5 shrink-0">
+                    <OsBrandSvg osType={osType || 'linux'} />
+                  </span>
+                  <span className="truncate">
+                    {OS_OPTIONS.find((o) => o.id === osType)?.label ?? '自动识别'}
+                  </span>
+                </span>
+                <ChevronDown className="h-3.5 w-3.5 shrink-0 text-slate-400" />
+              </button>
             </div>
             <div>
               <label className="mb-1 block text-slate-400">地区 / 国家旗帜</label>
-              <select
-                value={countryCode}
-                onChange={(e) => setCountryCode(e.target.value)}
-                className="w-full rounded-lg border border-white/10 bg-[#0b0f17] px-2.5 py-2 text-slate-200 outline-none focus:border-sky-500"
+              <button
+                type="button"
+                onClick={() => setCountryPickerOpen(true)}
+                className="flex w-full items-center justify-between gap-2 rounded-lg border border-white/10 bg-white/5 px-2.5 py-1.5 text-left text-slate-200 transition hover:border-white/20 focus:border-sky-500"
               >
-                <option value="">自动识别</option>
-                {COUNTRY_OPTIONS.map((c) => (
-                  <option key={c.code} value={c.code}>
-                    {c.label}
-                  </option>
-                ))}
-              </select>
+                <span className="flex min-w-0 items-center gap-2">
+                  <span className="flex h-3.5 w-5 shrink-0 overflow-hidden rounded-[2px] border border-white/15">
+                    <CountryFlagSvg code={countryCode} />
+                  </span>
+                  <span className="truncate">
+                    {COUNTRY_OPTIONS.find((c) => c.code === countryCode)?.label ?? '自动识别 / 无'}
+                  </span>
+                </span>
+                <ChevronDown className="h-3.5 w-3.5 shrink-0 text-slate-400" />
+              </button>
             </div>
           </div>
 
@@ -556,6 +579,50 @@ export function ConnectModal({
           keys={sshKeys}
           onSelect={handleSelectKey}
           onClose={() => setKeyPickerOpen(false)}
+        />
+      )}
+
+      {osPickerOpen && (
+        <BadgePickerModal
+          title="选择操作系统图标"
+          placeholder="搜索系统名，如 Debian / Ubuntu / OpenWrt / 群晖…"
+          selectedValue={osType}
+          options={OS_OPTIONS.map(
+            (o): BadgePickerOption => ({
+              value: o.id,
+              label: o.label,
+              keywords: o.keywords,
+              icon: (
+                <span className="block h-6 w-6">
+                  <OsBrandSvg osType={o.id || 'linux'} />
+                </span>
+              ),
+            })
+          )}
+          onSelect={(val) => setOsType(val)}
+          onClose={() => setOsPickerOpen(false)}
+        />
+      )}
+
+      {countryPickerOpen && (
+        <BadgePickerModal
+          title="选择地区 / 国家旗帜"
+          placeholder="搜索国家/地区/城市，如 香港 / HK / 日本 / 美国 / 法兰克福…"
+          selectedValue={countryCode}
+          options={COUNTRY_OPTIONS.map(
+            (c): BadgePickerOption => ({
+              value: c.code,
+              label: c.label,
+              keywords: c.keywords,
+              icon: (
+                <span className="flex h-4 w-6 overflow-hidden rounded-[3px] border border-white/15">
+                  <CountryFlagSvg code={c.code} />
+                </span>
+              ),
+            })
+          )}
+          onSelect={(val) => setCountryCode(val)}
+          onClose={() => setCountryPickerOpen(false)}
         />
       )}
     </div>

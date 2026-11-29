@@ -329,6 +329,8 @@ export function AiSidebar({
 
   const abortRef = useRef<AbortController | null>(null);
   const scrollRef = useRef<HTMLDivElement>(null);
+  const skipNextThreadSyncEmitRef = useRef(false);
+  const prevRunningRef = useRef(false);
 
   const activeThread = useMemo(
     () => threads.find((t) => t.id === activeThreadId) ?? threads[0],
@@ -369,10 +371,23 @@ export function AiSidebar({
 
   useEffect(() => {
     localStorage.setItem(AI_THREADS_KEY, JSON.stringify(threads.slice(0, 40)));
-    // 本地对话变更（新增/编辑消息/新建对话）立即通知 App.tsx 推送云端，
-    // 不再只等 30s 心跳，解决"新增的对话和内容没有及时同步"的问题。
-    window.dispatchEvent(new CustomEvent(AI_THREADS_LOCAL_CHANGED_EVENT));
-  }, [threads]);
+    if (skipNextThreadSyncEmitRef.current) {
+      skipNextThreadSyncEmitRef.current = false;
+      return;
+    }
+    // Skip emitting per-token during streaming; emit once when streaming finishes or on discrete user edits
+    if (!running) {
+      window.dispatchEvent(new CustomEvent(AI_THREADS_LOCAL_CHANGED_EVENT));
+    }
+  }, [threads, running]);
+
+  // Ensure one clean sync emit right when an AI streaming response finishes
+  useEffect(() => {
+    if (prevRunningRef.current && !running) {
+      window.dispatchEvent(new CustomEvent(AI_THREADS_LOCAL_CHANGED_EVENT));
+    }
+    prevRunningRef.current = running;
+  }, [running]);
 
   useEffect(() => {
     localStorage.setItem(
@@ -385,6 +400,7 @@ export function AiSidebar({
   useEffect(() => {
     const reloadThreadsFromStorage = () => {
       const next = loadThreads();
+      skipNextThreadSyncEmitRef.current = true;
       setThreads(next);
       setActiveThreadId((cur) =>
         next.some((t) => t.id === cur) ? cur : (next[0]?.id ?? '')

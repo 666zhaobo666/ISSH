@@ -101,7 +101,7 @@ export function importUserProfile(rawJson: string): IsshUserProfileBundle {
     localStorage.setItem(HOSTS_KEY, JSON.stringify(parsed.hosts));
   }
   if (Array.isArray(parsed.sshKeys)) {
-    writeSshKeys(parsed.sshKeys as SshKey[]);
+    writeSshKeys(parsed.sshKeys as SshKey[], { notifySync: false });
   }
   if (Array.isArray(parsed.savedCommands)) {
     localStorage.setItem(COMMANDS_KEY, JSON.stringify(parsed.savedCommands));

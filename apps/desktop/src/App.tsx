@@ -32,6 +32,8 @@ import {
   TerminalPane,
   type TerminalContextHandle,
 } from './components/TerminalPane';
+import { TerminalCommandInput } from './components/TerminalCommandInput';
+import { CustomSelect } from './components/CustomSelect';
 import { MetricsSidebar } from './components/MetricsSidebar';
 import { ConnectModal } from './components/ConnectModal';
 import { SavedCommandsPane } from './components/SavedCommandsPane';
@@ -91,6 +93,7 @@ import {
   checkAppUpdate,
   type UpdateCheckResult,
 } from './utils/appVersion';
+import { dispatchBackStack } from './utils/backStack';
 import {
   loadAiSettings,
   saveAiSettings,
@@ -234,6 +237,7 @@ export function App() {
         const localThreads = readLocalThreads();
         const hasLocalData =
           localProfile.hosts.length > 0 ||
+          (localProfile.sshKeys?.length ?? 0) > 0 ||
           localThreads.some((t) => (t.messages?.length ?? 0) > 0);
 
         const [pulled, pulledThreadsRes] = await Promise.all([
@@ -529,6 +533,7 @@ export function App() {
       __isshSettingsBack?: () => boolean;
     };
     win.__isshHandleBack = () => {
+      if (dispatchBackStack()) return true;
       if (win.__isshSettingsBack?.()) return true;
       if (conflictState) {
         setConflictState(null);
@@ -691,8 +696,14 @@ export function App() {
   // Disable default browser context menu & Ctrl+Shift+C/I DevTools shortcut
   useEffect(() => {
     const onCtx = (e: MouseEvent) => {
-      const tag = (e.target as HTMLElement | null)?.tagName;
-      if (tag === 'INPUT' || tag === 'TEXTAREA') return;
+      const el = e.target as HTMLElement | null;
+      if (
+        el?.tagName === 'INPUT' ||
+        el?.tagName === 'TEXTAREA' ||
+        el?.closest('[data-native-select]')
+      ) {
+        return;
+      }
       e.preventDefault();
     };
     const onKeyDown = (e: KeyboardEvent) => {
@@ -836,6 +847,30 @@ export function App() {
     void connectHostToTab(tab.tabId, tab.host);
   };
   reconnectRef.current = handleReconnect;
+
+  const handleDisconnectTab = (tab: SessionTab) => {
+    if (tab.sessionId) {
+      void appTransport.disconnect(tab.sessionId).catch(() => {});
+    }
+    setTabs((prev) =>
+      prev.map((t) =>
+        t.tabId === tab.tabId
+          ? { ...t, sessionId: null, status: 'disconnected', error: undefined }
+          : t
+      )
+    );
+  };
+
+  // Notify Android native foreground keep-alive service whenever active SSH session count changes
+  useEffect(() => {
+    const win = window as Window & {
+      ISSHAndroidKeepAlive?: { setActiveSessions: (count: number) => void };
+    };
+    const activeCount = tabs.filter(
+      (t) => t.status === 'connected' || t.status === 'connecting'
+    ).length;
+    win.ISSHAndroidKeepAlive?.setActiveSessions(activeCount);
+  }, [tabs]);
 
   const handleCloseTab = async (tab: SessionTab) => {
     if (tab.sessionId) {
@@ -1015,6 +1050,7 @@ export function App() {
           onChangeAiSettings={handleUpdateAiSettings}
           onConnectHost={(h) => void handleConnect(h)}
           onReconnectTab={handleReconnect}
+          onDisconnectTab={handleDisconnectTab}
           onNewHost={() => {
             setEditingHost(null);
             setConnectModalOpen(true);
@@ -1251,21 +1287,19 @@ export function App() {
             <Bot className="h-3.5 w-3.5 text-violet-400" />
             <span>AI</span>
           </button>
-          <div className="flex items-center gap-1.5 rounded-md border border-white/10 bg-white/5 px-2 py-0.5">
-            <Palette className="h-3.5 w-3.5 text-sky-400" />
-            <select
-              value={themeId}
-              onChange={(e) => handleThemeChange(e.target.value)}
-              className="bg-transparent text-xs text-slate-200 outline-none"
-              title="切换终端主题"
-            >
-              {TERMINAL_THEMES.map((t) => (
-                <option key={t.id} value={t.id} className="bg-[#111827] text-slate-200">
-                  {t.name}
-                </option>
-              ))}
-            </select>
-          </div>
+          <CustomSelect
+            value={themeId}
+            align="right"
+            title="切换终端主题"
+            icon={<Palette className="h-3.5 w-3.5 shrink-0 text-sky-400" />}
+            className="h-7 rounded-md px-2 py-0.5"
+            options={TERMINAL_THEMES.map((t) => ({
+              value: t.id,
+              label: t.name,
+              dotColor: t.theme.background,
+            }))}
+            onChange={handleThemeChange}
+          />
           <button
             type="button"
             onClick={() => setUiMode((m) => (m === 'dark' ? 'light' : 'dark'))}
@@ -1458,6 +1492,15 @@ export function App() {
                 </div>
               )}
             </div>
+            <TerminalCommandInput
+              disabled={activeTab?.status !== 'connected'}
+              isMobile={false}
+              onExecute={(payload) => {
+                if (activeTab?.sessionId) {
+                  void appTransport.writePty(activeTab.sessionId, payload);
+                }
+              }}
+            />
           </section>
 
           {/* File Manager & Saved Commands Pane */}

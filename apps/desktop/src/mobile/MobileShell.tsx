@@ -1,4 +1,4 @@
-import { useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import {
   Activity,
   Bot,
@@ -6,11 +6,14 @@ import {
   Download,
   FolderTree,
   Moon,
+  Play,
   Plus,
+  RefreshCw,
   Server,
   Settings,
   Sun,
   Terminal as TerminalIcon,
+  Unplug,
   User,
   X,
 } from 'lucide-react';
@@ -35,11 +38,13 @@ import {
   type TerminalContextHandle,
 } from '../components/TerminalPane';
 import { TerminalKeybar } from '../components/TerminalKeybar';
+import { TerminalCommandInput } from '../components/TerminalCommandInput';
 import { SavedCommandsPane } from '../components/SavedCommandsPane';
 import { AiSidebar } from '../components/AiSidebar';
 import { MobileHostsView } from './MobileHostsView';
 import { MobileFileManager } from './MobileFileManager';
 import { MobileMonitorView } from './MobileMonitorView';
+import { pushBackHandler } from '../utils/backStack';
 
 export type MobileNavTab = 'hosts' | 'terminal' | 'files' | 'metrics' | 'ai';
 
@@ -72,6 +77,7 @@ interface MobileShellProps {
   onChangeAiSettings: (next: AiSettingsState) => void;
   onConnectHost: (host: HostConfig) => void;
   onReconnectTab: (tab: MobileSessionTab) => void;
+  onDisconnectTab: (tab: MobileSessionTab) => void;
   onNewHost: () => void;
   onEditHost: (host: HostConfig) => void;
   onDuplicateHost: (host: HostConfig) => void;
@@ -119,6 +125,7 @@ export function MobileShell({
   onChangeAiSettings,
   onConnectHost,
   onReconnectTab,
+  onDisconnectTab,
   onNewHost,
   onEditHost,
   onDuplicateHost,
@@ -133,8 +140,26 @@ export function MobileShell({
   onOpenDownload,
 }: MobileShellProps) {
   const [commandsOpen, setCommandsOpen] = useState(false);
+  const [tabMenuTarget, setTabMenuTarget] = useState<MobileSessionTab | null>(null);
+  const tabLongPressRef = useRef<number | null>(null);
+  const tabLongPressedRef = useRef(false);
   const currentSessionTab =
     tabs.find((t) => t.tabId === activeSessionTabId) ?? null;
+
+  useEffect(() => {
+    if (!tabMenuTarget) return;
+    return pushBackHandler(() => {
+      setTabMenuTarget(null);
+      return true;
+    });
+  }, [tabMenuTarget]);
+
+  const clearTabLongPress = () => {
+    if (tabLongPressRef.current) {
+      window.clearTimeout(tabLongPressRef.current);
+      tabLongPressRef.current = null;
+    }
+  };
 
   const renderDownloadButton = () =>
     onOpenDownload ? (
@@ -258,18 +283,33 @@ export function MobileShell({
                     return (
                       <div
                         key={t.tabId}
+                        onTouchStart={() => {
+                          tabLongPressedRef.current = false;
+                          clearTabLongPress();
+                          tabLongPressRef.current = window.setTimeout(() => {
+                            tabLongPressedRef.current = true;
+                            setTabMenuTarget(t);
+                          }, 420);
+                        }}
+                        onTouchMove={clearTabLongPress}
+                        onTouchEnd={clearTabLongPress}
+                        onTouchCancel={clearTabLongPress}
+                        onContextMenu={(e) => {
+                          e.preventDefault();
+                          setTabMenuTarget(t);
+                        }}
                         onClick={() => {
-                          // 断连/失败时，点击主机名直接重连恢复
-                          if (t.status === 'disconnected' || t.status === 'error') {
-                            onReconnectTab(t);
+                          if (tabLongPressedRef.current) {
+                            tabLongPressedRef.current = false;
+                            return;
                           }
                           onSelectSessionTab(t.tabId);
                           if (activeTab === 'hosts') onChangeTab('terminal');
                         }}
-                        className={`flex h-10 shrink-0 cursor-pointer items-center gap-2 rounded-xl border px-3 text-xs font-medium transition active:scale-95 ${
+                        className={`flex h-9 shrink-0 cursor-pointer select-none items-center gap-2 rounded-xl border px-3 text-xs font-medium transition active:scale-95 ${
                           isCur
-                            ? 'border-sky-500/50 bg-sky-500/15 text-sky-200'
-                            : 'border-white/10 bg-white/5 text-slate-400'
+                            ? 'border-sky-500/45 bg-sky-500/15 text-sky-200'
+                            : 'border-white/10 bg-white/[0.04] text-slate-400'
                         }`}
                       >
                         <span
@@ -288,9 +328,9 @@ export function MobileShell({
                             e.stopPropagation();
                             onCloseSessionTab(t.tabId);
                           }}
-                          className="flex h-6 w-6 items-center justify-center rounded-full text-slate-400 active:bg-white/15 active:text-white"
+                          className="-mr-1 flex h-5 w-5 items-center justify-center rounded-full text-slate-400 active:bg-white/15 active:text-white"
                         >
-                          <X className="h-3.5 w-3.5" />
+                          <X className="h-3 w-3" />
                         </button>
                       </div>
                     );
@@ -402,6 +442,15 @@ export function MobileShell({
                   </div>
                 )}
               </div>
+              <TerminalCommandInput
+                disabled={currentSessionTab?.status !== 'connected'}
+                isMobile={true}
+                onExecute={(payload) => {
+                  if (currentSessionTab?.sessionId) {
+                    void transport.writePty(currentSessionTab.sessionId, payload);
+                  }
+                }}
+              />
               <TerminalKeybar
                 disabled={currentSessionTab?.status !== 'connected'}
                 onSendSequence={(seq) => {
@@ -479,6 +528,98 @@ export function MobileShell({
           )}
         </div>
       </div>
+
+      {/* Long-Press Session Tab Action Sheet */}
+      {tabMenuTarget && (() => {
+        const isDisconnected =
+          tabMenuTarget.status === 'disconnected' || tabMenuTarget.status === 'error';
+        return (
+          <div
+            onClick={() => setTabMenuTarget(null)}
+            className="fixed inset-0 z-50 flex flex-col justify-end bg-black/60 backdrop-blur-sm"
+          >
+            <div
+              onClick={(e) => e.stopPropagation()}
+              className="rounded-t-3xl border-t border-white/15 bg-[#101622] p-4 pb-[calc(1rem+env(safe-area-inset-bottom))] shadow-2xl"
+            >
+              <div className="mx-auto mb-3 h-1 w-10 rounded-full bg-white/20" />
+              <div className="mb-3 flex items-center justify-between px-2">
+                <div className="min-w-0">
+                  <div className="truncate text-sm font-semibold text-white">
+                    {tabMenuTarget.host.name}
+                  </div>
+                  <div className="truncate font-mono text-[11px] text-slate-400">
+                    {tabMenuTarget.host.username}@{tabMenuTarget.host.host}:{tabMenuTarget.host.port}
+                  </div>
+                </div>
+                <span
+                  className={`shrink-0 rounded-full px-2 py-0.5 text-[10px] font-medium ${
+                    isDisconnected
+                      ? 'bg-rose-500/15 text-rose-300'
+                      : 'bg-emerald-500/15 text-emerald-300'
+                  }`}
+                >
+                  {isDisconnected ? '已断开' : '已连接'}
+                </span>
+              </div>
+
+              <div className="space-y-1">
+                {isDisconnected ? (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      const target = tabMenuTarget;
+                      setTabMenuTarget(null);
+                      onSelectSessionTab(target.tabId);
+                      onReconnectTab(target);
+                    }}
+                    className="flex h-11 w-full items-center gap-3 rounded-xl px-3.5 text-sm font-medium text-emerald-300 active:bg-white/10"
+                  >
+                    <Play className="h-4 w-4" /> 连接
+                  </button>
+                ) : (
+                  <>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        const target = tabMenuTarget;
+                        setTabMenuTarget(null);
+                        onDisconnectTab(target);
+                      }}
+                      className="flex h-11 w-full items-center gap-3 rounded-xl px-3.5 text-sm text-amber-300 active:bg-white/10"
+                    >
+                      <Unplug className="h-4 w-4" /> 断开连接
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        const target = tabMenuTarget;
+                        setTabMenuTarget(null);
+                        onSelectSessionTab(target.tabId);
+                        onReconnectTab(target);
+                      }}
+                      className="flex h-11 w-full items-center gap-3 rounded-xl px-3.5 text-sm text-sky-300 active:bg-white/10"
+                    >
+                      <RefreshCw className="h-4 w-4" /> 重新连接
+                    </button>
+                  </>
+                )}
+                <button
+                  type="button"
+                  onClick={() => {
+                    const target = tabMenuTarget;
+                    setTabMenuTarget(null);
+                    onCloseSessionTab(target.tabId);
+                  }}
+                  className="flex h-11 w-full items-center gap-3 rounded-xl px-3.5 text-sm text-rose-400 active:bg-rose-500/15"
+                >
+                  <X className="h-4 w-4" /> 关闭
+                </button>
+              </div>
+            </div>
+          </div>
+        );
+      })()}
 
       {/* Quick Commands Bottom Sheet */}
       {commandsOpen && (

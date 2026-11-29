@@ -1,4 +1,4 @@
-import { useMemo, useState } from 'react';
+import { useEffect, useMemo, useState } from 'react';
 import {
   Copy,
   Edit3,
@@ -13,6 +13,7 @@ import {
 import type { HostConfig } from '@issh/core';
 import { useDialog } from '../components/DialogProvider';
 import { HostBadgeIcon } from '../components/HostBadges';
+import { pushBackHandler } from '../utils/backStack';
 
 interface MobileHostsViewProps {
   hosts: HostConfig[];
@@ -37,6 +38,14 @@ export function MobileHostsView({
   const [query, setQuery] = useState('');
   const [selectedGroup, setSelectedGroup] = useState<string>('ALL');
   const [sheetHost, setSheetHost] = useState<HostConfig | null>(null);
+
+  useEffect(() => {
+    if (!sheetHost) return;
+    return pushBackHandler(() => {
+      setSheetHost(null);
+      return true;
+    });
+  }, [sheetHost]);
 
   const groups = useMemo(() => {
     const set = new Set<string>();
@@ -226,9 +235,9 @@ export function MobileHostsView({
                   setSheetHost(null);
                   onConnect(target);
                 }}
-                className="flex h-12 w-full items-center gap-3 rounded-xl px-3.5 text-sm font-medium text-emerald-300 active:bg-white/10"
+                className="flex h-11 w-full items-center gap-3 rounded-xl px-3.5 text-sm font-medium text-emerald-300 active:bg-white/10"
               >
-                <Play className="h-4 w-4" /> 立即连接 SSH
+                <Play className="h-4 w-4" /> 连接
               </button>
               <button
                 type="button"
@@ -237,9 +246,9 @@ export function MobileHostsView({
                   setSheetHost(null);
                   onEditHost(target);
                 }}
-                className="flex h-12 w-full items-center gap-3 rounded-xl px-3.5 text-sm text-slate-200 active:bg-white/10"
+                className="flex h-11 w-full items-center gap-3 rounded-xl px-3.5 text-sm text-slate-200 active:bg-white/10"
               >
-                <Edit3 className="h-4 w-4 text-sky-400" /> 编辑主机配置
+                <Edit3 className="h-4 w-4 text-sky-400" /> 编辑
               </button>
               <button
                 type="button"
@@ -248,9 +257,9 @@ export function MobileHostsView({
                   setSheetHost(null);
                   onDuplicateHost(target);
                 }}
-                className="flex h-12 w-full items-center gap-3 rounded-xl px-3.5 text-sm text-slate-200 active:bg-white/10"
+                className="flex h-11 w-full items-center gap-3 rounded-xl px-3.5 text-sm text-slate-200 active:bg-white/10"
               >
-                <Copy className="h-4 w-4 text-violet-400" /> 复制一份主机
+                <Copy className="h-4 w-4 text-violet-400" /> 复制
               </button>
               <button
                 type="button"
@@ -259,15 +268,15 @@ export function MobileHostsView({
                   setSheetHost(null);
                   const ok = await dialog.confirm({
                     title: '删除主机',
-                    message: `确定要删除主机「${target.name}」吗？`,
+                    message: `确定删除「${target.name}」吗？`,
                     danger: true,
-                    confirmText: '确认删除',
+                    confirmText: '删除',
                   });
                   if (ok) onDeleteHost(target.id);
                 }}
-                className="flex h-12 w-full items-center gap-3 rounded-xl px-3.5 text-sm text-rose-400 active:bg-rose-500/15"
+                className="flex h-11 w-full items-center gap-3 rounded-xl px-3.5 text-sm text-rose-400 active:bg-rose-500/15"
               >
-                <Trash2 className="h-4 w-4" /> 删除主机
+                <Trash2 className="h-4 w-4" /> 删除
               </button>
             </div>
           </div>

@@ -9,6 +9,7 @@ import '@xterm/xterm/css/xterm.css';
 import type { ConnectionStatus, ISshTransport, PtySize } from '@issh/core';
 import { isTauriRuntime } from '../transport/runtime';
 import { TerminalSemanticHighlighter } from '../utils/terminalHighlighter';
+import { pushBackHandler } from '../utils/backStack';
 
 const STRIP_ANSI_FOR_CTX =
   /\x1b\[[0-9;?]*[ -/]*[@-~]|\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)|\x1b[@-Z\\-_]/g;
@@ -55,7 +56,9 @@ export function TerminalPane({
   const [textSelectMode, setTextSelectMode] = useState(false);
   const textSelectModeRef = useRef(false);
   const [terminalText, setTerminalText] = useState('');
-  const textSelectRef = useRef<HTMLTextAreaElement>(null);
+  const textSelectRef = useRef<HTMLPreElement>(null);
+  const lastAutoCopiedRef = useRef('');
+  const autoCopyTimerRef = useRef<number | null>(null);
   const longPressTimerRef = useRef<number | null>(null);
   const lineBufferRef = useRef<string[]>([]);
   const ctxDecoderRef = useRef(new TextDecoder('utf-8', { fatal: false }));
@@ -89,26 +92,53 @@ export function TerminalPane({
   };
 
   const closeTextSelect = () => {
+    window.getSelection()?.removeAllRanges();
+    lastAutoCopiedRef.current = '';
+    if (autoCopyTimerRef.current) {
+      window.clearTimeout(autoCopyTimerRef.current);
+      autoCopyTimerRef.current = null;
+    }
     textSelectModeRef.current = false;
     setTextSelectMode(false);
   };
 
-  const handleCopySelection = () => {
-    const ta = textSelectRef.current;
-    const selected = ta ? ta.value.substring(ta.selectionStart, ta.selectionEnd) : '';
-    void navigator.clipboard.writeText(selected || terminalText);
-    closeTextSelect();
-    triggerCopiedToast();
-  };
-
-  // When the text-select overlay opens, focus and pre-select all text so the
-  // native selection handles appear immediately (drag to refine).
+  // Scroll the native selectable terminal overlay to the bottom on open,
+  // and auto-copy whenever the user finishes selecting text (matching Desktop/Web),
+  // while letting Android show its native system floating selection popup.
   useEffect(() => {
-    if (textSelectMode && textSelectRef.current) {
-      const ta = textSelectRef.current;
-      ta.focus();
-      ta.setSelectionRange(0, ta.value.length);
+    if (!textSelectMode) return;
+    const el = textSelectRef.current;
+    if (el) {
+      el.scrollTop = el.scrollHeight;
     }
+
+    const scheduleAutoCopy = () => {
+      if (autoCopyTimerRef.current) window.clearTimeout(autoCopyTimerRef.current);
+      autoCopyTimerRef.current = window.setTimeout(() => {
+        const sel = window.getSelection()?.toString() ?? '';
+        if (sel && sel !== lastAutoCopiedRef.current) {
+          lastAutoCopiedRef.current = sel;
+          void navigator.clipboard.writeText(sel);
+          triggerCopiedToast();
+        }
+      }, 280);
+    };
+
+    const onNativeCopy = () => {
+      triggerCopiedToast();
+      window.setTimeout(() => closeTextSelect(), 80);
+    };
+
+    document.addEventListener('selectionchange', scheduleAutoCopy);
+    document.addEventListener('copy', onNativeCopy);
+    return () => {
+      document.removeEventListener('selectionchange', scheduleAutoCopy);
+      document.removeEventListener('copy', onNativeCopy);
+      if (autoCopyTimerRef.current) {
+        window.clearTimeout(autoCopyTimerRef.current);
+        autoCopyTimerRef.current = null;
+      }
+    };
   }, [textSelectMode]);
 
   useEffect(() => {
@@ -441,6 +471,15 @@ export function TerminalPane({
     return () => window.removeEventListener('click', close);
   }, []);
 
+  // Android back button closes the full-screen native text selection overlay first
+  useEffect(() => {
+    if (!textSelectMode) return;
+    return pushBackHandler(() => {
+      closeTextSelect();
+      return true;
+    });
+  }, [textSelectMode]);
+
   const handleCopy = () => {
     const sel = termRef.current?.getSelection();
     if (sel) {
@@ -481,44 +520,45 @@ export function TerminalPane({
       <div ref={containerRef} className="h-full w-full" />
       {copiedToast && (
         <div className="pointer-events-none absolute right-4 top-3 z-40 rounded-md border border-emerald-500/30 bg-emerald-500/20 px-2.5 py-1 text-[11px] font-medium text-emerald-300 shadow-lg backdrop-blur-sm">
-          ✓ 已复制到剪贴板
+          ✓ 已复制
         </div>
       )}
       {textSelectMode &&
         createPortal(
-          <div className="fixed inset-0 z-[100] flex flex-col bg-[#0b0f17]">
-            <div className="flex items-center justify-between gap-2 border-b border-white/10 px-3 py-2">
-              <span className="truncate text-xs text-slate-400">
-                选择文本 · 拖动选择 · 点「复制」
-              </span>
-              <div className="flex shrink-0 items-center gap-2">
-                <button
-                  type="button"
-                  onClick={handleCopySelection}
-                  className="rounded-md bg-sky-500 px-3.5 py-1.5 text-xs font-medium text-white transition hover:bg-sky-400 active:scale-95"
-                >
-                  复制
-                </button>
-                <button
-                  type="button"
-                  onClick={closeTextSelect}
-                  className="rounded-md border border-white/10 px-3 py-1.5 text-xs text-slate-300 transition hover:bg-white/10"
-                >
-                  关闭
-                </button>
-              </div>
-            </div>
-            <textarea
+          <div
+            data-native-select="true"
+            style={{
+              backgroundColor: theme.background ?? '#090d14',
+              color: theme.foreground ?? '#e2e8f0',
+            }}
+            className="fixed inset-0 z-[100] flex flex-col pt-[env(safe-area-inset-top)] pb-[env(safe-area-inset-bottom)]"
+          >
+            <pre
               ref={textSelectRef}
-              readOnly
-              defaultValue={terminalText}
-              inputMode="none"
-              spellCheck={false}
-              autoCapitalize="off"
-              autoCorrect="off"
-              className="w-full flex-1 resize-none bg-transparent px-3 py-2 font-mono text-[12px] leading-relaxed text-slate-200 outline-none"
-              style={{ touchAction: 'auto', WebkitUserSelect: 'text', userSelect: 'text' }}
-            />
+              data-native-select="true"
+              onContextMenu={(e) => e.stopPropagation()}
+              onClick={() => {
+                // Tap with no active selection seamlessly returns to the live terminal
+                window.setTimeout(() => {
+                  const sel = window.getSelection()?.toString() ?? '';
+                  if (!sel) closeTextSelect();
+                }, 60);
+              }}
+              className="m-0 h-full w-full flex-1 overflow-auto whitespace-pre-wrap break-all px-2.5 py-2 font-mono text-[13.5px] leading-[1.35]"
+              style={{
+                touchAction: 'pan-y',
+                userSelect: 'text',
+                WebkitUserSelect: 'text',
+                WebkitTouchCallout: 'default',
+              }}
+            >
+              {terminalText}
+            </pre>
+            {copiedToast && (
+              <div className="pointer-events-none fixed left-1/2 top-[calc(0.75rem+env(safe-area-inset-top))] z-[110] -translate-x-1/2 rounded-full border border-emerald-500/35 bg-emerald-500/20 px-3 py-1 text-[11px] font-medium text-emerald-300 shadow-lg backdrop-blur-md">
+                ✓ 已复制
+              </div>
+            )}
           </div>,
           document.body
         )}

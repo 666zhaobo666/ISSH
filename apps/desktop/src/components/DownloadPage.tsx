@@ -9,6 +9,7 @@ import {
   X,
 } from 'lucide-react';
 import { checkAppUpdate, type UpdateCheckResult } from '../utils/appVersion';
+import { pushBackHandler } from '../utils/backStack';
 
 interface DownloadPageProps {
   onClose: () => void;
@@ -45,6 +46,13 @@ export function DownloadPage({ onClose }: DownloadPageProps) {
   useEffect(() => {
     void load();
   }, [load]);
+
+  useEffect(() => {
+    return pushBackHandler(() => {
+      onClose();
+      return true;
+    });
+  }, [onClose]);
 
   // 从 assets 里识别各平台安装包（.sig / latest.json 会被过滤掉）
   const winExe = result?.assets.find((a) => /\.exe$/i.test(a.name));

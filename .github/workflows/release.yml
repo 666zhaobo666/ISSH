@@ -141,10 +141,13 @@ jobs:
           </resources>
           EOF
 
-          # 3. Enable REQUEST_INSTALL_PACKAGES + FileProvider cache-path for Android in-app one-click APK update
+          # 3. Enable REQUEST_INSTALL_PACKAGES + Foreground Service (SSH background keep-alive) + FileProvider cache-path
           MANIFEST="src-tauri/gen/android/app/src/main/AndroidManifest.xml"
           if [ -f "$MANIFEST" ] && ! grep -q "REQUEST_INSTALL_PACKAGES" "$MANIFEST"; then
-            sed -i 's|<application|<uses-permission android:name="android.permission.REQUEST_INSTALL_PACKAGES" />\n    <application|' "$MANIFEST"
+            sed -i 's|<application|<uses-permission android:name="android.permission.REQUEST_INSTALL_PACKAGES" />\n    <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />\n    <uses-permission android:name="android.permission.FOREGROUND_SERVICE_DATA_SYNC" />\n    <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />\n    <application|' "$MANIFEST"
+          fi
+          if [ -f "$MANIFEST" ] && ! grep -q "SshKeepAliveService" "$MANIFEST"; then
+            sed -i 's|</application>|    <service android:name=".SshKeepAliveService" android:exported="false" android:foregroundServiceType="dataSync" />\n    </application>|' "$MANIFEST"
           fi
           mkdir -p src-tauri/gen/android/app/src/main/res/xml
           cat > src-tauri/gen/android/app/src/main/res/xml/file_paths.xml <<'EOF'
@@ -156,22 +159,107 @@ jobs:
           </paths>
           EOF
 
-          # 4. Patch MainActivity.kt:
+          # 4. Create SshKeepAliveService.kt + Patch MainActivity.kt:
+          #    - Foreground service keeps Rust SSH TCP sockets alive when Android app is backgrounded
           #    - Native WindowInsets padding so nothing ever overlaps the top status bar
-          #    - ISSHAndroidUpdater JS bridge for in-app APK download with live progress + native installer
+          #    - ISSHAndroidUpdater & ISSHAndroidKeepAlive JS bridges
           MAIN_ACT=$(find src-tauri/gen/android/app/src/main/java -name "MainActivity.kt" | head -n 1)
           if [ -n "$MAIN_ACT" ]; then
             PKG_LINE=$(head -n 1 "$MAIN_ACT")
+            KEEPALIVE_SVC="$(dirname "$MAIN_ACT")/SshKeepAliveService.kt"
+            printf '%s\n\n' "$PKG_LINE" > "$KEEPALIVE_SVC"
+            cat >> "$KEEPALIVE_SVC" <<'EOF'
+          import android.app.Notification
+          import android.app.NotificationChannel
+          import android.app.NotificationManager
+          import android.app.PendingIntent
+          import android.app.Service
+          import android.content.Intent
+          import android.content.pm.ServiceInfo
+          import android.os.Build
+          import android.os.IBinder
+
+          class SshKeepAliveService : Service() {
+            companion object {
+              const val CHANNEL_ID = "issh_ssh_keepalive"
+              const val NOTIF_ID = 1001
+              const val EXTRA_COUNT = "session_count"
+            }
+
+            override fun onBind(intent: Intent?): IBinder? = null
+
+            override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
+              val count = intent?.getIntExtra(EXTRA_COUNT, 1) ?: 1
+              if (count <= 0) {
+                stopForeground(STOP_FOREGROUND_REMOVE)
+                stopSelf()
+                return START_NOT_STICKY
+              }
+              ensureChannel()
+              val notif = buildNotification(count)
+              if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                startForeground(NOTIF_ID, notif, ServiceInfo.FOREGROUND_SERVICE_TYPE_DATA_SYNC)
+              } else {
+                startForeground(NOTIF_ID, notif)
+              }
+              return START_STICKY
+            }
+
+            private fun ensureChannel() {
+              if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                val mgr = getSystemService(NotificationManager::class.java)
+                if (mgr.getNotificationChannel(CHANNEL_ID) == null) {
+                  val ch = NotificationChannel(
+                    CHANNEL_ID,
+                    "SSH 后台保活",
+                    NotificationManager.IMPORTANCE_LOW
+                  ).apply {
+                    description = "保持 SSH 会话在后台不断连"
+                    setShowBadge(false)
+                  }
+                  mgr.createNotificationChannel(ch)
+                }
+              }
+            }
+
+            private fun buildNotification(count: Int): Notification {
+              val openIntent = Intent(this, MainActivity::class.java).apply {
+                flags = Intent.FLAG_ACTIVITY_SINGLE_TOP or Intent.FLAG_ACTIVITY_CLEAR_TOP
+              }
+              val pi = PendingIntent.getActivity(
+                this,
+                0,
+                openIntent,
+                PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
+              )
+              val builder = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                Notification.Builder(this, CHANNEL_ID)
+              } else {
+                @Suppress("DEPRECATION")
+                Notification.Builder(this)
+              }
+              return builder
+                .setContentTitle("ISSH")
+                .setContentText("$count 个 ISSH 会话 running")
+                .setSmallIcon(applicationInfo.icon)
+                .setOngoing(true)
+                .setContentIntent(pi)
+                .build()
+            }
+          }
+          EOF
             printf '%s\n\n' "$PKG_LINE" > "$MAIN_ACT"
             cat >> "$MAIN_ACT" <<'EOF'
           import android.content.Intent
           import android.graphics.Color
+          import android.os.Build
           import android.os.Bundle
           import android.view.View
           import android.webkit.JavascriptInterface
           import android.webkit.WebView
           import android.widget.Toast
           import androidx.activity.OnBackPressedCallback
+          import androidx.core.content.ContextCompat
           import androidx.core.content.FileProvider
           import androidx.core.view.ViewCompat
           import androidx.core.view.WindowCompat
@@ -226,6 +314,31 @@ jobs:
               super.onWebViewCreate(webView)
               appWebView = webView
               webView.addJavascriptInterface(AndroidUpdaterBridge(this, webView), "ISSHAndroidUpdater")
+              webView.addJavascriptInterface(AndroidKeepAliveBridge(this), "ISSHAndroidKeepAlive")
+            }
+
+            private class AndroidKeepAliveBridge(private val activity: MainActivity) {
+              @JavascriptInterface
+              fun setActiveSessions(count: Int) {
+                activity.runOnUiThread {
+                  try {
+                    val intent = Intent(activity, SshKeepAliveService::class.java).apply {
+                      putExtra(SshKeepAliveService.EXTRA_COUNT, count)
+                    }
+                    if (count > 0) {
+                      if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                        ContextCompat.startForegroundService(activity, intent)
+                      } else {
+                        activity.startService(intent)
+                      }
+                    } else {
+                      activity.stopService(intent)
+                    }
+                  } catch (_: Exception) {
+                    // Ignore foreground service restriction on background start
+                  }
+                }
+              }
             }
 
             private class AndroidUpdaterBridge(

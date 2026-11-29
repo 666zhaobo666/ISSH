@@ -1,6 +1,7 @@
 import { useEffect, useState } from 'react';
 import { Activity, Cpu, HardDrive, Network, Server } from 'lucide-react';
 import type { SystemMetrics } from '@issh/core';
+import { CustomSelect } from './CustomSelect';
 
 function formatBytes(bytes: number): string {
   if (bytes <= 0) return '0 B';
@@ -182,20 +183,20 @@ export function MetricsSidebar({
               <Network className="h-3.5 w-3.5 text-violet-400" />
               网络
             </span>
-            <select
+            <CustomSelect
               value={selectedIface}
-              onChange={(e) => {
-                setSelectedIface(e.target.value);
+              mono
+              align="right"
+              className="max-w-[130px] py-0.5 text-[11px]"
+              options={metrics.network.map((net) => ({
+                value: net.interfaceName,
+                label: net.interfaceName,
+              }))}
+              onChange={(val) => {
+                setSelectedIface(val);
                 setNetHistory([]);
               }}
-              className="max-w-[130px] truncate rounded border border-white/10 bg-[#0b0f17] px-1.5 py-0.5 font-mono text-[11px] text-slate-200 outline-none focus:border-sky-500"
-            >
-              {metrics.network.map((net) => (
-                <option key={net.interfaceName} value={net.interfaceName}>
-                  {net.interfaceName}
-                </option>
-              ))}
-            </select>
+            />
           </div>
 
           {activeNet && (

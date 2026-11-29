@@ -1,6 +1,7 @@
-import { useMemo, useState } from 'react';
+import { useEffect, useMemo, useState } from 'react';
 import { FileKey2, Lock, Search, X } from 'lucide-react';
 import type { SshKey } from '@issh/core';
+import { pushBackHandler } from '../utils/backStack';
 
 interface KeyPickerModalProps {
   keys: SshKey[];
@@ -15,6 +16,13 @@ interface KeyPickerModalProps {
  */
 export function KeyPickerModal({ keys, onSelect, onClose }: KeyPickerModalProps) {
   const [q, setQ] = useState('');
+
+  useEffect(() => {
+    return pushBackHandler(() => {
+      onClose();
+      return true;
+    });
+  }, [onClose]);
 
   const filtered = useMemo(() => {
     const term = q.trim().toLowerCase();

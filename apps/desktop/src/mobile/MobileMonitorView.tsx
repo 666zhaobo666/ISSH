@@ -10,6 +10,7 @@ import {
 } from 'lucide-react';
 import type { SystemMetrics } from '@issh/core';
 import type { AppSshTransport } from '../transport';
+import { CustomSelect } from '../components/CustomSelect';
 import { useDialog } from '../components/DialogProvider';
 
 interface MobileMonitorViewProps {
@@ -167,17 +168,17 @@ export function MobileMonitorView({
               <Network className="h-4 w-4 text-emerald-400" /> 实时网络
             </span>
             {metrics.network.length > 0 && (
-              <select
+              <CustomSelect
                 value={iface}
-                onChange={(e) => setIface(e.target.value)}
-                className="h-8 rounded-lg border border-white/10 bg-[#090d14] px-2 font-mono text-xs text-slate-200 outline-none"
-              >
-                {metrics.network.map((n) => (
-                  <option key={n.interfaceName} value={n.interfaceName}>
-                    {n.interfaceName}
-                  </option>
-                ))}
-              </select>
+                mono
+                align="right"
+                className="h-8 max-w-[150px] px-2.5"
+                options={metrics.network.map((n) => ({
+                  value: n.interfaceName,
+                  label: n.interfaceName,
+                }))}
+                onChange={setIface}
+              />
             )}
           </div>
           <div className="grid grid-cols-2 gap-3 font-mono">

@@ -140,8 +140,9 @@ pub async fn ssh_connect(
     let session_id = Uuid::new_v4().to_string();
 
     let russh_cfg = Arc::new(Config {
-        inactivity_timeout: Some(Duration::from_secs(3600)),
+        inactivity_timeout: None,
         keepalive_interval: Some(Duration::from_secs(15)),
+        keepalive_max: 8,
         ..Default::default()
     });
 
