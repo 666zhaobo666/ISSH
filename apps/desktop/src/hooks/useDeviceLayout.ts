@@ -28,23 +28,40 @@ function detectDeviceMode(): { mode: DeviceMode; isTouch: boolean; isAndroidApp:
 export function useDeviceLayout() {
   const [info, setInfo] = useState(detectDeviceMode);
   const [keyboardOpen, setKeyboardOpen] = useState(false);
+  const [viewportHeight, setViewportHeight] = useState<number>(() =>
+    typeof window !== 'undefined'
+      ? Math.round(window.visualViewport?.height ?? window.innerHeight)
+      : 0
+  );
+  const [viewportOffsetTop, setViewportOffsetTop] = useState<number>(() =>
+    typeof window !== 'undefined'
+      ? Math.round(window.visualViewport?.offsetTop ?? 0)
+      : 0
+  );
 
   useEffect(() => {
-    const update = () => setInfo(detectDeviceMode());
-    window.addEventListener('resize', update);
-
     const vv = window.visualViewport;
     let baseHeight = window.innerHeight;
-    const onVvResize = () => {
-      if (!vv) return;
-      if (vv.height > baseHeight) baseHeight = vv.height;
-      setKeyboardOpen(baseHeight - vv.height > 140);
+
+    const syncViewport = () => {
+      setInfo(detectDeviceMode());
+      const h = Math.round(vv?.height ?? window.innerHeight);
+      const top = Math.round(vv?.offsetTop ?? 0);
+      if (h > baseHeight) baseHeight = h;
+      setKeyboardOpen(baseHeight - h > 140);
+      setViewportHeight(h);
+      setViewportOffsetTop(top);
     };
-    vv?.addEventListener('resize', onVvResize);
+
+    syncViewport();
+    window.addEventListener('resize', syncViewport);
+    vv?.addEventListener('resize', syncViewport);
+    vv?.addEventListener('scroll', syncViewport);
 
     return () => {
-      window.removeEventListener('resize', update);
-      vv?.removeEventListener('resize', onVvResize);
+      window.removeEventListener('resize', syncViewport);
+      vv?.removeEventListener('resize', syncViewport);
+      vv?.removeEventListener('scroll', syncViewport);
     };
   }, []);
 
@@ -52,5 +69,7 @@ export function useDeviceLayout() {
     ...info,
     isMobileOrTablet: info.mode === 'phone' || info.mode === 'tablet',
     keyboardOpen,
+    viewportHeight,
+    viewportOffsetTop,
   };
 }

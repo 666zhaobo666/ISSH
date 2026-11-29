@@ -95,6 +95,11 @@ import {
 } from './utils/appVersion';
 import { dispatchBackStack } from './utils/backStack';
 import {
+  readFeatureFlags,
+  writeFeatureFlags,
+  type FeatureFlags,
+} from './utils/featureFlags';
+import {
   loadAiSettings,
   saveAiSettings,
   type AiSettingsState,
@@ -142,8 +147,15 @@ export function App() {
   const [bottomTab, setBottomTab] = useState<'files' | 'commands'>('files');
   const [processTabIds, setProcessTabIds] = useState<string[]>([]);
   const [activeView, setActiveView] = useState<'hosts' | 'terminal' | 'process'>('hosts');
-  const { mode: deviceMode, isMobileOrTablet, keyboardOpen } = useDeviceLayout();
+  const {
+    mode: deviceMode,
+    isMobileOrTablet,
+    keyboardOpen,
+    viewportHeight,
+    viewportOffsetTop,
+  } = useDeviceLayout();
   const [mobileTab, setMobileTab] = useState<MobileNavTab>('hosts');
+  const [features, setFeatures] = useState<FeatureFlags>(readFeatureFlags);
   const [showMetrics, setShowMetrics] = useState(true);
   const [showAi, setShowAi] = useState(false);
   const [showDownload, setShowDownload] = useState(false);
@@ -187,6 +199,7 @@ export function App() {
     setHosts(bundle.hosts);
     setAiSettings(bundle.aiSettings);
     setThemeId(bundle.appearance.terminalThemeId);
+    setFeatures(readFeatureFlags());
     // Notify SavedCommandsPane & other localStorage-backed panes to refresh immediately
     window.dispatchEvent(new CustomEvent(SAVED_COMMANDS_UPDATED_EVENT));
     window.setTimeout(() => {
@@ -519,6 +532,14 @@ export function App() {
   const handleUpdateAiSettings = (next: AiSettingsState) => {
     setAiSettings(next);
     saveAiSettings(next);
+  };
+
+  const handleUpdateFeatures = (next: FeatureFlags) => {
+    setFeatures(next);
+    writeFeatureFlags(next);
+    if (!next.fileManager && bottomTab === 'files') {
+      setBottomTab('commands');
+    }
   };
 
   const openSettings = (tab: SettingsTab = 'providers') => {
@@ -904,9 +925,12 @@ export function App() {
     };
   }, []);
 
-  // Poll zero-intrusion system metrics every 1.5s for the active connected tab
+  // Poll zero-intrusion system metrics every 1.5s for the active connected tab (skipped when metrics disabled)
   useEffect(() => {
-    const sid = activeTab?.status === 'connected' ? activeTab.sessionId : null;
+    const sid =
+      features.metrics && activeTab?.status === 'connected'
+        ? activeTab.sessionId
+        : null;
     if (!sid) {
       setMetrics(null);
       return;
@@ -982,7 +1006,7 @@ export function App() {
       cancelled = true;
       clearInterval(timer);
     };
-  }, [activeTab?.sessionId, activeTab?.status]);
+  }, [activeTab?.sessionId, activeTab?.status, features.metrics]);
 
   // On Web browser, require login before entering workspace (Desktop stays 100% free & offline)
   if (!isTauriRuntime() && !cloudUser) {
@@ -1025,6 +1049,9 @@ export function App() {
         <MobileShell
           isTablet={deviceMode === 'tablet'}
           keyboardOpen={keyboardOpen}
+          viewportHeight={viewportHeight}
+          viewportOffsetTop={viewportOffsetTop}
+          features={features}
           activeTab={mobileTab}
           onChangeTab={setMobileTab}
           hosts={hosts}
@@ -1081,9 +1108,11 @@ export function App() {
           settings={aiSettings}
           uiMode={uiMode}
           terminalThemeId={themeId}
+          features={features}
           onChangeSettings={handleUpdateAiSettings}
           onChangeUiMode={setUiMode}
           onChangeTerminalTheme={handleThemeChange}
+          onChangeFeatures={handleUpdateFeatures}
           onProfileImported={(bundle: IsshUserProfileBundle) => {
             setHosts(bundle.hosts);
             setAiSettings(bundle.aiSettings);
@@ -1403,8 +1432,8 @@ export function App() {
 
       {/* Main Workspace */}
       <div className="flex min-h-0 flex-1">
-        {/* Left: Real-time System Metrics (hidden in Hosts Manager view) */}
-        {activeView !== 'hosts' && tabs.length > 0 && showMetrics && (
+        {/* Left: Real-time System Metrics (hidden in Hosts Manager view or when disabled in settings) */}
+        {features.metrics && activeView !== 'hosts' && tabs.length > 0 && showMetrics && (
           <MetricsSidebar
             metrics={metrics}
             connected={activeTab?.status === 'connected'}
@@ -1470,6 +1499,7 @@ export function App() {
                     error={tab.error}
                     hostLabel={`${tab.host.username}@${tab.host.host}:${tab.host.port}`}
                     active={tab.tabId === activeTabId}
+                    disableAutoFocus={features.commandInput}
                     theme={currentTheme.theme}
                     transport={appTransport}
                     onReady={setPtySize}
@@ -1492,38 +1522,47 @@ export function App() {
                 </div>
               )}
             </div>
-            <TerminalCommandInput
-              disabled={activeTab?.status !== 'connected'}
-              isMobile={false}
-              onExecute={(payload) => {
-                if (activeTab?.sessionId) {
-                  void appTransport.writePty(activeTab.sessionId, payload);
+            {features.commandInput && (
+              <TerminalCommandInput
+                disabled={activeTab?.status !== 'connected'}
+                isMobile={false}
+                focusKey={
+                  activeView === 'terminal' && activeTab?.status === 'connected'
+                    ? activeTab.tabId
+                    : null
                 }
-              }}
-            />
+                onExecute={(payload) => {
+                  if (activeTab?.sessionId) {
+                    void appTransport.writePty(activeTab.sessionId, payload);
+                  }
+                }}
+              />
+            )}
           </section>
 
           {/* File Manager & Saved Commands Pane */}
           <section className="flex min-h-0 flex-[2] flex-col bg-[#0d121c]">
             <div className="flex items-center justify-between border-b border-white/5 px-3 py-1 text-xs text-slate-400">
               <div className="flex items-center gap-1">
-                <button
-                  type="button"
-                  onClick={() => setBottomTab('files')}
-                  className={`flex items-center gap-1.5 rounded px-2.5 py-1 transition ${
-                    bottomTab === 'files'
-                      ? 'bg-white/10 text-slate-100'
-                      : 'text-slate-400 hover:text-slate-200'
-                  }`}
-                >
-                  <FolderTree className="h-3.5 w-3.5 text-amber-400" />
-                  <span>文件管理</span>
-                </button>
+                {features.fileManager && (
+                  <button
+                    type="button"
+                    onClick={() => setBottomTab('files')}
+                    className={`flex items-center gap-1.5 rounded px-2.5 py-1 transition ${
+                      bottomTab === 'files'
+                        ? 'bg-white/10 text-slate-100'
+                        : 'text-slate-400 hover:text-slate-200'
+                    }`}
+                  >
+                    <FolderTree className="h-3.5 w-3.5 text-amber-400" />
+                    <span>文件管理</span>
+                  </button>
+                )}
                 <button
                   type="button"
                   onClick={() => setBottomTab('commands')}
                   className={`flex items-center gap-1.5 rounded px-2.5 py-1 transition ${
-                    bottomTab === 'commands'
+                    bottomTab === 'commands' || !features.fileManager
                       ? 'bg-white/10 text-slate-100'
                       : 'text-slate-400 hover:text-slate-200'
                   }`}
@@ -1537,14 +1576,20 @@ export function App() {
               </span>
             </div>
             <div className="min-h-0 flex-1">
-              <div className={`h-full ${bottomTab === 'files' ? 'block' : 'hidden'}`}>
-                <FileManagerPane
-                  sessionId={activeTab?.sessionId ?? null}
-                  terminalCwd={activeTab?.cwd ?? '~'}
-                  transport={appTransport}
-                />
-              </div>
-              <div className={`h-full ${bottomTab === 'commands' ? 'block' : 'hidden'}`}>
+              {features.fileManager && (
+                <div className={`h-full ${bottomTab === 'files' ? 'block' : 'hidden'}`}>
+                  <FileManagerPane
+                    sessionId={activeTab?.sessionId ?? null}
+                    terminalCwd={activeTab?.cwd ?? '~'}
+                    transport={appTransport}
+                  />
+                </div>
+              )}
+              <div
+                className={`h-full ${
+                  bottomTab === 'commands' || !features.fileManager ? 'block' : 'hidden'
+                }`}
+              >
                 <SavedCommandsPane
                   connected={activeTab?.status === 'connected'}
                   onSendCommand={handleSendCommand}
@@ -1589,14 +1634,17 @@ export function App() {
         settings={aiSettings}
         uiMode={uiMode}
         terminalThemeId={themeId}
+        features={features}
         onChangeSettings={handleUpdateAiSettings}
         onChangeUiMode={setUiMode}
         onChangeTerminalTheme={handleThemeChange}
+        onChangeFeatures={handleUpdateFeatures}
         onProfileImported={(bundle: IsshUserProfileBundle) => {
           setHosts(bundle.hosts);
           setAiSettings(bundle.aiSettings);
           setUiMode(bundle.appearance.uiMode);
           setThemeId(bundle.appearance.terminalThemeId);
+          setFeatures(readFeatureFlags());
         }}
         cloudUser={cloudUser}
         syncStatus={syncStatus}

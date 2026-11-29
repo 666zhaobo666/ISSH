@@ -45,6 +45,7 @@ import { MobileHostsView } from './MobileHostsView';
 import { MobileFileManager } from './MobileFileManager';
 import { MobileMonitorView } from './MobileMonitorView';
 import { pushBackHandler } from '../utils/backStack';
+import type { FeatureFlags } from '../utils/featureFlags';
 
 export type MobileNavTab = 'hosts' | 'terminal' | 'files' | 'metrics' | 'ai';
 
@@ -60,6 +61,9 @@ export interface MobileSessionTab {
 interface MobileShellProps {
   isTablet: boolean;
   keyboardOpen: boolean;
+  viewportHeight: number;
+  viewportOffsetTop: number;
+  features: FeatureFlags;
   activeTab: MobileNavTab;
   onChangeTab: (tab: MobileNavTab) => void;
   hosts: HostConfig[];
@@ -108,6 +112,9 @@ const NAV_ITEMS: Array<{
 export function MobileShell({
   isTablet,
   keyboardOpen,
+  viewportHeight,
+  viewportOffsetTop,
+  features,
   activeTab,
   onChangeTab,
   hosts,
@@ -153,6 +160,17 @@ export function MobileShell({
       return true;
     });
   }, [tabMenuTarget]);
+
+  const visibleNavItems = NAV_ITEMS.filter((item) => {
+    if (item.id === 'files' && !features.fileManager) return false;
+    if (item.id === 'metrics' && !features.metrics) return false;
+    return true;
+  });
+
+  useEffect(() => {
+    if (activeTab === 'files' && !features.fileManager) onChangeTab('terminal');
+    if (activeTab === 'metrics' && !features.metrics) onChangeTab('terminal');
+  }, [activeTab, features.fileManager, features.metrics, onChangeTab]);
 
   const clearTabLongPress = () => {
     if (tabLongPressRef.current) {
@@ -211,7 +229,13 @@ export function MobileShell({
     );
 
   return (
-    <div className="flex h-[100dvh] w-screen flex-col overflow-hidden bg-[#0b0f17] pt-[env(safe-area-inset-top)] text-slate-100">
+    <div
+      style={{
+        height: viewportHeight > 0 ? `${viewportHeight}px` : '100dvh',
+        top: `${viewportOffsetTop}px`,
+      }}
+      className="fixed inset-x-0 flex w-screen flex-col overflow-hidden bg-[#0b0f17] pt-[env(safe-area-inset-top)] text-slate-100"
+    >
       <div className="flex min-h-0 flex-1 overflow-hidden">
         {/* TABLET LEFT NAVIGATION RAIL (Termius Touch Tablet Style) */}
         {isTablet && (
@@ -220,7 +244,7 @@ export function MobileShell({
               <div className="mb-2 flex h-11 w-11 items-center justify-center rounded-2xl border border-white/10 bg-[#090d14] p-1.5">
                 <img src="./favicon.png" alt="ISSH" className="h-full w-full" />
               </div>
-              {NAV_ITEMS.map((item) => {
+              {visibleNavItems.map((item) => {
                 const Icon = item.icon;
                 const active = activeTab === item.id;
                 return (
@@ -417,6 +441,7 @@ export function MobileShell({
                       error={tab.error}
                       hostLabel={`${tab.host.username}@${tab.host.host}:${tab.host.port}`}
                       active={tab.tabId === activeSessionTabId && activeTab === 'terminal'}
+                      disableAutoFocus={features.commandInput}
                       theme={terminalTheme}
                       transport={transport}
                       onReady={onReadyPty}
@@ -442,15 +467,17 @@ export function MobileShell({
                   </div>
                 )}
               </div>
-              <TerminalCommandInput
-                disabled={currentSessionTab?.status !== 'connected'}
-                isMobile={true}
-                onExecute={(payload) => {
-                  if (currentSessionTab?.sessionId) {
-                    void transport.writePty(currentSessionTab.sessionId, payload);
-                  }
-                }}
-              />
+              {features.commandInput && (
+                <TerminalCommandInput
+                  disabled={currentSessionTab?.status !== 'connected'}
+                  isMobile={true}
+                  onExecute={(payload) => {
+                    if (currentSessionTab?.sessionId) {
+                      void transport.writePty(currentSessionTab.sessionId, payload);
+                    }
+                  }}
+                />
+              )}
               <TerminalKeybar
                 disabled={currentSessionTab?.status !== 'connected'}
                 onSendSequence={(seq) => {
@@ -507,7 +534,7 @@ export function MobileShell({
           {/* PHONE BOTTOM 5-TAB NAVIGATION BAR (auto-hidden when keyboard opens) */}
           {!isTablet && !keyboardOpen && (
             <nav className="grid shrink-0 grid-cols-5 border-t border-white/10 bg-[#101622] pb-[env(safe-area-inset-bottom)]">
-              {NAV_ITEMS.map((item) => {
+              {visibleNavItems.map((item) => {
                 const Icon = item.icon;
                 const active = activeTab === item.id;
                 return (

@@ -2,6 +2,11 @@ import type { HostConfig, SshKey } from '@issh/core';
 import type { AiSettingsState } from './settingsStore';
 import { loadAiSettings, saveAiSettings } from './settingsStore';
 import { readSshKeys, writeSshKeys } from '../keys/sshKeyStore';
+import {
+  readFeatureFlags,
+  writeFeatureFlags,
+  type FeatureFlags,
+} from '../utils/featureFlags';
 
 /**
  * Account-ready unified user profile bundle (Schema v1).
@@ -26,6 +31,7 @@ export interface IsshUserProfileBundle {
     uiMode: 'dark' | 'light';
     terminalThemeId: string;
   };
+  features?: FeatureFlags;
 }
 
 const HOSTS_KEY = 'issh.hosts.v1';
@@ -88,6 +94,7 @@ export function exportUserProfile(includeSecrets: boolean): IsshUserProfileBundl
     savedCommands,
     aiSettings: sanitizedAi,
     appearance: { uiMode, terminalThemeId },
+    features: readFeatureFlags(),
   };
 }
 
@@ -114,6 +121,16 @@ export function importUserProfile(rawJson: string): IsshUserProfileBundle {
   }
   if (parsed.appearance?.terminalThemeId) {
     localStorage.setItem(THEME_KEY, parsed.appearance.terminalThemeId);
+  }
+  if (parsed.features) {
+    writeFeatureFlags(
+      {
+        commandInput: parsed.features.commandInput ?? true,
+        metrics: parsed.features.metrics ?? true,
+        fileManager: parsed.features.fileManager ?? true,
+      },
+      { notifySync: false }
+    );
   }
 
   return exportUserProfile(true);

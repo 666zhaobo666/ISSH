@@ -25,6 +25,7 @@ interface TerminalPaneProps {
   error?: string;
   hostLabel: string;
   active: boolean;
+  disableAutoFocus?: boolean;
   theme: ITheme;
   transport: ISshTransport;
   onReady?: (size: PtySize) => void;
@@ -38,6 +39,7 @@ export function TerminalPane({
   error,
   hostLabel,
   active,
+  disableAutoFocus = false,
   theme,
   transport,
   onReady,
@@ -459,11 +461,13 @@ export function TerminalPane({
     const term = termRef.current;
     if (!active || !term) return;
     fitRef.current?.fit();
-    term.focus();
+    if (!disableAutoFocus) {
+      term.focus();
+    }
     if (sessionId) {
       void transport.resizePty(sessionId, { cols: term.cols, rows: term.rows });
     }
-  }, [active, sessionId, transport]);
+  }, [active, disableAutoFocus, sessionId, transport]);
 
   useEffect(() => {
     const close = () => setCtxMenu(null);

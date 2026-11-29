@@ -14,6 +14,8 @@ interface TerminalCommandInputProps {
   /** True on Android/iOS phones, tablets, and mobile Web browsers (Enter=newline, Button=send).
    *  False on PC Desktop and desktop Web browsers (Enter=send, Shift+Enter=newline). */
   isMobile: boolean;
+  /** When changed on Desktop, focuses the command input automatically. */
+  focusKey?: string | null;
   onExecute: (payload: string) => void;
 }
 
@@ -231,6 +233,7 @@ function highlightShellLines(code: string): ReactNode[] {
 export function TerminalCommandInput({
   disabled = false,
   isMobile,
+  focusKey,
   onExecute,
 }: TerminalCommandInputProps) {
   const [value, setValue] = useState('');
@@ -282,10 +285,27 @@ export function TerminalCommandInput({
     });
   };
 
+  // Prioritize focusing the command input on Desktop when a session activates
+  useEffect(() => {
+    if (!isMobile && !disabled && !collapsed && focusKey) {
+      textareaRef.current?.focus();
+    }
+  }, [isMobile, disabled, collapsed, focusKey]);
+
   const handleSend = () => {
     if (disabled) return;
+    // Empty input sends a plain Enter (\r), matching native terminal Enter behavior
+    if (!value.trim()) {
+      onExecute('\r');
+      setValue('');
+      return;
+    }
     const payload = prepareCommandForPty(value);
-    if (!payload) return;
+    if (!payload) {
+      onExecute('\r');
+      setValue('');
+      return;
+    }
     onExecute(payload);
     const trimmed = value.trim();
     if (trimmed) {
@@ -429,12 +449,12 @@ export function TerminalCommandInput({
           </button>
         )}
 
-        {/* Send button */}
+        {/* Send button (empty input also allowed -> sends Enter \r) */}
         <button
           type="button"
-          disabled={disabled || !value.trim()}
+          disabled={disabled}
           onClick={handleSend}
-          title={isMobile ? '发送命令' : '发送命令 (Enter)'}
+          title={isMobile ? '发送（空内容发送回车）' : '发送命令 / 空内容回车 (Enter)'}
           className="flex h-9 shrink-0 items-center justify-center gap-1 rounded-xl bg-sky-500 px-3 text-xs font-medium text-white transition hover:bg-sky-400 active:scale-95 disabled:opacity-40"
         >
           <CornerDownLeft className="h-3.5 w-3.5" />

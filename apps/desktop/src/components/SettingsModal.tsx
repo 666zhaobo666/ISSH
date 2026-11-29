@@ -54,6 +54,7 @@ import {
 } from '../utils/appVersion';
 import { isTauriRuntime } from '../transport/runtime';
 import { useDeviceLayout } from '../hooks/useDeviceLayout';
+import type { FeatureFlags } from '../utils/featureFlags';
 import { SshKeyManager } from './SshKeyManager';
 
 export type SettingsTab =
@@ -71,9 +72,11 @@ interface SettingsModalProps {
   settings: AiSettingsState;
   uiMode: 'dark' | 'light';
   terminalThemeId: string;
+  features?: FeatureFlags;
   onChangeSettings: (next: AiSettingsState) => void;
   onChangeUiMode: (mode: 'dark' | 'light') => void;
   onChangeTerminalTheme: (id: string) => void;
+  onChangeFeatures?: (next: FeatureFlags) => void;
   onProfileImported: (bundle: IsshUserProfileBundle) => void;
   cloudUser?: CloudUser | null;
   syncStatus?: SyncStatusState;
@@ -100,9 +103,11 @@ export function SettingsModal({
   settings,
   uiMode,
   terminalThemeId,
+  features,
   onChangeSettings,
   onChangeUiMode,
   onChangeTerminalTheme,
+  onChangeFeatures,
   onProfileImported,
   cloudUser = null,
   syncStatus = 'idle',
@@ -1403,6 +1408,59 @@ export function SettingsModal({
                     })}
                   </div>
                 </div>
+
+                {features && onChangeFeatures && (
+                  <div>
+                    <div className="mb-2 font-semibold text-white">工作台功能开关</div>
+                    <div className="space-y-2">
+                      {(
+                        [
+                          {
+                            key: 'commandInput',
+                            title: '智能命令输入框',
+                            desc: '在终端底部显示支持多行解析（含 \\ 续行）与语法高亮的命令输入框',
+                          },
+                          {
+                            key: 'metrics',
+                            title: '实时性能监控',
+                            desc: '连接后定时采集 CPU、内存、网络、磁盘与进程（关闭可节省服务器资源）',
+                          },
+                          {
+                            key: 'fileManager',
+                            title: 'SFTP 文件管理',
+                            desc: '显示远程文件目录浏览、上传下载与在线编辑面板',
+                          },
+                        ] as const
+                      ).map((item) => {
+                        const enabled = features[item.key];
+                        return (
+                          <label
+                            key={item.key}
+                            className="flex cursor-pointer items-center justify-between gap-3 rounded-xl border border-white/10 bg-white/[0.02] px-3.5 py-3 transition hover:border-white/20"
+                          >
+                            <div className="min-w-0">
+                              <div className="font-medium text-white">{item.title}</div>
+                              <div className="mt-0.5 text-[11px] text-slate-400">
+                                {item.desc}
+                              </div>
+                            </div>
+                            <input
+                              type="checkbox"
+                              checked={enabled}
+                              onChange={(e) =>
+                                onChangeFeatures({
+                                  ...features,
+                                  [item.key]: e.target.checked,
+                                })
+                              }
+                              className="h-4 w-4 shrink-0 accent-sky-500"
+                            />
+                          </label>
+                        );
+                      })}
+                    </div>
+                  </div>
+                )}
               </div>
             )}
 
