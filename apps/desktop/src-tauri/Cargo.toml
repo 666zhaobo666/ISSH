@@ -1,6 +1,6 @@
 [package]
 name = "issh-desktop"
-version = "0.1.27"
+version = "0.1.28"
 description = "ISSH — Modern AI SSH Workspace"
 authors = ["ISSH"]
 edition = "2021"

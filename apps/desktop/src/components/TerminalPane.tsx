@@ -73,7 +73,9 @@ export function TerminalPane({
   onRegisterContext,
   onReconnect,
 }: TerminalPaneProps) {
+  const paneRef = useRef<HTMLDivElement>(null);
   const containerRef = useRef<HTMLDivElement>(null);
+  const touchOverlayRef = useRef<HTMLDivElement>(null);
   const termRef = useRef<Terminal | null>(null);
   const fitRef = useRef<FitAddon | null>(null);
   const sessionIdRef = useRef<string | null>(sessionId);
@@ -81,6 +83,7 @@ export function TerminalPane({
   const connectedPrintedRef = useRef(false);
   const [ctxMenu, setCtxMenu] = useState<{ x: number; y: number } | null>(null);
   const [copiedToast, setCopiedToast] = useState(false);
+  const [termFontSize, setTermFontSize] = useState<number>(loadTermFontSize);
   const [fontSizeToast, setFontSizeToast] = useState<number | null>(null);
   const fontToastTimerRef = useRef<number | null>(null);
   const [searchOpen, setSearchOpen] = useState(false);
@@ -237,9 +240,38 @@ export function TerminalPane({
       }
     }
 
+    let syncRafId: number | null = null;
+    const syncTouchOverlay = () => {
+      if (!isTouchEnv) return;
+      if (syncRafId !== null) return;
+      syncRafId = window.requestAnimationFrame(() => {
+        syncRafId = null;
+        const overlay = touchOverlayRef.current;
+        if (!overlay) return;
+        // Never overwrite DOM while user has an active native selection / dragging handles
+        if ((window.getSelection()?.toString() ?? '').length > 0) return;
+        const buf = term.buffer.active;
+        const startY = buf.viewportY;
+        const lines: string[] = [];
+        for (let i = 0; i < term.rows; i++) {
+          const line = buf.getLine(startY + i);
+          lines.push(line ? line.translateToString(true) : '');
+        }
+        const nextText = lines.join('\n');
+        if (overlay.textContent !== nextText) {
+          overlay.textContent = nextText;
+        }
+      });
+    };
+
+    const writeParsedDisposable = term.onWriteParsed(syncTouchOverlay);
+    const scrollDisposable = term.onScroll(syncTouchOverlay);
+    const resizeDisposable = term.onResize(syncTouchOverlay);
+
     fitAddon.fit();
     onReady?.({ cols: term.cols, rows: term.rows });
     term.writeln(`\x1b[36m连接主机 ${hostLabel}...\x1b[0m`);
+    syncTouchOverlay();
 
     // Handle Ctrl+Shift+C (Copy) & Ctrl+Shift+V (Paste) without triggering WebView2 DevTools
     term.attachCustomKeyEventHandler((ev) => {
@@ -357,7 +389,9 @@ export function TerminalPane({
             );
             if (clamped !== term.options.fontSize) {
               term.options.fontSize = clamped;
+              setTermFontSize(clamped);
               fitAddon.fit();
+              syncTouchOverlay();
               if (sid) {
                 void transport.resizePty(sid, { cols: term.cols, rows: term.rows });
               }
@@ -409,6 +443,7 @@ export function TerminalPane({
           const lines = Math.trunc(accumY / vStep);
           // swipe up (negative accumY) -> scroll up to older content; swipe down -> newer
           term.scrollLines(-lines);
+          syncTouchOverlay();
           accumY -= lines * vStep;
           accumX = 0;
           return;
@@ -458,19 +493,24 @@ export function TerminalPane({
       }
     };
 
-    container.addEventListener('touchstart', onTouchStart, { passive: true });
-    container.addEventListener('touchmove', onTouchMove, { passive: false });
-    container.addEventListener('touchend', onTouchEnd, { passive: true });
+    const gestureTarget = paneRef.current ?? container;
+    gestureTarget.addEventListener('touchstart', onTouchStart, { passive: true });
+    gestureTarget.addEventListener('touchmove', onTouchMove, { passive: false });
+    gestureTarget.addEventListener('touchend', onTouchEnd, { passive: true });
 
     termRef.current = term;
     fitRef.current = fitAddon;
 
     return () => {
+      if (syncRafId !== null) window.cancelAnimationFrame(syncRafId);
       container.removeEventListener('mouseup', onMouseUp);
-      container.removeEventListener('touchstart', onTouchStart);
-      container.removeEventListener('touchmove', onTouchMove);
-      container.removeEventListener('touchend', onTouchEnd);
+      gestureTarget.removeEventListener('touchstart', onTouchStart);
+      gestureTarget.removeEventListener('touchmove', onTouchMove);
+      gestureTarget.removeEventListener('touchend', onTouchEnd);
       observer.disconnect();
+      writeParsedDisposable.dispose();
+      scrollDisposable.dispose();
+      resizeDisposable.dispose();
       linkProviderDisposable.dispose();
       dataDisposable.dispose();
       term.dispose();
@@ -579,6 +619,7 @@ export function TerminalPane({
 
   return (
     <div
+      ref={paneRef}
       data-native-select={isTouchEnv ? 'true' : undefined}
       onPointerDown={(e) => {
         lastPointerTypeRef.current = e.pointerType;
@@ -587,11 +628,6 @@ export function TerminalPane({
         // Touch long-press: never open custom right-click menu; let Android/iOS show its native
         // floating selection / copy / paste bar directly on the live terminal.
         if (lastPointerTypeRef.current === 'touch') {
-          const sel = window.getSelection()?.toString() ?? '';
-          if (!sel) {
-            // Long-press on empty area / cursor: focus xterm's hidden textarea so OS shows native Paste
-            termRef.current?.focus();
-          }
           return;
         }
         // Physical mouse right-click (Desktop or Mobile with mouse attached)
@@ -608,6 +644,54 @@ export function TerminalPane({
       } ${active ? 'block' : 'hidden'}`}
     >
       <div ref={containerRef} className="h-full w-full" />
+      {/*
+        Touch-only 1:1 pixel-aligned transparent native selection & paste surface.
+        Sits directly over the live xterm canvas with zero mode switch or animation:
+        - Long-press text -> OS native selection handles & Copy/Select-All bar
+        - Long-press empty/cursor area -> OS native Paste bar (writes directly to PTY)
+        - Prevents xterm.js internal SelectionService from selecting whole lines on double-tap
+      */}
+      {isTouchEnv && (
+        <div
+          ref={touchOverlayRef}
+          data-native-select="true"
+          contentEditable={true}
+          suppressContentEditableWarning={true}
+          inputMode="none"
+          spellCheck={false}
+          autoCorrect="off"
+          autoCapitalize="off"
+          onBeforeInput={(e) => {
+            e.preventDefault();
+          }}
+          onCut={(e) => {
+            e.preventDefault();
+          }}
+          onCopy={() => {
+            triggerCopiedToast();
+          }}
+          onPaste={(e) => {
+            e.preventDefault();
+            const txt = e.clipboardData?.getData('text');
+            const sid = sessionIdRef.current;
+            if (sid && txt) {
+              void transport.writePty(sid, txt);
+            }
+          }}
+          style={{
+            fontFamily: '"JetBrainsMono Nerd Font", "Cascadia Code", Consolas, monospace',
+            fontSize: `${termFontSize}px`,
+            lineHeight: 1.35,
+            color: 'transparent',
+            caretColor: 'transparent',
+            userSelect: 'text',
+            WebkitUserSelect: 'text',
+            WebkitTouchCallout: 'default',
+            whiteSpace: 'pre',
+          }}
+          className="issh-touch-overlay absolute inset-0 z-10 overflow-hidden px-2 py-1.5 outline-none"
+        />
+      )}
       {searchOpen && (
         <div
           data-terminal-surface="true"

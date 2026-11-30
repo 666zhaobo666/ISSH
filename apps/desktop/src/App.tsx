@@ -1084,20 +1084,54 @@ export function App() {
     });
   };
 
-  // Auto-reconnect sessions dropped while the app was backgrounded. Android
-  // suspends sockets when the app leaves the foreground, killing the SSH
-  // connection; desktop/web benefit from the same recovery path.
+  // Auto-reconnect sessions dropped while the app was backgrounded, AND actively probe
+  // sessions still marked 'connected' (mobile OSes often freeze sockets silently in the
+  // background, leaving stale 'connected' UI even though the SSH/WS session is already dead).
   useEffect(() => {
-    const onForeground = () => {
-      if (document.visibilityState !== 'visible') return;
-      const dropped = tabsRef.current.filter((t) => t.status === 'disconnected');
-      for (const t of dropped) reconnectRef.current(t);
+    let hiddenAt = 0;
+    const checkingIds = new Set<string>();
+
+    const verifyAndRecover = () => {
+      if (document.visibilityState !== 'visible') {
+        hiddenAt = Date.now();
+        return;
+      }
+      const awayMs = hiddenAt > 0 ? Date.now() - hiddenAt : 0;
+      hiddenAt = 0;
+
+      for (const t of tabsRef.current) {
+        if (t.status === 'disconnected' || t.status === 'error') {
+          reconnectRef.current(t);
+          continue;
+        }
+        // If we came back from background (or after >1.5s away), run a fast liveness check
+        if (t.status === 'connected' && t.sessionId && awayMs >= 1500) {
+          const sid = t.sessionId;
+          if (checkingIds.has(sid)) continue;
+          checkingIds.add(sid);
+          void appTransport
+            .exec(sid, 'true', { timeoutMs: 3500 })
+            .catch(() => {
+              // Session is dead on the server/network — reconnect seamlessly
+              const cur = tabsRef.current.find((x) => x.tabId === t.tabId);
+              if (cur && cur.sessionId === sid && cur.status === 'connected') {
+                reconnectRef.current(cur);
+              }
+            })
+            .finally(() => {
+              checkingIds.delete(sid);
+            });
+        }
+      }
     };
-    document.addEventListener('visibilitychange', onForeground);
-    window.addEventListener('focus', onForeground);
+
+    document.addEventListener('visibilitychange', verifyAndRecover);
+    window.addEventListener('focus', verifyAndRecover);
+    window.addEventListener('pageshow', verifyAndRecover);
     return () => {
-      document.removeEventListener('visibilitychange', onForeground);
-      window.removeEventListener('focus', onForeground);
+      document.removeEventListener('visibilitychange', verifyAndRecover);
+      window.removeEventListener('focus', verifyAndRecover);
+      window.removeEventListener('pageshow', verifyAndRecover);
     };
   }, []);
 

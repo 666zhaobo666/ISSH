@@ -88,6 +88,17 @@ export class WebSocketSshTransport implements ISshTransport {
           p.reject(new Error('WebSocket 连接已断开'));
         }
         this.pending.clear();
+        // Notify all active SSH sessions immediately so UI status updates from 'connected' to 'disconnected'
+        // and foreground auto-reconnect can restore them cleanly instead of showing a stale 'connected' state.
+        for (const [, set] of this.statusListeners) {
+          for (const h of set) {
+            try {
+              h('disconnected', '连接已断开');
+            } catch {
+              // ignore listener errors
+            }
+          }
+        }
       };
       ws.onmessage = (ev) => {
         try {

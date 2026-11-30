@@ -25,8 +25,11 @@ body {
   -webkit-touch-callout: default !important;
 }
 
-.issh-touch-terminal .xterm-rows ::selection {
+.issh-touch-terminal .xterm-rows ::selection,
+.issh-touch-overlay::selection,
+.issh-touch-overlay *::selection {
   background-color: rgba(56, 189, 248, 0.35);
+  color: transparent;
 }
 
 /* High-contrast caret for the shell command input in both dark & light themes */
