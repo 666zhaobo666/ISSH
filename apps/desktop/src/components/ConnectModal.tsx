@@ -83,7 +83,7 @@ export function ConnectModal({
             const content = await invoke<string>('read_local_text_file', {
               path: firstPath,
             });
-            setPrivateKey(content.trim());
+            setPrivateKey(content.replace(/\r\n?/g, '\n').trim());
             const namePart = firstPath.split(/[/\\]/).pop() ?? firstPath;
             setKeyFileName(namePart);
           } catch (err) {
@@ -159,6 +159,7 @@ export function ConnectModal({
   if (!open) return null;
 
   const buildConfig = (): HostConfig => {
+    const normalizedKey = privateKey.replace(/\r\n?/g, '\n').trim();
     const auth: AuthMethod =
       authType === 'password'
         ? { type: 'password', password }
@@ -166,7 +167,7 @@ export function ConnectModal({
           ? { type: 'managedKey', keyId: selectedKeyId }
           : {
               type: 'privateKey',
-              privateKey,
+              privateKey: normalizedKey,
               passphrase: passphrase || undefined,
             };
 
@@ -194,10 +195,10 @@ export function ConnectModal({
   };
 
   const autoAddManualKey = () => {
-    const content = privateKey.trim();
+    const content = privateKey.replace(/\r\n?/g, '\n').trim();
     if (!content) return;
     const existing = readSshKeys();
-    if (existing.some((k) => k.privateKey.trim() === content)) return;
+    if (existing.some((k) => k.privateKey.replace(/\r\n?/g, '\n').trim() === content)) return;
     const now = Date.now();
     addSshKey({
       id: crypto.randomUUID(),
@@ -449,7 +450,7 @@ export function ConnectModal({
                   setKeyError(null);
                   try {
                     const txt = await f.text();
-                    setPrivateKey(txt.trim());
+                    setPrivateKey(txt.replace(/\r\n?/g, '\n').trim());
                     setKeyFileName(f.name);
                     setKeySource('manual');
                   } catch (err) {

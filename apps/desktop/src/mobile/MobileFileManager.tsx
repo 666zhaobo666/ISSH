@@ -1,15 +1,23 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import {
   ArrowUp,
+  Check,
+  CheckSquare,
+  ClipboardCopy,
   Download,
   Edit3,
+  FilePlus,
+  FolderInput,
   FolderPlus,
   Link2,
   MoreVertical,
-  PenLine,
   RefreshCw,
+  Shield,
+  TextCursorInput,
   Trash2,
   Upload,
+  X,
+  Zap,
 } from 'lucide-react';
 import type { SftpEntry, SftpReadResult } from '@issh/core';
 import type { AppSshTransport } from '../transport';
@@ -35,6 +43,10 @@ function formatPerm(mode: number): string {
   return chars[(mode >> 6) & 7] + chars[(mode >> 3) & 7] + chars[mode & 7];
 }
 
+function shQuote(s: string): string {
+  return `'${s.replace(/'/g, "'\\''")}'`;
+}
+
 export function MobileFileManager({
   sessionId,
   terminalCwd,
@@ -49,8 +61,196 @@ export function MobileFileManager({
   const [followTerminal, setFollowTerminal] = useState(true);
   const [sheetEntry, setSheetEntry] = useState<SftpEntry | null>(null);
   const [editorFile, setEditorFile] = useState<SftpReadResult | null>(null);
+  const [selectMode, setSelectMode] = useState(false);
+  const [selectedPaths, setSelectedPaths] = useState<Set<string>>(() => new Set());
   const homeDirRef = useRef<string | null>(null);
   const uploadRef = useRef<HTMLInputElement>(null);
+  const rowLongPressTimerRef = useRef<number | null>(null);
+  const rowLongPressedRef = useRef(false);
+
+  const clearRowLongPress = () => {
+    if (rowLongPressTimerRef.current) {
+      window.clearTimeout(rowLongPressTimerRef.current);
+      rowLongPressTimerRef.current = null;
+    }
+  };
+
+  const handleNewFile = async () => {
+    if (!sessionId) return;
+    const name = await dialog.prompt({
+      title: '新建文件',
+      placeholder: '请输入文件名（如 .env 或 notes.txt）',
+      confirmText: '创建',
+    });
+    if (!name?.trim()) return;
+    const target =
+      currentPath === '/' ? `/${name.trim()}` : `${currentPath}/${name.trim()}`;
+    try {
+      await transport.sftpWrite(sessionId, target, new Uint8Array());
+      await loadDir(currentPath);
+      setNotice(`已创建文件 ${name.trim()}`);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : String(err));
+    }
+  };
+
+  const handleMoveSingle = async (entry: SftpEntry) => {
+    if (!sessionId) return;
+    const targetDir = await dialog.prompt({
+      title: `移动「${entry.name}」到目录`,
+      defaultValue: currentPath,
+      placeholder: '请输入目标目录路径，如 /root/backup',
+      confirmText: '移动',
+    });
+    const cleanTarget = targetDir?.trim().replace(/\/+$/, '') || '';
+    if (!cleanTarget) return;
+    const dst = cleanTarget === '/' ? `/${entry.name}` : `${cleanTarget}/${entry.name}`;
+    if (dst === entry.path || cleanTarget === entry.path || cleanTarget.startsWith(`${entry.path}/`)) {
+      return;
+    }
+    setLoading(true);
+    try {
+      await transport.sftpRename(sessionId, entry.path, dst);
+      await loadDir(currentPath);
+      setNotice(`已移动到 ${cleanTarget}`);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : String(err));
+    } finally {
+      setLoading(false);
+    }
+  };
+
+  const handleChmodSingle = async (entry: SftpEntry) => {
+    if (!sessionId) return;
+    const defaultMode = (entry.permissions & 0o777).toString(8).padStart(3, '0');
+    const mode = await dialog.prompt({
+      title: `修改权限 - ${entry.name}`,
+      defaultValue: defaultMode,
+      placeholder: '例如 755 或 644',
+      confirmText: '应用',
+    });
+    const cleanMode = mode?.trim() ?? '';
+    if (!/^[0-7]{3,4}$/.test(cleanMode)) {
+      if (cleanMode) setError('权限格式无效，请输入 3~4 位八进制数字（如 755、644）');
+      return;
+    }
+    try {
+      const res = await transport.exec(
+        sessionId,
+        `chmod ${cleanMode} ${shQuote(entry.path)}`,
+        { timeoutMs: 15000 }
+      );
+      if (res.exitCode !== 0) {
+        throw new Error(res.stderr?.trim() || `chmod 失败 (exit ${res.exitCode})`);
+      }
+      await loadDir(currentPath);
+      setNotice(`已将权限修改为 ${cleanMode}`);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : String(err));
+    }
+  };
+
+  const handleFastRemoveSingle = async (entry: SftpEntry) => {
+    if (!sessionId) return;
+    const ok = await dialog.confirm({
+      title: '快速删除 (rm -rf)',
+      message: `确定使用 rm -rf 强制删除「${entry.name}」吗？此操作不可撤销！`,
+      danger: true,
+      confirmText: '强制删除',
+    });
+    if (!ok) return;
+    setLoading(true);
+    try {
+      const res = await transport.exec(
+        sessionId,
+        `rm -rf -- ${shQuote(entry.path)}`,
+        { timeoutMs: 30000 }
+      );
+      if (res.exitCode !== 0) {
+        throw new Error(res.stderr?.trim() || `rm 失败 (exit ${res.exitCode})`);
+      }
+      await loadDir(currentPath);
+      setNotice(`已快速删除 ${entry.name}`);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : String(err));
+    } finally {
+      setLoading(false);
+    }
+  };
+
+  useEffect(() => {
+    setSelectedPaths(new Set());
+  }, [currentPath, sessionId]);
+
+  const toggleSelectPath = (path: string) => {
+    setSelectedPaths((prev) => {
+      const next = new Set(prev);
+      if (next.has(path)) next.delete(path);
+      else next.add(path);
+      return next;
+    });
+  };
+
+  const handleBatchMove = async () => {
+    if (!sessionId || selectedPaths.size === 0) return;
+    const targetDir = await dialog.prompt({
+      title: `移动 ${selectedPaths.size} 项到目录`,
+      defaultValue: currentPath,
+      placeholder: '请输入目标目录路径，如 /root/backup',
+      confirmText: '移动',
+    });
+    const cleanTarget = targetDir?.trim().replace(/\/+$/, '') || '';
+    if (!cleanTarget) return;
+    setLoading(true);
+    setError(null);
+    try {
+      let moved = 0;
+      for (const src of Array.from(selectedPaths)) {
+        const baseName = src.replace(/\/+$/, '').split('/').pop();
+        if (!baseName) continue;
+        const dst = cleanTarget === '/' ? `/${baseName}` : `${cleanTarget}/${baseName}`;
+        if (dst === src || cleanTarget === src || cleanTarget.startsWith(`${src}/`)) continue;
+        await transport.sftpRename(sessionId, src, dst);
+        moved += 1;
+      }
+      setSelectedPaths(new Set());
+      setSelectMode(false);
+      await loadDir(currentPath);
+      if (moved > 0) setNotice(`已移动 ${moved} 项到 ${cleanTarget}`);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : String(err));
+    } finally {
+      setLoading(false);
+    }
+  };
+
+  const handleBatchDelete = async () => {
+    if (!sessionId || selectedPaths.size === 0) return;
+    const targets = entries.filter((e) => selectedPaths.has(e.path));
+    if (targets.length === 0) return;
+    const ok = await dialog.confirm({
+      title: '批量删除',
+      message: `确定永久删除选中的 ${targets.length} 个项目吗？`,
+      danger: true,
+      confirmText: '删除',
+    });
+    if (!ok) return;
+    setLoading(true);
+    setError(null);
+    try {
+      for (const t of targets) {
+        await transport.sftpRemove(sessionId, t.path, t.type === 'directory');
+      }
+      setSelectedPaths(new Set());
+      setSelectMode(false);
+      await loadDir(currentPath);
+      setNotice(`已删除 ${targets.length} 个项目`);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : String(err));
+    } finally {
+      setLoading(false);
+    }
+  };
 
   const loadDir = useCallback(
     async (targetPath: string) => {
@@ -248,11 +448,36 @@ export function MobileFileManager({
           <div className="flex items-center gap-1.5">
             <button
               type="button"
+              onClick={() => {
+                setSelectMode((v) => {
+                  if (v) setSelectedPaths(new Set());
+                  return !v;
+                });
+              }}
+              className={`flex h-10 w-10 items-center justify-center rounded-xl border transition ${
+                selectMode
+                  ? 'border-sky-500/50 bg-sky-500/20 text-sky-300'
+                  : 'border-white/10 bg-white/5 text-slate-200 active:bg-white/15'
+              }`}
+              title={selectMode ? '退出多选' : '多选'}
+            >
+              <CheckSquare className="h-4 w-4" />
+            </button>
+            <button
+              type="button"
               onClick={() => void handleMkdir()}
               className="flex h-10 w-10 items-center justify-center rounded-xl border border-white/10 bg-white/5 text-slate-200 active:bg-white/15"
               title="新建文件夹"
             >
               <FolderPlus className="h-4 w-4" />
+            </button>
+            <button
+              type="button"
+              onClick={() => void handleNewFile()}
+              className="flex h-10 w-10 items-center justify-center rounded-xl border border-white/10 bg-white/5 text-slate-200 active:bg-white/15"
+              title="新建文件"
+            >
+              <FilePlus className="h-4 w-4" />
             </button>
             <button
               type="button"
@@ -325,13 +550,50 @@ export function MobileFileManager({
         {entries.map((entry) => {
           const isDir = entry.type === 'directory';
           const isLink = entry.type === 'symlink';
+          const isChecked = selectedPaths.has(entry.path);
           return (
             <div
               key={entry.path}
-              onClick={() => void handleOpen(entry)}
-              className="flex min-h-[58px] cursor-pointer items-center justify-between gap-3 px-4 py-2.5 active:bg-white/5"
+              onTouchStart={() => {
+                if (selectMode) return;
+                rowLongPressedRef.current = false;
+                clearRowLongPress();
+                rowLongPressTimerRef.current = window.setTimeout(() => {
+                  rowLongPressedRef.current = true;
+                  setSelectMode(true);
+                  setSelectedPaths(new Set([entry.path]));
+                }, 420);
+              }}
+              onTouchMove={clearRowLongPress}
+              onTouchEnd={clearRowLongPress}
+              onTouchCancel={clearRowLongPress}
+              onClick={() => {
+                if (rowLongPressedRef.current) {
+                  rowLongPressedRef.current = false;
+                  return;
+                }
+                if (selectMode) {
+                  toggleSelectPath(entry.path);
+                } else {
+                  void handleOpen(entry);
+                }
+              }}
+              className={`flex min-h-[58px] cursor-pointer items-center justify-between gap-3 px-4 py-2.5 transition-colors ${
+                isChecked ? 'issh-file-selected bg-sky-500/15' : 'active:bg-white/5'
+              }`}
             >
               <div className="flex min-w-0 items-center gap-3">
+                {selectMode && (
+                  <span
+                    className={`flex h-5 w-5 shrink-0 items-center justify-center rounded-md border transition ${
+                      isChecked
+                        ? 'border-sky-400 bg-sky-500 text-white'
+                        : 'border-white/25 bg-white/5'
+                    }`}
+                  >
+                    {isChecked && <Check className="h-3.5 w-3.5 stroke-[3]" />}
+                  </span>
+                )}
                 <div className="shrink-0">
                   {isDir ? (
                     <FolderIcon />
@@ -351,20 +613,73 @@ export function MobileFileManager({
                 </div>
               </div>
 
-              <button
-                type="button"
-                onClick={(e) => {
-                  e.stopPropagation();
-                  setSheetEntry(entry);
-                }}
-                className="flex h-11 w-11 shrink-0 items-center justify-center rounded-xl text-slate-400 active:bg-white/10"
-              >
-                <MoreVertical className="h-5 w-5" />
-              </button>
+              {!selectMode && (
+                <button
+                  type="button"
+                  onClick={(e) => {
+                    e.stopPropagation();
+                    setSheetEntry(entry);
+                  }}
+                  className="flex h-11 w-11 shrink-0 items-center justify-center rounded-xl text-slate-400 active:bg-white/10"
+                >
+                  <MoreVertical className="h-5 w-5" />
+                </button>
+              )}
             </div>
           );
         })}
       </div>
+
+      {/* Multi-select bottom action bar */}
+      {selectMode && (
+        <div className="flex shrink-0 items-center justify-between gap-2 border-t border-white/10 bg-[#0e1420] px-3 py-2">
+          <div className="flex items-center gap-2">
+            <button
+              type="button"
+              onClick={() => {
+                if (selectedPaths.size === entries.length) {
+                  setSelectedPaths(new Set());
+                } else {
+                  setSelectedPaths(new Set(entries.map((e) => e.path)));
+                }
+              }}
+              className="rounded-lg border border-white/15 bg-white/5 px-2.5 py-1.5 text-xs text-slate-200 active:bg-white/15"
+            >
+              {selectedPaths.size === entries.length && entries.length > 0 ? '取消全选' : '全选'}
+            </button>
+            <span className="text-xs text-slate-400">已选 {selectedPaths.size} 项</span>
+          </div>
+          <div className="flex items-center gap-1.5">
+            <button
+              type="button"
+              disabled={selectedPaths.size === 0}
+              onClick={() => void handleBatchMove()}
+              className="flex items-center gap-1 rounded-lg border border-amber-500/35 bg-amber-500/15 px-2.5 py-1.5 text-xs text-amber-300 disabled:opacity-40"
+            >
+              <FolderInput className="h-3.5 w-3.5" /> 移动
+            </button>
+            <button
+              type="button"
+              disabled={selectedPaths.size === 0}
+              onClick={() => void handleBatchDelete()}
+              className="flex items-center gap-1 rounded-lg border border-rose-500/35 bg-rose-500/15 px-2.5 py-1.5 text-xs text-rose-300 disabled:opacity-40"
+            >
+              <Trash2 className="h-3.5 w-3.5" /> 删除
+            </button>
+            <button
+              type="button"
+              onClick={() => {
+                setSelectMode(false);
+                setSelectedPaths(new Set());
+              }}
+              className="rounded-lg p-1.5 text-slate-400 active:bg-white/10"
+              title="关闭多选"
+            >
+              <X className="h-4 w-4" />
+            </button>
+          </div>
+        </div>
+      )}
 
       {/* Bottom Action Sheet */}
       {sheetEntry && (
@@ -392,7 +707,7 @@ export function MobileFileManager({
                     }}
                     className="flex h-12 w-full items-center gap-3 rounded-xl px-3.5 text-sm text-sky-300 active:bg-white/10"
                   >
-                    <Edit3 className="h-4 w-4" /> 在线实时编辑
+                    <Edit3 className="h-4 w-4" /> 编辑
                   </button>
                   <button
                     type="button"
@@ -412,11 +727,45 @@ export function MobileFileManager({
                 onClick={() => {
                   const t = sheetEntry;
                   setSheetEntry(null);
+                  void navigator.clipboard.writeText(t.path);
+                  setNotice(`已复制路径: ${t.path}`);
+                }}
+                className="flex h-11 w-full items-center gap-3 rounded-xl px-3.5 text-sm text-slate-200 active:bg-white/10"
+              >
+                <ClipboardCopy className="h-4 w-4 text-slate-400" /> 复制路径
+              </button>
+              <button
+                type="button"
+                onClick={() => {
+                  const t = sheetEntry;
+                  setSheetEntry(null);
+                  void handleMoveSingle(t);
+                }}
+                className="flex h-11 w-full items-center gap-3 rounded-xl px-3.5 text-sm text-amber-300 active:bg-white/10"
+              >
+                <FolderInput className="h-4 w-4" /> 移动到...
+              </button>
+              <button
+                type="button"
+                onClick={() => {
+                  const t = sheetEntry;
+                  setSheetEntry(null);
                   void handleRename(t);
                 }}
-                className="flex h-12 w-full items-center gap-3 rounded-xl px-3.5 text-sm text-slate-200 active:bg-white/10"
+                className="flex h-11 w-full items-center gap-3 rounded-xl px-3.5 text-sm text-slate-200 active:bg-white/10"
               >
-                <PenLine className="h-4 w-4" /> 重命名
+                <TextCursorInput className="h-4 w-4" /> 重命名
+              </button>
+              <button
+                type="button"
+                onClick={() => {
+                  const t = sheetEntry;
+                  setSheetEntry(null);
+                  void handleChmodSingle(t);
+                }}
+                className="flex h-11 w-full items-center gap-3 rounded-xl px-3.5 text-sm text-cyan-300 active:bg-white/10"
+              >
+                <Shield className="h-4 w-4" /> 文件权限 (chmod)...
               </button>
               <button
                 type="button"
@@ -425,9 +774,20 @@ export function MobileFileManager({
                   setSheetEntry(null);
                   void handleDelete(t);
                 }}
-                className="flex h-12 w-full items-center gap-3 rounded-xl px-3.5 text-sm text-rose-400 active:bg-rose-500/15"
+                className="flex h-11 w-full items-center gap-3 rounded-xl px-3.5 text-sm text-rose-400 active:bg-rose-500/15"
               >
                 <Trash2 className="h-4 w-4" /> 删除
+              </button>
+              <button
+                type="button"
+                onClick={() => {
+                  const t = sheetEntry;
+                  setSheetEntry(null);
+                  void handleFastRemoveSingle(t);
+                }}
+                className="flex h-11 w-full items-center gap-3 rounded-xl px-3.5 text-sm text-rose-400 active:bg-rose-500/15"
+              >
+                <Zap className="h-4 w-4" /> 快速删除 (rm 命令)
               </button>
             </div>
           </div>

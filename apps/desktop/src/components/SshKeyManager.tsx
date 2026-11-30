@@ -252,7 +252,7 @@ export function SshKeyManager() {
   };
 
   const handleImport = () => {
-    const content = importKey.trim();
+    const content = importKey.replace(/\r\n?/g, '\n').trim();
     if (!content) {
       setImportError('请粘贴私钥内容');
       return;

@@ -10,14 +10,80 @@
 
 body {
   margin: 0;
-  font-family: "Inter", "Segoe UI", system-ui, -apple-system, sans-serif;
+  font-family: "Segoe UI", "Microsoft YaHei UI", "PingFang SC", "Inter", system-ui, -apple-system, sans-serif;
   overflow: hidden;
+  text-rendering: optimizeLegibility;
 }
 
-/* Light theme semantic surface & contrast overrides */
+/* Native touch selection directly inside live xterm.js DOM renderer (no fullscreen copy overlay) */
+.issh-touch-terminal .xterm,
+.issh-touch-terminal .xterm-screen,
+.issh-touch-terminal .xterm-rows,
+.issh-touch-terminal .xterm-rows span {
+  user-select: text !important;
+  -webkit-user-select: text !important;
+  -webkit-touch-callout: default !important;
+}
+
+.issh-touch-terminal .xterm-rows ::selection {
+  background-color: rgba(56, 189, 248, 0.35);
+}
+
+/* High-contrast caret for the shell command input in both dark & light themes */
+.issh-cmd-caret {
+  caret-color: #ffffff;
+}
+html.light .issh-cmd-caret {
+  caret-color: #0a0f1a !important;
+}
+/* Keep terminal-integrated command input dark & crisp even in light UI mode */
+html.light [data-terminal-surface="true"] .issh-cmd-caret {
+  caret-color: #ffffff !important;
+}
+html.light [data-terminal-surface="true"] .text-slate-100,
+html.light [data-terminal-surface="true"] .text-slate-200 {
+  color: #e2e8f0 !important;
+}
+html.light [data-terminal-surface="true"] .text-slate-300 {
+  color: #cbd5e1 !important;
+}
+html.light [data-terminal-surface="true"] .text-slate-400 {
+  color: #94a3b8 !important;
+}
+html.light [data-terminal-surface="true"] .text-slate-500 {
+  color: #64748b !important;
+}
+html.light [data-terminal-surface="true"] .text-emerald-400 {
+  color: #34d399 !important;
+}
+html.light [data-terminal-surface="true"] .text-rose-400 {
+  color: #fb7185 !important;
+}
+html.light [data-terminal-surface="true"] .text-sky-300,
+html.light [data-terminal-surface="true"] .text-sky-400 {
+  color: #38bdf8 !important;
+}
+html.light [data-terminal-surface="true"] .text-amber-300 {
+  color: #fcd34d !important;
+}
+html.light [data-terminal-surface="true"] .text-violet-300 {
+  color: #c4b5fd !important;
+}
+html.light [data-terminal-surface="true"] .text-cyan-300 {
+  color: #67e8f9 !important;
+}
+html.light [data-terminal-surface="true"] .border-white\/10,
+html.light [data-terminal-surface="true"] .border-white\/15 {
+  border-color: rgba(255, 255, 255, 0.14) !important;
+}
+html.light [data-terminal-surface="true"] .hover\:bg-white\/10:hover {
+  background-color: rgba(255, 255, 255, 0.12) !important;
+}
+
+/* Light theme semantic surface & high-contrast typography overrides */
 html.light body {
-  background-color: #f1f5f9;
-  color: #0f172a;
+  background-color: #eef2f6;
+  color: #0a0f1a;
 }
 
 html.light .bg-\[\#0b0f17\],
@@ -76,19 +142,35 @@ html.light .border-white\/15 {
 html.light .text-white,
 html.light .text-slate-100,
 html.light .text-slate-200 {
-  color: #0f172a !important;
+  color: #0a0f1a !important;
 }
 
 html.light .text-slate-300 {
-  color: #334155 !important;
+  color: #1e293b !important;
 }
 
 html.light .text-slate-400 {
-  color: #475569 !important;
+  color: #334155 !important;
 }
 
 html.light .text-slate-500 {
+  color: #475569 !important;
+}
+
+html.light .text-slate-600 {
   color: #64748b !important;
+}
+
+html.light .even\:bg-white\/\[0\.025\]:nth-child(even) {
+  background-color: #f8fafc !important;
+}
+
+html.light .hover\:bg-sky-500\/10:hover {
+  background-color: rgba(14, 165, 233, 0.12) !important;
+}
+
+html.light .issh-file-selected {
+  background-color: rgba(14, 165, 233, 0.18) !important;
 }
 
 html.light .text-sky-200,

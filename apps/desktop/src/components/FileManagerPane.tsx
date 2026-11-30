@@ -3,18 +3,23 @@ import {
   ArrowUp,
   ChevronDown,
   ChevronRight,
+  ClipboardCopy,
   Copy,
   Download,
   Edit3,
   ExternalLink,
+  FilePlus,
   FolderInput,
+  FolderOpen,
   FolderPlus,
   Link2,
-  PenLine,
   RefreshCw,
+  Shield,
+  TextCursorInput,
   Trash2,
   Upload,
   X,
+  Zap,
 } from 'lucide-react';
 import { getCurrentWebview } from '@tauri-apps/api/webview';
 import { listen } from '@tauri-apps/api/event';
@@ -79,6 +84,8 @@ function getAncestorPaths(path: string): string[] {
   return out;
 }
 
+const INTERNAL_DRAG_MIME = 'application/x-issh-entries';
+
 interface TreeNodeProps {
   path: string;
   name: string;
@@ -86,8 +93,12 @@ interface TreeNodeProps {
   currentPath: string;
   expanded: Set<string>;
   childrenMap: Map<string, SftpEntry[]>;
+  dropTargetPath: string | null;
   onToggle: (path: string) => void;
   onSelect: (path: string) => void;
+  onDragOverDir: (path: string, e: React.DragEvent) => void;
+  onDragLeaveDir: (path: string) => void;
+  onDropToDir: (path: string, e: React.DragEvent) => void;
 }
 
 function DirTreeNode({
@@ -97,12 +108,17 @@ function DirTreeNode({
   currentPath,
   expanded,
   childrenMap,
+  dropTargetPath,
   onToggle,
   onSelect,
+  onDragOverDir,
+  onDragLeaveDir,
+  onDropToDir,
 }: TreeNodeProps) {
   const isLoaded = childrenMap.has(path);
   const isExpanded = expanded.has(path);
   const isSelected = currentPath === path;
+  const isDropTarget = dropTargetPath === path;
   const subDirs = (childrenMap.get(path) ?? []).filter(
     (e) => e.type === 'directory' || e.type === 'symlink'
   );
@@ -113,10 +129,15 @@ function DirTreeNode({
       <div
         style={{ paddingLeft: `${depth * 12 + 4}px` }}
         onClick={() => onSelect(path)}
-        className={`flex cursor-pointer items-center gap-1 rounded py-1 pr-2 text-[11px] transition ${
-          isSelected
-            ? 'bg-sky-500/20 font-medium text-sky-200'
-            : 'text-slate-300 hover:bg-white/[0.05]'
+        onDragOver={(e) => onDragOverDir(path, e)}
+        onDragLeave={() => onDragLeaveDir(path)}
+        onDrop={(e) => onDropToDir(path, e)}
+        className={`flex cursor-pointer items-center gap-1 rounded py-[2.5px] pr-2 text-[12px] leading-[18px] transition ${
+          isDropTarget
+            ? 'bg-sky-500/25 font-medium text-sky-200 ring-1 ring-inset ring-sky-400'
+            : isSelected
+              ? 'bg-sky-500/20 font-medium text-sky-200'
+              : 'text-slate-200 hover:bg-white/[0.06]'
         }`}
       >
         {hasChildren ? (
@@ -135,14 +156,14 @@ function DirTreeNode({
             )}
           </button>
         ) : (
-          <span className="inline-block w-4 shrink-0" />
+          <span className="inline-block w-3.5 shrink-0" />
         )}
         <FolderIcon
-          open={isExpanded || isSelected}
+          open={isExpanded || isSelected || isDropTarget}
           dimmed={!isLoaded}
           className="h-3.5 w-3.5 shrink-0"
         />
-        <span className={`truncate ${!isLoaded ? 'text-slate-400' : ''}`}>{name}</span>
+        <span className={`truncate ${!isLoaded ? 'text-slate-300' : ''}`}>{name}</span>
       </div>
 
       {isExpanded &&
@@ -155,8 +176,12 @@ function DirTreeNode({
             currentPath={currentPath}
             expanded={expanded}
             childrenMap={childrenMap}
+            dropTargetPath={dropTargetPath}
             onToggle={onToggle}
             onSelect={onSelect}
+            onDragOverDir={onDragOverDir}
+            onDragLeaveDir={onDragLeaveDir}
+            onDropToDir={onDropToDir}
           />
         ))}
     </div>
@@ -223,6 +248,24 @@ export function FileManagerPane({
     showBrowser: boolean;
   } | null>(null);
   const [draggingOver, setDraggingOver] = useState(false);
+  const [selectedPaths, setSelectedPaths] = useState<Set<string>>(() => new Set());
+  const lastSelectedIdxRef = useRef<number | null>(null);
+  const [dropTargetPath, setDropTargetPath] = useState<string | null>(null);
+  const draggingInternalPathsRef = useRef<string[] | null>(null);
+  const listContainerRef = useRef<HTMLDivElement>(null);
+  const [marquee, setMarquee] = useState<{
+    startX: number;
+    startY: number;
+    curX: number;
+    curY: number;
+  } | null>(null);
+  const marqueeActiveRef = useRef(false);
+  const marqueeBaseSelectionRef = useRef<Set<string>>(new Set());
+  const [ctxMenu, setCtxMenu] = useState<{
+    x: number;
+    y: number;
+    entry: SftpEntry | null;
+  } | null>(null);
   const [colWidths, setColWidths] = useState<Record<FileColKey, number>>(() =>
     Object.fromEntries(FILE_COLUMNS.map((c) => [c.key, c.defaultWidth])) as Record<
       FileColKey,
@@ -640,6 +683,311 @@ export function FileManagerPane({
     }
   };
 
+  // Clear selection whenever current directory changes
+  useEffect(() => {
+    setSelectedPaths(new Set());
+    lastSelectedIdxRef.current = null;
+  }, [currentPath, sessionId]);
+
+  const handleRowClick = (
+    entry: SftpEntry,
+    index: number,
+    e: React.MouseEvent
+  ) => {
+    // Ignore clicks originating from action buttons
+    if ((e.target as HTMLElement).closest('button')) return;
+    const isMeta = e.ctrlKey || e.metaKey;
+    if (e.shiftKey && lastSelectedIdxRef.current !== null) {
+      const start = Math.min(lastSelectedIdxRef.current, index);
+      const end = Math.max(lastSelectedIdxRef.current, index);
+      setSelectedPaths((prev) => {
+        const next = isMeta ? new Set(prev) : new Set<string>();
+        for (let i = start; i <= end; i++) {
+          if (entries[i]) next.add(entries[i].path);
+        }
+        return next;
+      });
+    } else if (isMeta) {
+      setSelectedPaths((prev) => {
+        const next = new Set(prev);
+        if (next.has(entry.path)) next.delete(entry.path);
+        else next.add(entry.path);
+        return next;
+      });
+      lastSelectedIdxRef.current = index;
+    } else {
+      setSelectedPaths(new Set([entry.path]));
+      lastSelectedIdxRef.current = index;
+    }
+  };
+
+  // Close context menu on outside click, scroll, or Escape
+  useEffect(() => {
+    if (!ctxMenu) return;
+    const close = () => setCtxMenu(null);
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') setCtxMenu(null);
+    };
+    window.addEventListener('click', close);
+    window.addEventListener('keydown', onKey);
+    return () => {
+      window.removeEventListener('click', close);
+      window.removeEventListener('keydown', onKey);
+    };
+  }, [ctxMenu]);
+
+  const handleNewFile = async () => {
+    if (!sessionId) return;
+    const name = await prompt({
+      title: '新建文件',
+      placeholder: '请输入文件名（如 .env 或 notes.txt）',
+      confirmText: '创建',
+    });
+    if (!name?.trim()) return;
+    const target =
+      currentPath === '/' ? `/${name.trim()}` : `${currentPath}/${name.trim()}`;
+    try {
+      await transport.sftpWrite(sessionId, target, new Uint8Array());
+      treeCacheRef.current.delete(currentPath);
+      await loadDir(currentPath, true);
+      showSyncToast('ok', `已创建文件 ${name.trim()}`);
+    } catch (err) {
+      setError(formatSftpError(err));
+    }
+  };
+
+  const handleChmod = async (targets: SftpEntry[]) => {
+    if (!sessionId || targets.length === 0) return;
+    const defaultMode =
+      targets.length === 1
+        ? (targets[0].permissions & 0o777).toString(8).padStart(3, '0')
+        : '755';
+    const mode = await prompt({
+      title:
+        targets.length === 1
+          ? `修改权限 - ${targets[0].name}`
+          : `批量修改权限 (${targets.length} 项)`,
+      defaultValue: defaultMode,
+      placeholder: '例如 755 或 644',
+      confirmText: '应用',
+    });
+    const cleanMode = mode?.trim() ?? '';
+    if (!/^[0-7]{3,4}$/.test(cleanMode)) {
+      if (cleanMode) setError('权限格式无效，请输入 3~4 位八进制数字（如 755、644）');
+      return;
+    }
+    try {
+      const cmd = `chmod ${cleanMode} ${targets.map((t) => shQuote(t.path)).join(' ')}`;
+      const res = await transport.exec(sessionId, cmd, { timeoutMs: 15000 });
+      if (res.exitCode !== 0) {
+        throw new Error(res.stderr?.trim() || `chmod 失败 (exit ${res.exitCode})`);
+      }
+      treeCacheRef.current.delete(currentPath);
+      await loadDir(currentPath, true);
+      showSyncToast('ok', `已将权限修改为 ${cleanMode}`);
+    } catch (err) {
+      setError(formatSftpError(err));
+    }
+  };
+
+  const handleFastRemove = async (targets: SftpEntry[]) => {
+    if (!sessionId || targets.length === 0) return;
+    const label =
+      targets.length === 1 ? `「${targets[0].name}」` : `选中的 ${targets.length} 个项目`;
+    const ok = await confirm({
+      title: '快速删除 (rm -rf)',
+      message: `确定使用 rm -rf 强制删除 ${label} 吗？此操作不可撤销！`,
+      confirmText: '强制删除',
+      danger: true,
+    });
+    if (!ok) return;
+    try {
+      const cmd = `rm -rf -- ${targets.map((t) => shQuote(t.path)).join(' ')}`;
+      const res = await transport.exec(sessionId, cmd, { timeoutMs: 30000 });
+      if (res.exitCode !== 0) {
+        throw new Error(res.stderr?.trim() || `rm 失败 (exit ${res.exitCode})`);
+      }
+      setSelectedPaths(new Set());
+      treeCacheRef.current.delete(currentPath);
+      await loadDir(currentPath, true);
+      showSyncToast('ok', `已快速删除 ${targets.length} 项`);
+    } catch (err) {
+      setError(formatSftpError(err));
+    }
+  };
+
+  const handleBatchMovePrompt = async (targets: SftpEntry[]) => {
+    if (!sessionId || targets.length === 0) return;
+    const dest = await prompt({
+      title: `移动 ${targets.length} 项到目录`,
+      defaultValue: currentPath,
+      placeholder: '请输入目标目录路径，如 /root/backup',
+      confirmText: '移动',
+    });
+    if (!dest?.trim()) return;
+    await handleMoveEntriesToDir(
+      targets.map((t) => t.path),
+      dest.trim()
+    );
+  };
+
+  const openContextMenu = (e: React.MouseEvent, entry: SftpEntry | null) => {
+    e.preventDefault();
+    e.stopPropagation();
+    if (entry && !selectedPaths.has(entry.path)) {
+      setSelectedPaths(new Set([entry.path]));
+    }
+    const menuW = 200;
+    const menuH = entry ? 370 : 185;
+    const x = Math.min(e.clientX, window.innerWidth - menuW - 8);
+    const y = Math.min(e.clientY, window.innerHeight - menuH - 8);
+    setCtxMenu({ x: Math.max(8, x), y: Math.max(8, y), entry });
+  };
+
+  const handleBatchDelete = async () => {
+    if (!sessionId || selectedPaths.size === 0) return;
+    const targets = entries.filter((e) => selectedPaths.has(e.path));
+    if (targets.length === 0) return;
+    const ok = await confirm({
+      title: '批量删除',
+      message: `确定永久删除选中的 ${targets.length} 个项目吗？此操作不可撤销。`,
+      confirmText: '删除',
+      danger: true,
+    });
+    if (!ok) return;
+    try {
+      for (const t of targets) {
+        await transport.sftpRemove(sessionId, t.path, t.type === 'directory');
+      }
+      setSelectedPaths(new Set());
+      treeCacheRef.current.delete(currentPath);
+      await loadDir(currentPath, true);
+      showSyncToast('ok', `已删除 ${targets.length} 个项目`);
+    } catch (err) {
+      setError(formatSftpError(err));
+    }
+  };
+
+  const handleMoveEntriesToDir = useCallback(
+    async (srcPaths: string[], targetDir: string) => {
+      if (!sessionId || srcPaths.length === 0) return;
+      const cleanTarget = targetDir.replace(/\/+$/, '') || '/';
+      let moved = 0;
+      try {
+        for (const src of srcPaths) {
+          const cleanSrc = src.replace(/\/+$/, '');
+          const baseName = cleanSrc.split('/').pop();
+          if (!baseName) continue;
+          const dst = cleanTarget === '/' ? `/${baseName}` : `${cleanTarget}/${baseName}`;
+          // Skip moving into itself or its own subtree or same location
+          if (dst === cleanSrc || cleanTarget === cleanSrc || cleanTarget.startsWith(`${cleanSrc}/`)) {
+            continue;
+          }
+          await transport.sftpRename(sessionId, cleanSrc, dst);
+          moved += 1;
+        }
+        if (moved > 0) {
+          setSelectedPaths(new Set());
+          treeCacheRef.current.delete(currentPath);
+          treeCacheRef.current.delete(cleanTarget);
+          await loadDir(currentPath, true);
+          showSyncToast('ok', `已移动 ${moved} 项到 ${cleanTarget}`);
+        }
+      } catch (err) {
+        setError(formatSftpError(err));
+      }
+    },
+    [sessionId, currentPath, transport, loadDir, showSyncToast]
+  );
+
+  const isInternalDrag = (e: React.DragEvent) =>
+    draggingInternalPathsRef.current !== null ||
+    e.dataTransfer.types.includes(INTERNAL_DRAG_MIME);
+
+  const handleDragOverDir = useCallback((dirPath: string, e: React.DragEvent) => {
+    if (!isInternalDrag(e)) return;
+    e.preventDefault();
+    e.stopPropagation();
+    e.dataTransfer.dropEffect = 'move';
+    setDropTargetPath((prev) => (prev === dirPath ? prev : dirPath));
+  }, []);
+
+  const handleDragLeaveDir = useCallback((dirPath: string) => {
+    setDropTargetPath((prev) => (prev === dirPath ? null : prev));
+  }, []);
+
+  const handleDropToDir = useCallback(
+    (dirPath: string, e: React.DragEvent) => {
+      if (!isInternalDrag(e)) return;
+      e.preventDefault();
+      e.stopPropagation();
+      setDropTargetPath(null);
+      let paths: string[] = draggingInternalPathsRef.current ?? [];
+      if (paths.length === 0) {
+        try {
+          const raw = e.dataTransfer.getData(INTERNAL_DRAG_MIME);
+          if (raw) paths = JSON.parse(raw) as string[];
+        } catch {
+          // ignore
+        }
+      }
+      draggingInternalPathsRef.current = null;
+      if (paths.length > 0) {
+        void handleMoveEntriesToDir(paths, dirPath);
+      }
+    },
+    [handleMoveEntriesToDir]
+  );
+
+  // Marquee drag-selection inside the file list container
+  useEffect(() => {
+    if (!marquee) return;
+    const onMouseMove = (e: MouseEvent) => {
+      const container = listContainerRef.current;
+      if (!container) return;
+      const rect = container.getBoundingClientRect();
+      const curX = e.clientX - rect.left + container.scrollLeft;
+      const curY = e.clientY - rect.top + container.scrollTop;
+      setMarquee((prev) => (prev ? { ...prev, curX, curY } : null));
+
+      const left = Math.min(marquee.startX, curX);
+      const right = Math.max(marquee.startX, curX);
+      const top = Math.min(marquee.startY, curY);
+      const bottom = Math.max(marquee.startY, curY);
+      if (right - left > 4 || bottom - top > 4) {
+        marqueeActiveRef.current = true;
+      }
+      if (!marqueeActiveRef.current) return;
+
+      const next = new Set(marqueeBaseSelectionRef.current);
+      const rows = container.querySelectorAll<HTMLTableRowElement>('tr[data-entry-path]');
+      for (const row of rows) {
+        const r = row.getBoundingClientRect();
+        const rLeft = r.left - rect.left + container.scrollLeft;
+        const rRight = r.right - rect.left + container.scrollLeft;
+        const rTop = r.top - rect.top + container.scrollTop;
+        const rBottom = r.bottom - rect.top + container.scrollTop;
+        const intersects =
+          rLeft <= right && rRight >= left && rTop <= bottom && rBottom >= top;
+        const p = row.dataset.entryPath;
+        if (p && intersects) next.add(p);
+      }
+      setSelectedPaths(next);
+    };
+    const onMouseUp = () => {
+      setMarquee(null);
+      window.setTimeout(() => {
+        marqueeActiveRef.current = false;
+      }, 0);
+    };
+    window.addEventListener('mousemove', onMouseMove);
+    window.addEventListener('mouseup', onMouseUp);
+    return () => {
+      window.removeEventListener('mousemove', onMouseMove);
+      window.removeEventListener('mouseup', onMouseUp);
+    };
+  }, [marquee]);
+
   if (!sessionId) {
     return (
       <div className="flex h-full items-center justify-center text-xs text-slate-500">
@@ -651,11 +999,13 @@ export function FileManagerPane({
   return (
     <div
       onDragOver={(e) => {
+        if (isInternalDrag(e)) return;
         e.preventDefault();
         setDraggingOver(true);
       }}
       onDragLeave={() => setDraggingOver(false)}
       onDrop={(e) => {
+        if (isInternalDrag(e)) return;
         e.preventDefault();
         setDraggingOver(false);
         void uploadFiles(e.dataTransfer.files);
@@ -665,7 +1015,7 @@ export function FileManagerPane({
       }`}
     >
       {/* Toolbar */}
-      <div className="flex items-center gap-1.5 border-b border-white/10 px-2.5 py-1.5">
+      <div className="flex items-center gap-1.5 border-b border-white/10 px-2 py-1">
         <button
           type="button"
           onClick={handleGoUp}
@@ -715,7 +1065,7 @@ export function FileManagerPane({
                 const target = '/' + arr.slice(0, idx + 1).join('/');
                 return (
                   <span key={target} className="flex shrink-0 items-center">
-                    <span className="text-slate-600">/</span>
+                    {idx > 0 && <span className="text-slate-500">/</span>}
                     <button
                       type="button"
                       onClick={(e) => {
@@ -729,6 +1079,28 @@ export function FileManagerPane({
                   </span>
                 );
               })}
+          </div>
+        )}
+
+        {selectedPaths.size > 0 && (
+          <div className="flex items-center gap-1 rounded border border-sky-500/35 bg-sky-500/15 px-2 py-0.5 text-[11px] text-sky-300">
+            <span>已选 {selectedPaths.size} 项</span>
+            <button
+              type="button"
+              onClick={() => void handleBatchDelete()}
+              className="rounded p-0.5 text-rose-400 hover:bg-rose-500/20"
+              title="批量删除选中项"
+            >
+              <Trash2 className="h-3 w-3" />
+            </button>
+            <button
+              type="button"
+              onClick={() => setSelectedPaths(new Set())}
+              className="rounded p-0.5 text-slate-400 hover:bg-white/10 hover:text-white"
+              title="取消选择"
+            >
+              <X className="h-3 w-3" />
+            </button>
           </div>
         )}
 
@@ -798,13 +1170,63 @@ export function FileManagerPane({
             currentPath={currentPath}
             expanded={expandedDirs}
             childrenMap={treeChildren}
+            dropTargetPath={dropTargetPath}
             onToggle={handleToggleTree}
             onSelect={(p) => void loadDir(p)}
+            onDragOverDir={handleDragOverDir}
+            onDragLeaveDir={handleDragLeaveDir}
+            onDropToDir={handleDropToDir}
           />
         </div>
 
-        {/* File List */}
-        <div className="relative min-w-0 flex-1 overflow-auto">
+        {/* File List (supports click/Ctrl/Shift multi-select, marquee drag-select, and drag-to-folder move) */}
+        <div
+          ref={listContainerRef}
+          onMouseDown={(e) => {
+            if (e.button !== 0) return;
+            const target = e.target as HTMLElement;
+            // Don't start marquee on header, buttons, scrollbar, or when dragging an already-selected row
+            if (target.closest('thead') || target.closest('button')) return;
+            const row = target.closest<HTMLTableRowElement>('tr[data-entry-path]');
+            if (row && row.dataset.entryPath && selectedPaths.has(row.dataset.entryPath)) {
+              return;
+            }
+            const container = listContainerRef.current;
+            if (!container) return;
+            const rect = container.getBoundingClientRect();
+            const startX = e.clientX - rect.left + container.scrollLeft;
+            const startY = e.clientY - rect.top + container.scrollTop;
+            marqueeActiveRef.current = false;
+            marqueeBaseSelectionRef.current =
+              e.ctrlKey || e.metaKey ? new Set(selectedPaths) : new Set();
+            setMarquee({ startX, startY, curX: startX, curY: startY });
+          }}
+          onClick={(e) => {
+            if (marqueeActiveRef.current) return;
+            if (!(e.target as HTMLElement).closest('tr[data-entry-path]')) {
+              setSelectedPaths(new Set());
+            }
+          }}
+          onContextMenu={(e) => {
+            if (!(e.target as HTMLElement).closest('tr[data-entry-path]')) {
+              openContextMenu(e, null);
+            }
+          }}
+          className="relative min-w-0 flex-1 select-none overflow-auto"
+        >
+          {marquee &&
+            (Math.abs(marquee.curX - marquee.startX) > 4 ||
+              Math.abs(marquee.curY - marquee.startY) > 4) && (
+              <div
+                style={{
+                  left: Math.min(marquee.startX, marquee.curX),
+                  top: Math.min(marquee.startY, marquee.curY),
+                  width: Math.abs(marquee.curX - marquee.startX),
+                  height: Math.abs(marquee.curY - marquee.startY),
+                }}
+                className="pointer-events-none absolute z-30 rounded-[2px] border border-sky-400 bg-sky-500/20"
+              />
+            )}
           {loading && (
             <div className="absolute inset-0 z-10 flex items-center justify-center bg-[#0d121c]/70 backdrop-blur-[1px]">
               <div className="flex items-center gap-2 rounded-lg border border-white/15 bg-[#101622] px-4 py-2 text-xs text-slate-200 shadow-xl">
@@ -817,19 +1239,19 @@ export function FileManagerPane({
             style={{
               width: Object.values(colWidths).reduce((a, b) => a + b, 0),
             }}
-            className="min-w-full table-fixed border-collapse text-left font-mono text-[11px]"
+            className="min-w-full table-fixed border-collapse text-left text-[12px] leading-[18px]"
           >
             <colgroup>
               {FILE_COLUMNS.map((col) => (
                 <col key={col.key} style={{ width: colWidths[col.key] }} />
               ))}
             </colgroup>
-            <thead className="sticky top-0 z-10 select-none whitespace-nowrap bg-[#101622] text-slate-400">
-              <tr className="border-b border-white/10">
+            <thead className="sticky top-0 z-10 select-none whitespace-nowrap bg-[#101622] text-[11.5px] font-semibold text-slate-300">
+              <tr className="border-b border-white/15">
                 {FILE_COLUMNS.map((col, idx) => (
                   <th
                     key={col.key}
-                    className={`relative px-2.5 py-1.5 ${
+                    className={`relative px-2 py-1 ${
                       idx < FILE_COLUMNS.length - 1 ? 'border-r border-white/15' : ''
                     }`}
                   >
@@ -844,9 +1266,11 @@ export function FileManagerPane({
               </tr>
             </thead>
             <tbody>
-              {entries.map((entry) => {
+              {entries.map((entry, rowIdx) => {
                 const isDir = entry.type === 'directory';
                 const isSymlink = entry.type === 'symlink';
+                const isSelected = selectedPaths.has(entry.path);
+                const isDropHere = (isDir || isSymlink) && dropTargetPath === entry.path;
                 const ownerGroup =
                   entry.owner || entry.group
                     ? `${entry.owner ?? '-'}/${entry.group ?? '-'}`
@@ -854,48 +1278,88 @@ export function FileManagerPane({
                 return (
                   <tr
                     key={entry.path}
+                    data-entry-path={entry.path}
+                    draggable={isSelected}
+                    onClick={(e) => handleRowClick(entry, rowIdx, e)}
+                    onContextMenu={(e) => openContextMenu(e, entry)}
                     onDoubleClick={() => void handleOpenEntry(entry)}
-                    className="group cursor-pointer border-b border-white/5 hover:bg-white/[0.04]"
+                    onDragStart={(e) => {
+                      const paths = selectedPaths.has(entry.path)
+                        ? Array.from(selectedPaths)
+                        : [entry.path];
+                      if (!selectedPaths.has(entry.path)) {
+                        setSelectedPaths(new Set(paths));
+                      }
+                      draggingInternalPathsRef.current = paths;
+                      e.dataTransfer.setData(INTERNAL_DRAG_MIME, JSON.stringify(paths));
+                      e.dataTransfer.effectAllowed = 'move';
+                    }}
+                    onDragEnd={() => {
+                      draggingInternalPathsRef.current = null;
+                      setDropTargetPath(null);
+                    }}
+                    onDragOver={
+                      isDir || isSymlink
+                        ? (e) => handleDragOverDir(entry.path, e)
+                        : undefined
+                    }
+                    onDragLeave={
+                      isDir || isSymlink
+                        ? () => handleDragLeaveDir(entry.path)
+                        : undefined
+                    }
+                    onDrop={
+                      isDir || isSymlink
+                        ? (e) => handleDropToDir(entry.path, e)
+                        : undefined
+                    }
+                    className={`group cursor-pointer border-b border-white/5 transition-colors ${
+                      isDropHere
+                        ? 'bg-sky-500/25 ring-1 ring-inset ring-sky-400'
+                        : isSelected
+                          ? 'issh-file-selected bg-sky-500/20'
+                          : 'even:bg-white/[0.025] hover:bg-sky-500/10'
+                    }`}
                   >
-                    <td className="flex items-center gap-2 truncate px-2.5 py-1.5 text-slate-200">
+                    <td className="flex items-center gap-1.5 truncate px-2 py-[3px] text-slate-100">
                       {isDir ? (
-                        <FolderIcon />
+                        <FolderIcon className="h-3.5 w-3.5 shrink-0" />
                       ) : isSymlink ? (
-                        <FolderIcon symlink />
+                        <FolderIcon symlink className="h-3.5 w-3.5 shrink-0" />
                       ) : (
-                        <FileTypeIcon filename={entry.name} />
+                        <FileTypeIcon filename={entry.name} className="h-3.5 w-3.5 shrink-0" />
                       )}
-                      <span className="truncate" title={entry.name}>
+                      <span className="truncate font-normal" title={entry.name}>
                         {entry.name}
                       </span>
                     </td>
-                    <td className="truncate px-2 py-1.5 text-slate-400">
+                    <td className="truncate px-2 py-[3px] font-mono text-[11.5px] tabular-nums text-slate-300">
                       {isDir ? '-' : formatSize(entry.size)}
                     </td>
-                    <td className="truncate px-2 py-1.5 text-slate-400">
+                    <td className="truncate px-2 py-[3px] text-[11.5px] text-slate-300">
                       {getEntryTypeLabel(entry)}
                     </td>
-                    <td className="truncate px-2 py-1.5 text-slate-400">
+                    <td className="truncate px-2 py-[3px] font-mono text-[11.5px] tabular-nums text-slate-300">
                       {formatDateTime(entry.modifiedAt)}
                     </td>
-                    <td className="truncate px-2 py-1.5 text-slate-500">
+                    <td className="truncate px-2 py-[3px] font-mono text-[11.5px] text-slate-300">
                       {formatPerm(entry.permissions)}
                     </td>
                     <td
-                      className="truncate px-2 py-1.5 text-slate-400"
+                      className="truncate px-2 py-[3px] text-[11.5px] text-slate-300"
                       title={ownerGroup}
                     >
                       {ownerGroup}
                     </td>
-                    <td className="px-2 py-1.5">
-                      <div className="inline-flex items-center gap-1 opacity-70 group-hover:opacity-100">
+                    <td className="px-2 py-[2px]">
+                      <div className="inline-flex items-center gap-0.5 opacity-80 group-hover:opacity-100">
                         {!isDir && (
                           <>
                             <button
                               type="button"
                               onClick={() => void handleOpenEntry(entry)}
                               className="rounded p-1 text-sky-300 hover:bg-white/10"
-                              title="内置编辑器实时编辑"
+                              title="编辑"
                             >
                               <Edit3 className="h-3 w-3" />
                             </button>
@@ -957,7 +1421,7 @@ export function FileManagerPane({
                           className="rounded p-1 text-slate-300 hover:bg-white/10"
                           title="重命名"
                         >
-                          <PenLine className="h-3 w-3" />
+                          <TextCursorInput className="h-3 w-3" />
                         </button>
                         <button
                           type="button"
@@ -976,6 +1440,242 @@ export function FileManagerPane({
           </table>
         </div>
       </div>
+
+      {ctxMenu && (() => {
+        const selectedList = entries.filter((e) => selectedPaths.has(e.path));
+        const targets =
+          selectedList.length > 0
+            ? selectedList
+            : ctxMenu.entry
+              ? [ctxMenu.entry]
+              : [];
+        const single = targets.length === 1 ? targets[0] : null;
+        const singleIsFile = Boolean(single && single.type !== 'directory');
+        const downloadableFiles = targets.filter((t) => t.type !== 'directory');
+
+        return (
+          <div
+            style={{ left: ctxMenu.x, top: ctxMenu.y }}
+            onClick={(e) => e.stopPropagation()}
+            className="fixed z-50 w-48 rounded-lg border border-white/15 bg-[#111827] py-1 text-xs text-slate-200 shadow-2xl"
+          >
+            <button
+              type="button"
+              onClick={() => {
+                setCtxMenu(null);
+                void loadDir(currentPath, true);
+              }}
+              className="flex w-full items-center gap-2 px-3 py-1.5 text-left hover:bg-white/10"
+            >
+              <RefreshCw className="h-3.5 w-3.5 text-slate-400" />
+              <span>刷新</span>
+            </button>
+
+            {single && (
+              <>
+                <div className="my-1 border-t border-white/10" />
+                <button
+                  type="button"
+                  onClick={() => {
+                    setCtxMenu(null);
+                    void handleOpenEntry(single);
+                  }}
+                  className="flex w-full items-center gap-2 px-3 py-1.5 text-left hover:bg-white/10"
+                >
+                  {single.type === 'directory' ? (
+                    <FolderOpen className="h-3.5 w-3.5 text-amber-400" />
+                  ) : (
+                    <Edit3 className="h-3.5 w-3.5 text-sky-400" />
+                  )}
+                  <span>{single.type === 'directory' ? '打开文件夹' : '编辑'}</span>
+                </button>
+                {singleIsFile && isTauriRuntime() && (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setCtxMenu(null);
+                      void handleOpenExternal(single);
+                    }}
+                    className="flex w-full items-center gap-2 px-3 py-1.5 text-left hover:bg-white/10"
+                  >
+                    <ExternalLink className="h-3.5 w-3.5 text-violet-400" />
+                    <span>外部程序编辑</span>
+                  </button>
+                )}
+              </>
+            )}
+
+            <button
+              type="button"
+              onClick={() => {
+                setCtxMenu(null);
+                const text =
+                  targets.length > 0
+                    ? targets.map((t) => t.path).join('\n')
+                    : currentPath;
+                void navigator.clipboard.writeText(text);
+                showSyncToast('ok', '已复制路径');
+              }}
+              className="flex w-full items-center gap-2 px-3 py-1.5 text-left hover:bg-white/10"
+            >
+              <ClipboardCopy className="h-3.5 w-3.5 text-slate-400" />
+              <span>{targets.length > 1 ? `复制路径 (${targets.length} 项)` : '复制路径'}</span>
+            </button>
+
+            <div className="my-1 border-t border-white/10" />
+
+            {downloadableFiles.length > 0 && (
+              <button
+                type="button"
+                onClick={() => {
+                  setCtxMenu(null);
+                  for (const f of downloadableFiles) {
+                    void handleDownload(f);
+                  }
+                }}
+                className="flex w-full items-center gap-2 px-3 py-1.5 text-left hover:bg-white/10"
+              >
+                <Download className="h-3.5 w-3.5 text-emerald-400" />
+                <span>
+                  {downloadableFiles.length > 1
+                    ? `下载 (${downloadableFiles.length} 个文件)`
+                    : '下载'}
+                </span>
+              </button>
+            )}
+
+            <button
+              type="button"
+              onClick={() => {
+                setCtxMenu(null);
+                fileInputRef.current?.click();
+              }}
+              className="flex w-full items-center gap-2 px-3 py-1.5 text-left hover:bg-white/10"
+            >
+              <Upload className="h-3.5 w-3.5 text-sky-400" />
+              <span>上传...</span>
+            </button>
+
+            <button
+              type="button"
+              onClick={() => {
+                setCtxMenu(null);
+                void handleMkdir();
+              }}
+              className="flex w-full items-center gap-2 px-3 py-1.5 text-left hover:bg-white/10"
+            >
+              <FolderPlus className="h-3.5 w-3.5 text-amber-400" />
+              <span>新建文件夹</span>
+            </button>
+
+            <button
+              type="button"
+              onClick={() => {
+                setCtxMenu(null);
+                void handleNewFile();
+              }}
+              className="flex w-full items-center gap-2 px-3 py-1.5 text-left hover:bg-white/10"
+            >
+              <FilePlus className="h-3.5 w-3.5 text-slate-300" />
+              <span>新建文件</span>
+            </button>
+
+            {targets.length > 0 && (
+              <>
+                <div className="my-1 border-t border-white/10" />
+                <button
+                  type="button"
+                  onClick={() => {
+                    setCtxMenu(null);
+                    if (single) {
+                      setTransferModal({
+                        mode: 'move',
+                        entry: single,
+                        targetDir: currentPath,
+                        targetName: single.name,
+                        showBrowser: true,
+                      });
+                    } else {
+                      void handleBatchMovePrompt(targets);
+                    }
+                  }}
+                  className="flex w-full items-center gap-2 px-3 py-1.5 text-left hover:bg-white/10"
+                >
+                  <FolderInput className="h-3.5 w-3.5 text-amber-400" />
+                  <span>{targets.length > 1 ? `移动 (${targets.length} 项)...` : '移动到...'}</span>
+                </button>
+                {single && (
+                  <>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setCtxMenu(null);
+                        setTransferModal({
+                          mode: 'copy',
+                          entry: single,
+                          targetDir: currentPath,
+                          targetName: single.name,
+                          showBrowser: true,
+                        });
+                      }}
+                      className="flex w-full items-center gap-2 px-3 py-1.5 text-left hover:bg-white/10"
+                    >
+                      <Copy className="h-3.5 w-3.5 text-indigo-400" />
+                      <span>复制到...</span>
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setCtxMenu(null);
+                        void handleRename(single);
+                      }}
+                      className="flex w-full items-center gap-2 px-3 py-1.5 text-left hover:bg-white/10"
+                    >
+                      <TextCursorInput className="h-3.5 w-3.5 text-slate-300" />
+                      <span>重命名</span>
+                    </button>
+                  </>
+                )}
+                <button
+                  type="button"
+                  onClick={() => {
+                    setCtxMenu(null);
+                    void handleChmod(targets);
+                  }}
+                  className="flex w-full items-center gap-2 px-3 py-1.5 text-left hover:bg-white/10"
+                >
+                  <Shield className="h-3.5 w-3.5 text-cyan-400" />
+                  <span>文件权限 (chmod)...</span>
+                </button>
+                <div className="my-1 border-t border-white/10" />
+                <button
+                  type="button"
+                  onClick={() => {
+                    setCtxMenu(null);
+                    if (single) void handleDelete(single);
+                    else void handleBatchDelete();
+                  }}
+                  className="flex w-full items-center gap-2 px-3 py-1.5 text-left text-rose-400 hover:bg-rose-500/15"
+                >
+                  <Trash2 className="h-3.5 w-3.5" />
+                  <span>{targets.length > 1 ? `删除 (${targets.length} 项)` : '删除'}</span>
+                </button>
+                <button
+                  type="button"
+                  onClick={() => {
+                    setCtxMenu(null);
+                    void handleFastRemove(targets);
+                  }}
+                  className="flex w-full items-center gap-2 px-3 py-1.5 text-left text-rose-400 hover:bg-rose-500/15"
+                >
+                  <Zap className="h-3.5 w-3.5" />
+                  <span>快速删除 (rm 命令)</span>
+                </button>
+              </>
+            )}
+          </div>
+        );
+      })()}
 
       {editingFile && sessionId && (
         <FileEditorModal

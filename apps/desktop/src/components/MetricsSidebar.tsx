@@ -29,6 +29,7 @@ interface MetricsSidebarProps {
   metrics: SystemMetrics | null;
   connected: boolean;
   fullWidth?: boolean;
+  width?: number;
   onOpenProcessManager?: () => void;
 }
 
@@ -36,6 +37,7 @@ export function MetricsSidebar({
   metrics,
   connected,
   fullWidth = false,
+  width,
   onOpenProcessManager,
 }: MetricsSidebarProps) {
   const [selectedIface, setSelectedIface] = useState<string>('');
@@ -83,8 +85,9 @@ export function MetricsSidebar({
 
   return (
     <aside
+      style={!fullWidth && width ? { width } : undefined}
       className={`flex shrink-0 flex-col gap-3 overflow-y-auto bg-[#0e1420]/95 p-3 text-xs ${
-        fullWidth ? 'h-full w-full' : 'w-64 border-r border-white/10'
+        fullWidth ? 'h-full w-full' : width ? '' : 'w-64 border-r border-white/10'
       }`}
     >
       {/* Host Info */}

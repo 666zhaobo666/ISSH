@@ -5,10 +5,13 @@ import {
   Crown,
   Download,
   FolderTree,
+  Maximize2,
+  Minimize2,
   Moon,
   Play,
   Plus,
   RefreshCw,
+  Search,
   Server,
   Settings,
   Sun,
@@ -16,6 +19,7 @@ import {
   Unplug,
   User,
   X,
+  Zap,
 } from 'lucide-react';
 import type { ITheme } from '@xterm/xterm';
 import type {
@@ -148,10 +152,26 @@ export function MobileShell({
 }: MobileShellProps) {
   const [commandsOpen, setCommandsOpen] = useState(false);
   const [tabMenuTarget, setTabMenuTarget] = useState<MobileSessionTab | null>(null);
+  const [mobileFullscreen, setMobileFullscreen] = useState(false);
+  const localTermHandlesRef = useRef<Map<string, TerminalContextHandle>>(new Map());
   const tabLongPressRef = useRef<number | null>(null);
   const tabLongPressedRef = useRef(false);
   const currentSessionTab =
     tabs.find((t) => t.tabId === activeSessionTabId) ?? null;
+
+  useEffect(() => {
+    if (activeTab !== 'terminal' && mobileFullscreen) {
+      setMobileFullscreen(false);
+    }
+  }, [activeTab, mobileFullscreen]);
+
+  useEffect(() => {
+    if (!mobileFullscreen) return;
+    return pushBackHandler(() => {
+      setMobileFullscreen(false);
+      return true;
+    });
+  }, [mobileFullscreen]);
 
   useEffect(() => {
     if (!tabMenuTarget) return;
@@ -237,8 +257,8 @@ export function MobileShell({
       className="fixed inset-x-0 flex w-screen flex-col overflow-hidden bg-[#0b0f17] pt-[env(safe-area-inset-top)] text-slate-100"
     >
       <div className="flex min-h-0 flex-1 overflow-hidden">
-        {/* TABLET LEFT NAVIGATION RAIL (Termius Touch Tablet Style) */}
-        {isTablet && (
+        {/* TABLET LEFT NAVIGATION RAIL (Termius Touch Tablet Style, hidden in fullscreen) */}
+        {isTablet && !mobileFullscreen && (
           <aside className="flex w-20 shrink-0 flex-col items-center justify-between border-r border-white/10 bg-[#0e1420] py-3">
             <div className="flex flex-col items-center gap-2">
               <div className="mb-2 flex h-11 w-11 items-center justify-center rounded-2xl border border-white/10 bg-[#090d14] p-1.5">
@@ -297,7 +317,8 @@ export function MobileShell({
 
         {/* RIGHT / MAIN CONTENT COLUMN */}
         <div className="flex min-w-0 flex-1 flex-col overflow-hidden">
-          {/* Top Session Bar (Phone: sessions + actions; Tablet: large touch session strip) */}
+          {/* Top Session Bar (Phone: sessions + actions; Tablet: large touch session strip; hidden in fullscreen) */}
+          {!mobileFullscreen && (
           <header className="flex h-14 shrink-0 items-center justify-between gap-2 border-b border-white/10 bg-[#101622] px-3">
             <div className="flex min-w-0 flex-1 items-center gap-2 overflow-x-auto">
               {tabs.length > 0 ? (
@@ -410,6 +431,7 @@ export function MobileShell({
               </div>
             )}
           </header>
+          )}
 
           {/* FULL-SCREEN ACTIVE VIEW */}
           <div className="relative min-h-0 flex-1 overflow-hidden">
@@ -431,7 +453,95 @@ export function MobileShell({
                 activeTab === 'terminal' ? 'flex' : 'hidden'
               }`}
             >
-              <div className="min-h-0 flex-1 bg-[#0b0f17]">
+              {/* Compact terminal-integrated action strip (connection status, search, fullscreen) */}
+              {currentSessionTab && !mobileFullscreen && (
+                <div
+                  data-terminal-surface="true"
+                  style={{ backgroundColor: terminalTheme.background ?? '#090d14' }}
+                  className="flex h-8 shrink-0 items-center justify-between border-b border-white/10 px-2.5 text-[11px] text-slate-400"
+                >
+                  <span className="min-w-0 truncate font-mono text-slate-300">
+                    {currentSessionTab.host.username}@{currentSessionTab.host.host}
+                  </span>
+                  <div className="flex shrink-0 items-center gap-1">
+                    <button
+                      type="button"
+                      onClick={() => {
+                        if (currentSessionTab.status === 'connected') {
+                          onDisconnectTab(currentSessionTab);
+                        } else if (currentSessionTab.status !== 'connecting') {
+                          onReconnectTab(currentSessionTab);
+                        }
+                      }}
+                      title={
+                        currentSessionTab.status === 'connected'
+                          ? '已连接（点击断开）'
+                          : currentSessionTab.status === 'connecting'
+                            ? '正在连接...'
+                            : '已断开（点击重连）'
+                      }
+                      className={`flex h-6 w-6 items-center justify-center rounded-md active:bg-white/15 ${
+                        currentSessionTab.status === 'connected'
+                          ? 'text-emerald-400'
+                          : currentSessionTab.status === 'connecting'
+                            ? 'animate-pulse text-amber-300'
+                            : 'text-rose-400'
+                      }`}
+                    >
+                      <Zap className="h-3.5 w-3.5 fill-current" />
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() =>
+                        localTermHandlesRef.current
+                          .get(currentSessionTab.tabId)
+                          ?.openSearch()
+                      }
+                      title="查找终端内容"
+                      className="flex h-6 w-6 items-center justify-center rounded-md text-slate-300 active:bg-white/15"
+                    >
+                      <Search className="h-3.5 w-3.5" />
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => setMobileFullscreen(true)}
+                      title="全屏专注模式"
+                      className="flex h-6 w-6 items-center justify-center rounded-md text-slate-300 active:bg-white/15"
+                    >
+                      <Maximize2 className="h-3.5 w-3.5" />
+                    </button>
+                  </div>
+                </div>
+              )}
+
+              <div className="relative min-h-0 flex-1 bg-[#0b0f17]">
+                {mobileFullscreen && currentSessionTab && (
+                  <div
+                    data-terminal-surface="true"
+                    className="absolute right-2 top-2 z-30 flex items-center gap-1 rounded-full border border-white/15 bg-[#111827]/80 px-1.5 py-1 shadow-lg backdrop-blur-md"
+                  >
+                    <button
+                      type="button"
+                      onClick={() =>
+                        localTermHandlesRef.current
+                          .get(currentSessionTab.tabId)
+                          ?.openSearch()
+                      }
+                      title="查找"
+                      className="flex h-7 w-7 items-center justify-center rounded-full text-slate-200 active:bg-white/15"
+                    >
+                      <Search className="h-3.5 w-3.5" />
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => setMobileFullscreen(false)}
+                      title="退出全屏"
+                      className="flex h-7 w-7 items-center justify-center rounded-full text-sky-400 active:bg-white/15"
+                    >
+                      <Minimize2 className="h-3.5 w-3.5" />
+                    </button>
+                  </div>
+                )}
                 {tabs.length > 0 ? (
                   tabs.map((tab) => (
                     <TerminalPane
@@ -445,9 +555,10 @@ export function MobileShell({
                       theme={terminalTheme}
                       transport={transport}
                       onReady={onReadyPty}
-                      onRegisterContext={(handle) =>
-                        onRegisterTermContext(tab.tabId, handle)
-                      }
+                      onRegisterContext={(handle) => {
+                        localTermHandlesRef.current.set(tab.tabId, handle);
+                        onRegisterTermContext(tab.tabId, handle);
+                      }}
                       onReconnect={() => onReconnectTab(tab)}
                     />
                   ))
@@ -471,6 +582,7 @@ export function MobileShell({
                 <TerminalCommandInput
                   disabled={currentSessionTab?.status !== 'connected'}
                   isMobile={true}
+                  terminalBg={terminalTheme.background ?? '#090d14'}
                   onExecute={(payload) => {
                     if (currentSessionTab?.sessionId) {
                       void transport.writePty(currentSessionTab.sessionId, payload);
@@ -531,8 +643,8 @@ export function MobileShell({
             )}
           </div>
 
-          {/* PHONE BOTTOM 5-TAB NAVIGATION BAR (auto-hidden when keyboard opens) */}
-          {!isTablet && !keyboardOpen && (
+          {/* PHONE BOTTOM 5-TAB NAVIGATION BAR (auto-hidden when keyboard opens or in fullscreen) */}
+          {!isTablet && !keyboardOpen && !mobileFullscreen && (
             <nav className="grid shrink-0 grid-cols-5 border-t border-white/10 bg-[#101622] pb-[env(safe-area-inset-bottom)]">
               {visibleNavItems.map((item) => {
                 const Icon = item.icon;

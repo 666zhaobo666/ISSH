@@ -122,6 +122,55 @@ interface SessionTab {
 const HOSTS_STORAGE_KEY = 'issh.hosts.v1';
 const THEME_STORAGE_KEY = 'issh.terminal_theme.v1';
 const UI_MODE_STORAGE_KEY = 'issh.ui_mode.v1';
+const PROFILE_DIRTY_KEY = 'issh.cloud.profile_dirty.v1';
+const METRICS_WIDTH_KEY = 'issh.metrics_width.v1';
+const DEFAULT_METRICS_WIDTH = 256;
+const MIN_METRICS_WIDTH = 180;
+const MAX_METRICS_WIDTH = 480;
+const BOTTOM_PANE_HEIGHT_KEY = 'issh.bottom_pane_height.v1';
+const DEFAULT_BOTTOM_PANE_HEIGHT = 280;
+const MIN_BOTTOM_PANE_HEIGHT = 36;
+
+function loadMetricsWidth(): number {
+  try {
+    const n = Number(localStorage.getItem(METRICS_WIDTH_KEY));
+    if (Number.isFinite(n) && n >= MIN_METRICS_WIDTH && n <= MAX_METRICS_WIDTH) {
+      return n;
+    }
+  } catch {
+    // ignore
+  }
+  return DEFAULT_METRICS_WIDTH;
+}
+
+function loadBottomPaneHeight(): number {
+  try {
+    const n = Number(localStorage.getItem(BOTTOM_PANE_HEIGHT_KEY));
+    if (Number.isFinite(n) && n >= MIN_BOTTOM_PANE_HEIGHT && n <= 1200) {
+      return n;
+    }
+  } catch {
+    // ignore
+  }
+  return DEFAULT_BOTTOM_PANE_HEIGHT;
+}
+
+function isLocalProfileDirty(): boolean {
+  try {
+    return localStorage.getItem(PROFILE_DIRTY_KEY) === '1';
+  } catch {
+    return false;
+  }
+}
+
+function setLocalProfileDirty(dirty: boolean) {
+  try {
+    if (dirty) localStorage.setItem(PROFILE_DIRTY_KEY, '1');
+    else localStorage.removeItem(PROFILE_DIRTY_KEY);
+  } catch {
+    // ignore
+  }
+}
 
 function loadSavedHosts(): HostConfig[] {
   try {
@@ -157,6 +206,15 @@ export function App() {
   const [mobileTab, setMobileTab] = useState<MobileNavTab>('hosts');
   const [features, setFeatures] = useState<FeatureFlags>(readFeatureFlags);
   const [showMetrics, setShowMetrics] = useState(true);
+  const [metricsWidth, setMetricsWidth] = useState<number>(loadMetricsWidth);
+  const [resizingMetrics, setResizingMetrics] = useState(false);
+  const metricsResizeRef = useRef<{ startX: number; startWidth: number } | null>(null);
+  const [bottomPaneHeight, setBottomPaneHeight] = useState<number>(loadBottomPaneHeight);
+  const [resizingBottom, setResizingBottom] = useState(false);
+  const bottomResizeRef = useRef<{ startY: number; startHeight: number; maxHeight: number } | null>(null);
+  const terminalMainRef = useRef<HTMLElement>(null);
+  const [showBottomPane, setShowBottomPane] = useState(true);
+  const [terminalFullscreen, setTerminalFullscreen] = useState(false);
   const [showAi, setShowAi] = useState(false);
   const [showDownload, setShowDownload] = useState(false);
   const [aiSettings, setAiSettings] = useState<AiSettingsState>(loadAiSettings);
@@ -293,18 +351,30 @@ export function App() {
 
       let nextProfileVer = meta.profileVersion;
       let nextThreadsVer = meta.threadsMaxVersion;
+      const localDirty = isLocalProfileDirty();
 
       // Pull newer cloud profile if available (or forcePull right after login)
       if (hb.hasCloudProfile && (forcePull || hb.profileVersion > meta.profileVersion)) {
         const pulled = await pullCloudProfile();
         if (pulled.exists && pulled.profile) {
-          applyBundleToState(pulled.profile);
-          nextProfileVer = pulled.version;
+          if (localDirty) {
+            // Both local (e.g. newly uploaded SSH key / edited host) and cloud changed:
+            // 3-way merge so neither device's keys or hosts are ever overwritten.
+            const merged = mergeUserProfiles(exportUserProfile(true), pulled.profile);
+            applyBundleToState(merged);
+            const pushed = await pushCloudProfile(merged);
+            nextProfileVer = pushed.version;
+            setLocalProfileDirty(false);
+          } else {
+            applyBundleToState(pulled.profile);
+            nextProfileVer = pulled.version;
+          }
         }
-      } else if (!hb.hasCloudProfile) {
-        // First time pushing local profile to empty cloud
+      } else if (!hb.hasCloudProfile || localDirty) {
+        // Push local profile on first sync OR whenever an earlier debounced push failed/was skipped
         const pushed = await pushCloudProfile(exportUserProfile(true));
         nextProfileVer = pushed.version;
+        setLocalProfileDirty(false);
       }
 
       // Pull incremental AI threads & deletion tombstones if cloud is ahead (or forcePull on login)
@@ -395,6 +465,7 @@ export function App() {
 
       applyBundleToState(finalProfile);
       writeLocalThreads(finalThreads);
+      setLocalProfileDirty(false);
 
       let profileVer = conflictState.cloudProfileVersion;
       let threadsVer = conflictState.cloudThreadsMaxVer;
@@ -431,6 +502,94 @@ export function App() {
       setResolvingConflict(false);
     }
   };
+
+  useEffect(() => {
+    if (!resizingMetrics) return;
+    const onMouseMove = (e: MouseEvent) => {
+      const state = metricsResizeRef.current;
+      if (!state) return;
+      const next = Math.min(
+        MAX_METRICS_WIDTH,
+        Math.max(MIN_METRICS_WIDTH, state.startWidth + (e.clientX - state.startX))
+      );
+      setMetricsWidth(next);
+    };
+    const onMouseUp = () => {
+      metricsResizeRef.current = null;
+      setResizingMetrics(false);
+      document.body.style.cursor = '';
+      document.body.style.userSelect = '';
+    };
+    document.body.style.cursor = 'col-resize';
+    document.body.style.userSelect = 'none';
+    window.addEventListener('mousemove', onMouseMove);
+    window.addEventListener('mouseup', onMouseUp);
+    return () => {
+      window.removeEventListener('mousemove', onMouseMove);
+      window.removeEventListener('mouseup', onMouseUp);
+      document.body.style.cursor = '';
+      document.body.style.userSelect = '';
+    };
+  }, [resizingMetrics]);
+
+  useEffect(() => {
+    try {
+      localStorage.setItem(METRICS_WIDTH_KEY, String(metricsWidth));
+    } catch {
+      // ignore
+    }
+  }, [metricsWidth]);
+
+  useEffect(() => {
+    if (!resizingBottom) return;
+    const onMouseMove = (e: MouseEvent) => {
+      const state = bottomResizeRef.current;
+      if (!state) return;
+      // Dragging UP (negative deltaY) increases bottom pane height; dragging DOWN decreases it
+      const next = Math.min(
+        state.maxHeight,
+        Math.max(MIN_BOTTOM_PANE_HEIGHT, state.startHeight - (e.clientY - state.startY))
+      );
+      setBottomPaneHeight(next);
+    };
+    const onMouseUp = () => {
+      bottomResizeRef.current = null;
+      setResizingBottom(false);
+      document.body.style.cursor = '';
+      document.body.style.userSelect = '';
+    };
+    document.body.style.cursor = 'row-resize';
+    document.body.style.userSelect = 'none';
+    window.addEventListener('mousemove', onMouseMove);
+    window.addEventListener('mouseup', onMouseUp);
+    return () => {
+      window.removeEventListener('mousemove', onMouseMove);
+      window.removeEventListener('mouseup', onMouseUp);
+      document.body.style.cursor = '';
+      document.body.style.userSelect = '';
+    };
+  }, [resizingBottom]);
+
+  useEffect(() => {
+    try {
+      localStorage.setItem(BOTTOM_PANE_HEIGHT_KEY, String(bottomPaneHeight));
+    } catch {
+      // ignore
+    }
+  }, [bottomPaneHeight]);
+
+  // Press Esc to exit terminal fullscreen (when no modal is open)
+  useEffect(() => {
+    if (!terminalFullscreen) return;
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape' && !connectModalOpen && !settingsOpen && !authModalOpen) {
+        e.preventDefault();
+        setTerminalFullscreen(false);
+      }
+    };
+    window.addEventListener('keydown', onKeyDown, true);
+    return () => window.removeEventListener('keydown', onKeyDown, true);
+  }, [terminalFullscreen, connectModalOpen, settingsOpen, authModalOpen]);
 
   // Silent startup update check (Desktop & Android only; Web updates are controlled by Admin)
   useEffect(() => {
@@ -496,10 +655,20 @@ export function App() {
     };
   }, [cloudUser]);
 
-  // Immediate silent push (~300ms debounce) when VIP user modifies hosts/saved commands/AI settings/theme
-  // (AI chat messages stay on 30s heartbeat; AI thread deletions push immediately via AI_THREAD_DELETED_EVENT)
-  // Guarded by syncReadyForUserRef so a fresh login NEVER pushes an empty local profile before initial pull completes!
+  // Track whether this is the initial mount so we don't mark profile dirty on boot
+  const profileEffectMountedRef = useRef(false);
+
+  // Immediate silent push (~300ms debounce) when VIP user modifies hosts/sshKeys/saved commands/AI settings/theme/features.
+  // Also persists a local dirty flag so if a push fails or runs before initial sync completes,
+  // the next heartbeat/foreground sync will merge & push it instead of dropping or overwriting it.
   useEffect(() => {
+    if (!profileEffectMountedRef.current) {
+      profileEffectMountedRef.current = true;
+      return;
+    }
+    if (!suppressNextPushRef.current) {
+      setLocalProfileDirty(true);
+    }
     if (
       !cloudUser?.vipActive ||
       syncReadyForUserRef.current !== cloudUser.id ||
@@ -512,6 +681,7 @@ export function App() {
     pushTimerRef.current = window.setTimeout(async () => {
       try {
         const pushed = await pushCloudProfile(exportUserProfile(true));
+        setLocalProfileDirty(false);
         const now = Date.now();
         setSyncMeta({
           userId: cloudUser.id,
@@ -521,13 +691,13 @@ export function App() {
         });
         setLastSyncedAt(now);
       } catch {
-        // silent background retry on next heartbeat
+        // Keep local dirty flag set; next heartbeat / foreground sync will retry & merge
       }
     }, 300);
     return () => {
       if (pushTimerRef.current) window.clearTimeout(pushTimerRef.current);
     };
-  }, [hosts, aiSettings, themeId, profileChangeTick]);
+  }, [hosts, aiSettings, themeId, features, profileChangeTick]);
 
   const handleUpdateAiSettings = (next: AiSettingsState) => {
     setAiSettings(next);
@@ -861,11 +1031,17 @@ export function App() {
   connectRef.current = handleConnect;
 
   const handleReconnect = (tab: SessionTab) => {
-    // Drop the dead session (cleans up its listeners) then reconnect in-place
+    // Drop the dead session (cleans up its listeners) then reconnect in-place using latest host config
     if (tab.sessionId) {
       void appTransport.disconnect(tab.sessionId).catch(() => {});
     }
-    void connectHostToTab(tab.tabId, tab.host);
+    const latestHost = hostsRef.current.find((h) => h.id === tab.host.id) ?? tab.host;
+    if (latestHost !== tab.host) {
+      setTabs((prev) =>
+        prev.map((t) => (t.tabId === tab.tabId ? { ...t, host: latestHost } : t))
+      );
+    }
+    void connectHostToTab(tab.tabId, latestHost);
   };
   reconnectRef.current = handleReconnect;
 
@@ -1186,7 +1362,8 @@ export function App() {
 
   return (
     <div className="flex h-screen w-screen flex-col bg-[#0b0f17] text-slate-200">
-      {/* Top Tab Bar */}
+      {/* Top Tab Bar (hidden in terminal fullscreen) */}
+      {!terminalFullscreen && (
       <header className="flex h-10 shrink-0 items-center justify-between border-b border-white/10 bg-[#101622]/90 px-3 backdrop-blur-md">
         <div className="flex min-w-0 items-center gap-1.5 overflow-x-auto">
           <button
@@ -1429,16 +1606,45 @@ export function App() {
           )}
         </div>
       </header>
+      )}
 
       {/* Main Workspace */}
       <div className="flex min-h-0 flex-1">
-        {/* Left: Real-time System Metrics (hidden in Hosts Manager view or when disabled in settings) */}
-        {features.metrics && activeView !== 'hosts' && tabs.length > 0 && showMetrics && (
-          <MetricsSidebar
-            metrics={metrics}
-            connected={activeTab?.status === 'connected'}
-            onOpenProcessManager={handleOpenProcessManager}
-          />
+        {/* Left: Real-time System Metrics (hidden in Hosts Manager view, fullscreen, or when disabled in settings) */}
+        {!terminalFullscreen && features.metrics && activeView !== 'hosts' && tabs.length > 0 && showMetrics && (
+          <>
+            <MetricsSidebar
+              metrics={metrics}
+              connected={activeTab?.status === 'connected'}
+              width={metricsWidth}
+              onOpenProcessManager={handleOpenProcessManager}
+            />
+            <div
+              role="separator"
+              aria-orientation="vertical"
+              title="左右拖动调整侧栏宽度（双击恢复默认）"
+              onMouseDown={(e) => {
+                e.preventDefault();
+                metricsResizeRef.current = {
+                  startX: e.clientX,
+                  startWidth: metricsWidth,
+                };
+                setResizingMetrics(true);
+              }}
+              onDoubleClick={() => setMetricsWidth(DEFAULT_METRICS_WIDTH)}
+              className={`group relative z-20 w-1.5 shrink-0 cursor-col-resize border-r border-white/10 transition-colors ${
+                resizingMetrics ? 'bg-sky-500/40' : 'bg-transparent hover:bg-sky-500/30'
+              }`}
+            >
+              <div
+                className={`pointer-events-none absolute inset-y-0 right-0 w-[2px] transition-opacity ${
+                  resizingMetrics
+                    ? 'bg-sky-400 opacity-100'
+                    : 'bg-sky-400 opacity-0 group-hover:opacity-100'
+                }`}
+              />
+            </div>
+          </>
         )}
 
         {/* Center: Hosts Manager / Process Manager / Terminal+File Pane */}
@@ -1469,12 +1675,13 @@ export function App() {
           </main>
         )}
         <main
+          ref={terminalMainRef}
           className={`min-w-0 flex-1 flex-col ${
             activeView !== 'terminal' || tabs.length === 0 ? 'hidden' : 'flex'
           }`}
         >
           {/* Terminal Pane */}
-          <section className="flex min-h-0 flex-[3] flex-col border-b border-white/10 bg-[#090d14]">
+          <section className="flex min-h-0 flex-1 flex-col bg-[#090d14]">
             <div className="flex items-center justify-between border-b border-white/5 px-3 py-1.5 text-xs text-slate-400">
               <div className="flex items-center gap-2">
                 <TerminalIcon className="h-3.5 w-3.5 text-emerald-400" />
@@ -1526,6 +1733,35 @@ export function App() {
               <TerminalCommandInput
                 disabled={activeTab?.status !== 'connected'}
                 isMobile={false}
+                terminalBg={currentTheme.theme.background ?? '#090d14'}
+                connectionStatus={activeTab?.status}
+                bottomVisible={showBottomPane}
+                isFullscreen={terminalFullscreen}
+                onToggleConnection={() => {
+                  if (!activeTab) return;
+                  if (activeTab.status === 'connected') {
+                    handleDisconnectTab(activeTab);
+                  } else if (activeTab.status !== 'connecting') {
+                    handleReconnect(activeTab);
+                  }
+                }}
+                onCopy={() => {
+                  if (activeTab) termContextMapRef.current.get(activeTab.tabId)?.copySelection();
+                }}
+                onPaste={() => {
+                  if (activeTab) termContextMapRef.current.get(activeTab.tabId)?.pasteFromClipboard();
+                }}
+                onSearch={() => {
+                  if (activeTab) termContextMapRef.current.get(activeTab.tabId)?.openSearch();
+                }}
+                onEditHost={() => {
+                  if (!activeTab) return;
+                  const latest = hosts.find((h) => h.id === activeTab.host.id) ?? activeTab.host;
+                  setEditingHost(latest);
+                  setConnectModalOpen(true);
+                }}
+                onToggleBottom={() => setShowBottomPane((v) => !v)}
+                onToggleFullscreen={() => setTerminalFullscreen((v) => !v)}
                 focusKey={
                   activeView === 'terminal' && activeTab?.status === 'connected'
                     ? activeTab.tabId
@@ -1540,8 +1776,42 @@ export function App() {
             )}
           </section>
 
+          {/* Horizontal Resize Handle + File Manager / Commands (hidden when bottom bar toggled off or fullscreen) */}
+          {showBottomPane && !terminalFullscreen && (
+          <>
+          <div
+            role="separator"
+            aria-orientation="horizontal"
+            title="上下拖动调整终端与文件区高度（双击恢复默认）"
+            onMouseDown={(e) => {
+              e.preventDefault();
+              const containerH = terminalMainRef.current?.clientHeight ?? window.innerHeight - 60;
+              bottomResizeRef.current = {
+                startY: e.clientY,
+                startHeight: bottomPaneHeight,
+                maxHeight: Math.max(200, containerH - 120),
+              };
+              setResizingBottom(true);
+            }}
+            onDoubleClick={() => setBottomPaneHeight(DEFAULT_BOTTOM_PANE_HEIGHT)}
+            className={`group relative z-20 h-1.5 shrink-0 cursor-row-resize border-y border-white/10 transition-colors ${
+              resizingBottom ? 'bg-sky-500/40' : 'bg-transparent hover:bg-sky-500/30'
+            }`}
+          >
+            <div
+              className={`pointer-events-none absolute inset-x-0 top-1/2 h-[2px] -translate-y-1/2 transition-opacity ${
+                resizingBottom
+                  ? 'bg-sky-400 opacity-100'
+                  : 'bg-sky-400 opacity-0 group-hover:opacity-100'
+              }`}
+            />
+          </div>
+
           {/* File Manager & Saved Commands Pane */}
-          <section className="flex min-h-0 flex-[2] flex-col bg-[#0d121c]">
+          <section
+            style={{ height: bottomPaneHeight }}
+            className="flex min-h-0 shrink-0 flex-col overflow-hidden bg-[#0d121c]"
+          >
             <div className="flex items-center justify-between border-b border-white/5 px-3 py-1 text-xs text-slate-400">
               <div className="flex items-center gap-1">
                 {features.fileManager && (
@@ -1597,10 +1867,12 @@ export function App() {
               </div>
             </div>
           </section>
+          </>
+          )}
         </main>
 
         {/* Right: Global Multi-Thread / Multi-Host AI Copilot (collapsed by default) */}
-        {showAi && (
+        {showAi && !terminalFullscreen && (
           <AiSidebar
             activeSessionId={activeTab?.sessionId ?? null}
             connectedContexts={buildConnectedContexts()}

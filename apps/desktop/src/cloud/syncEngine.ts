@@ -314,6 +314,7 @@ export function mergeUserProfiles(
       skills: mergedSkills,
     },
     appearance: local.appearance ?? cloud.appearance,
+    features: local.features ?? cloud.features,
   };
 }
 

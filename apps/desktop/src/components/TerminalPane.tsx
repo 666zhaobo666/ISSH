@@ -1,22 +1,49 @@
 import { useEffect, useRef, useState } from 'react';
-import { createPortal } from 'react-dom';
 import { invoke } from '@tauri-apps/api/core';
+import { ChevronDown, ChevronUp, Search, X } from 'lucide-react';
 import { Terminal, type ITheme } from '@xterm/xterm';
 import { FitAddon } from '@xterm/addon-fit';
 import { WebglAddon } from '@xterm/addon-webgl';
-import { WebLinksAddon } from '@xterm/addon-web-links';
 import '@xterm/xterm/css/xterm.css';
 import type { ConnectionStatus, ISshTransport, PtySize } from '@issh/core';
 import { isTauriRuntime } from '../transport/runtime';
 import { TerminalSemanticHighlighter } from '../utils/terminalHighlighter';
-import { pushBackHandler } from '../utils/backStack';
+import { createMultilineWebLinkProvider } from '../utils/terminalLinks';
 
 const STRIP_ANSI_FOR_CTX =
   /\x1b\[[0-9;?]*[ -/]*[@-~]|\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)|\x1b[@-Z\\-_]/g;
 
+const TERM_FONT_SIZE_KEY = 'issh.terminal_font_size.v1';
+const DEFAULT_TERM_FONT_SIZE = 13.5;
+const MIN_TERM_FONT_SIZE = 9;
+const MAX_TERM_FONT_SIZE = 22;
+
+function loadTermFontSize(): number {
+  try {
+    const n = Number(localStorage.getItem(TERM_FONT_SIZE_KEY));
+    if (Number.isFinite(n) && n >= MIN_TERM_FONT_SIZE && n <= MAX_TERM_FONT_SIZE) {
+      return n;
+    }
+  } catch {
+    // ignore
+  }
+  return DEFAULT_TERM_FONT_SIZE;
+}
+
+function detectTouchEnvironment(): boolean {
+  if (typeof window === 'undefined') return false;
+  return (
+    window.matchMedia?.('(pointer: coarse)').matches ||
+    navigator.maxTouchPoints > 0
+  );
+}
+
 export interface TerminalContextHandle {
   getRecentOutput: (maxLines?: number) => string;
   getSelection: () => string;
+  copySelection: () => void;
+  pasteFromClipboard: () => void;
+  openSearch: () => void;
 }
 
 interface TerminalPaneProps {
@@ -54,27 +81,19 @@ export function TerminalPane({
   const connectedPrintedRef = useRef(false);
   const [ctxMenu, setCtxMenu] = useState<{ x: number; y: number } | null>(null);
   const [copiedToast, setCopiedToast] = useState(false);
+  const [fontSizeToast, setFontSizeToast] = useState<number | null>(null);
+  const fontToastTimerRef = useRef<number | null>(null);
+  const [searchOpen, setSearchOpen] = useState(false);
+  const [searchQuery, setSearchQuery] = useState('');
+  const [searchMatches, setSearchMatches] = useState<Array<{ row: number; col: number; len: number }>>([]);
+  const [searchIdx, setSearchIdx] = useState(-1);
+  const searchInputRef = useRef<HTMLInputElement>(null);
   const toastTimerRef = useRef<number | null>(null);
-  const [textSelectMode, setTextSelectMode] = useState(false);
-  const textSelectModeRef = useRef(false);
-  const [terminalText, setTerminalText] = useState('');
-  const textSelectRef = useRef<HTMLPreElement>(null);
-  const lastAutoCopiedRef = useRef('');
-  const autoCopyTimerRef = useRef<number | null>(null);
-  const longPressTimerRef = useRef<number | null>(null);
+  const lastPointerTypeRef = useRef<string>('mouse');
   const lineBufferRef = useRef<string[]>([]);
   const ctxDecoderRef = useRef(new TextDecoder('utf-8', { fatal: false }));
+  const isTouchEnv = detectTouchEnvironment();
   sessionIdRef.current = sessionId;
-
-  useEffect(() => {
-    onRegisterContext?.({
-      getRecentOutput: (maxLines = 150) => {
-        const lines = lineBufferRef.current;
-        return lines.slice(-maxLines).join('\n');
-      },
-      getSelection: () => termRef.current?.getSelection() ?? '',
-    });
-  }, [onRegisterContext]);
 
   const readClipboard = async (): Promise<string> => {
     if (isTauriRuntime()) {
@@ -93,55 +112,94 @@ export function TerminalPane({
     toastTimerRef.current = window.setTimeout(() => setCopiedToast(false), 1200);
   };
 
-  const closeTextSelect = () => {
-    window.getSelection()?.removeAllRanges();
-    lastAutoCopiedRef.current = '';
-    if (autoCopyTimerRef.current) {
-      window.clearTimeout(autoCopyTimerRef.current);
-      autoCopyTimerRef.current = null;
-    }
-    textSelectModeRef.current = false;
-    setTextSelectMode(false);
+  const openSearchBar = () => {
+    setSearchOpen(true);
+    window.setTimeout(() => {
+      searchInputRef.current?.focus();
+      searchInputRef.current?.select();
+    }, 20);
   };
 
-  // Scroll the native selectable terminal overlay to the bottom on open,
-  // and auto-copy whenever the user finishes selecting text (matching Desktop/Web),
-  // while letting Android show its native system floating selection popup.
   useEffect(() => {
-    if (!textSelectMode) return;
-    const el = textSelectRef.current;
-    if (el) {
-      el.scrollTop = el.scrollHeight;
-    }
-
-    const scheduleAutoCopy = () => {
-      if (autoCopyTimerRef.current) window.clearTimeout(autoCopyTimerRef.current);
-      autoCopyTimerRef.current = window.setTimeout(() => {
-        const sel = window.getSelection()?.toString() ?? '';
-        if (sel && sel !== lastAutoCopiedRef.current) {
-          lastAutoCopiedRef.current = sel;
+    onRegisterContext?.({
+      getRecentOutput: (maxLines = 150) => {
+        const lines = lineBufferRef.current;
+        return lines.slice(-maxLines).join('\n');
+      },
+      getSelection: () =>
+        termRef.current?.getSelection() || window.getSelection()?.toString() || '',
+      copySelection: () => {
+        const sel =
+          termRef.current?.getSelection() || window.getSelection()?.toString() || '';
+        if (sel) {
           void navigator.clipboard.writeText(sel);
           triggerCopiedToast();
         }
-      }, 280);
-    };
+      },
+      pasteFromClipboard: () => {
+        void readClipboard().then((txt) => {
+          const sid = sessionIdRef.current;
+          if (sid && txt) void transport.writePty(sid, txt);
+        });
+      },
+      openSearch: openSearchBar,
+    });
+  }, [onRegisterContext, transport]);
 
-    const onNativeCopy = () => {
-      triggerCopiedToast();
-      window.setTimeout(() => closeTextSelect(), 80);
-    };
-
-    document.addEventListener('selectionchange', scheduleAutoCopy);
-    document.addEventListener('copy', onNativeCopy);
-    return () => {
-      document.removeEventListener('selectionchange', scheduleAutoCopy);
-      document.removeEventListener('copy', onNativeCopy);
-      if (autoCopyTimerRef.current) {
-        window.clearTimeout(autoCopyTimerRef.current);
-        autoCopyTimerRef.current = null;
+  // Run buffer search whenever query changes while search bar is open
+  useEffect(() => {
+    if (!searchOpen) return;
+    const term = termRef.current;
+    const q = searchQuery.trim().toLowerCase();
+    if (!term || !q) {
+      setSearchMatches([]);
+      setSearchIdx(-1);
+      term?.clearSelection();
+      return;
+    }
+    const buf = term.buffer.active;
+    const found: Array<{ row: number; col: number; len: number }> = [];
+    for (let r = 0; r < buf.length; r++) {
+      const line = buf.getLine(r);
+      if (!line) continue;
+      const text = line.translateToString(true);
+      const lower = text.toLowerCase();
+      let from = 0;
+      while (from < lower.length) {
+        const pos = lower.indexOf(q, from);
+        if (pos === -1) break;
+        found.push({ row: r, col: pos, len: q.length });
+        from = pos + q.length;
       }
-    };
-  }, [textSelectMode]);
+    }
+    setSearchMatches(found);
+    if (found.length > 0) {
+      const lastIdx = found.length - 1;
+      setSearchIdx(lastIdx);
+      const m = found[lastIdx];
+      term.select(m.col, m.row, m.len);
+      term.scrollToLine(Math.max(0, m.row - Math.floor(term.rows / 3)));
+    } else {
+      setSearchIdx(-1);
+      term.clearSelection();
+    }
+  }, [searchOpen, searchQuery]);
+
+  const jumpSearch = (delta: number) => {
+    const term = termRef.current;
+    if (!term || searchMatches.length === 0) return;
+    const next = (searchIdx + delta + searchMatches.length) % searchMatches.length;
+    setSearchIdx(next);
+    const m = searchMatches[next];
+    term.select(m.col, m.row, m.len);
+    term.scrollToLine(Math.max(0, m.row - Math.floor(term.rows / 3)));
+  };
+
+  const closeSearch = () => {
+    setSearchOpen(false);
+    termRef.current?.clearSelection();
+    termRef.current?.focus();
+  };
 
   useEffect(() => {
     const container = containerRef.current;
@@ -151,7 +209,7 @@ export function TerminalPane({
       cursorBlink: true,
       cursorStyle: 'bar',
       fontFamily: '"JetBrainsMono Nerd Font", "Cascadia Code", Consolas, monospace',
-      fontSize: 13.5,
+      fontSize: loadTermFontSize(),
       lineHeight: 1.35,
       scrollback: 10000,
       allowProposedApi: true,
@@ -160,15 +218,23 @@ export function TerminalPane({
 
     const fitAddon = new FitAddon();
     term.loadAddon(fitAddon);
-    term.loadAddon(new WebLinksAddon());
     term.open(container);
 
-    try {
-      const webglAddon = new WebglAddon();
-      webglAddon.onContextLoss(() => webglAddon.dispose());
-      term.loadAddon(webglAddon);
-    } catch {
-      // Fallback gracefully to canvas/DOM renderer if WebGL is unavailable
+    // Multiline-aware URL link provider (stitches soft-wrapped lines & opens OS default browser)
+    const linkProviderDisposable = term.registerLinkProvider(
+      createMultilineWebLinkProvider(term)
+    );
+
+    // On touch devices (Android/iOS), keep xterm's native DOM renderer instead of WebGL canvas
+    // so long-pressing directly on live terminal text triggers the OS native selection/copy/paste popup.
+    if (!isTouchEnv) {
+      try {
+        const webglAddon = new WebglAddon();
+        webglAddon.onContextLoss(() => webglAddon.dispose());
+        term.loadAddon(webglAddon);
+      } catch {
+        // Fallback gracefully to canvas/DOM renderer if WebGL is unavailable
+      }
     }
 
     fitAddon.fit();
@@ -216,7 +282,7 @@ export function TerminalPane({
     observer.observe(container);
 
     const onMouseUp = (e: MouseEvent) => {
-      if (e.button !== 0) return;
+      if (e.button !== 0 || lastPointerTypeRef.current === 'touch') return;
       const sel = term.getSelection();
       if (sel) {
         void navigator.clipboard.writeText(sel);
@@ -225,12 +291,13 @@ export function TerminalPane({
     };
     container.addEventListener('mouseup', onMouseUp);
 
-    // Termius-style mobile/tablet touch gestures:
+    // Termius-style mobile/tablet touch gestures (disabled while native text selection is active):
     // - 1-finger horizontal swipe: Left/Right arrow cursor control
     // - 1-finger vertical swipe: Scroll terminal buffer (up/down)
+    // - 2-finger pinch: Zoom terminal font size (9px ~ 22px, persisted)
     // - 2-finger vertical swipe: Up/Down arrow command history switching
     // - Double-tap: Tab autocomplete & focus
-    let touchMode: 'none' | 'single' | 'history' = 'none';
+    let touchMode: 'none' | 'single' | 'history' | 'pinch' = 'none';
     let lastX = 0;
     let lastY = 0;
     let accumX = 0;
@@ -239,31 +306,16 @@ export function TerminalPane({
     let lastTapAt = 0;
     let lastTapX = 0;
     let lastTapY = 0;
+    let pinchStartDist = 0;
+    let pinchBaseFontSize = term.options.fontSize ?? DEFAULT_TERM_FONT_SIZE;
 
-    const openTextSelect = () => {
-      const term = termRef.current;
-      if (term) {
-        const buffer = term.buffer.active;
-        const lines: string[] = [];
-        for (let i = 0; i < buffer.length; i++) {
-          const line = buffer.getLine(i);
-          lines.push(line ? line.translateToString(true) : '');
-        }
-        setTerminalText(lines.join('\n'));
-      }
-      textSelectModeRef.current = true;
-      setTextSelectMode(true);
-    };
-    const clearLongPress = () => {
-      if (longPressTimerRef.current) {
-        window.clearTimeout(longPressTimerRef.current);
-        longPressTimerRef.current = null;
-      }
-    };
+    const getTouchDist = (t0: Touch, t1: Touch) =>
+      Math.hypot(t1.clientX - t0.clientX, t1.clientY - t0.clientY);
+
+    const hasNativeSelection = () => (window.getSelection()?.toString() ?? '').length > 0;
 
     const onTouchStart = (e: TouchEvent) => {
-      // Text-select overlay open: ignore terminal touches
-      if (textSelectModeRef.current) {
+      if (hasNativeSelection()) {
         touchMode = 'none';
         return;
       }
@@ -274,26 +326,53 @@ export function TerminalPane({
         accumX = 0;
         accumY = 0;
         totalMoved = 0;
-        clearLongPress();
-        longPressTimerRef.current = window.setTimeout(() => {
-          if (touchMode === 'single' && totalMoved < 12) {
-            openTextSelect();
-          }
-        }, 500);
       } else if (e.touches.length === 2) {
         touchMode = 'history';
         lastY = (e.touches[0].clientY + e.touches[1].clientY) / 2;
         accumY = 0;
+        pinchStartDist = getTouchDist(e.touches[0], e.touches[1]);
+        pinchBaseFontSize = term.options.fontSize ?? DEFAULT_TERM_FONT_SIZE;
       } else {
         touchMode = 'none';
       }
     };
 
     const onTouchMove = (e: TouchEvent) => {
-      // Text-select overlay open: ignore
-      if (textSelectModeRef.current) return;
+      // Never hijack finger drags when user is adjusting Android/iOS native text selection handles
+      if (hasNativeSelection()) return;
       const sid = sessionIdRef.current;
-      if (touchMode === 'history' && e.touches.length === 2) {
+      if ((touchMode === 'history' || touchMode === 'pinch') && e.touches.length === 2) {
+        const curDist = getTouchDist(e.touches[0], e.touches[1]);
+        if (touchMode === 'history' && pinchStartDist > 0 && Math.abs(curDist - pinchStartDist) >= 24) {
+          touchMode = 'pinch';
+        }
+        if (touchMode === 'pinch') {
+          e.preventDefault();
+          if (pinchStartDist > 0) {
+            const scale = curDist / pinchStartDist;
+            const rawNext = pinchBaseFontSize * scale;
+            const clamped = Math.min(
+              MAX_TERM_FONT_SIZE,
+              Math.max(MIN_TERM_FONT_SIZE, Math.round(rawNext * 2) / 2)
+            );
+            if (clamped !== term.options.fontSize) {
+              term.options.fontSize = clamped;
+              fitAddon.fit();
+              if (sid) {
+                void transport.resizePty(sid, { cols: term.cols, rows: term.rows });
+              }
+              try {
+                localStorage.setItem(TERM_FONT_SIZE_KEY, String(clamped));
+              } catch {
+                // ignore
+              }
+              setFontSizeToast(clamped);
+              if (fontToastTimerRef.current) window.clearTimeout(fontToastTimerRef.current);
+              fontToastTimerRef.current = window.setTimeout(() => setFontSizeToast(null), 900);
+            }
+          }
+          return;
+        }
         // 2-finger vertical swipe: Up/Down arrow command history switching
         e.preventDefault();
         const midY = (e.touches[0].clientY + e.touches[1].clientY) / 2;
@@ -320,7 +399,6 @@ export function TerminalPane({
         lastX = curX;
         lastY = curY;
         totalMoved += Math.abs(dx) + Math.abs(dy);
-        if (totalMoved >= 12) clearLongPress();
         accumX += dx;
         accumY += dy;
 
@@ -352,8 +430,7 @@ export function TerminalPane({
     };
 
     const onTouchEnd = (e: TouchEvent) => {
-      clearLongPress();
-      if (textSelectModeRef.current) {
+      if (hasNativeSelection()) {
         touchMode = 'none';
         return;
       }
@@ -389,18 +466,18 @@ export function TerminalPane({
     fitRef.current = fitAddon;
 
     return () => {
-      clearLongPress();
       container.removeEventListener('mouseup', onMouseUp);
       container.removeEventListener('touchstart', onTouchStart);
       container.removeEventListener('touchmove', onTouchMove);
       container.removeEventListener('touchend', onTouchEnd);
       observer.disconnect();
+      linkProviderDisposable.dispose();
       dataDisposable.dispose();
       term.dispose();
       termRef.current = null;
       fitRef.current = null;
     };
-  }, [transport, hostLabel]);
+  }, [transport, hostLabel, isTouchEnv]);
 
   useEffect(() => {
     const term = termRef.current;
@@ -475,17 +552,8 @@ export function TerminalPane({
     return () => window.removeEventListener('click', close);
   }, []);
 
-  // Android back button closes the full-screen native text selection overlay first
-  useEffect(() => {
-    if (!textSelectMode) return;
-    return pushBackHandler(() => {
-      closeTextSelect();
-      return true;
-    });
-  }, [textSelectMode]);
-
   const handleCopy = () => {
-    const sel = termRef.current?.getSelection();
+    const sel = termRef.current?.getSelection() || window.getSelection()?.toString() || '';
     if (sel) {
       void navigator.clipboard.writeText(sel);
       triggerCopiedToast();
@@ -511,61 +579,98 @@ export function TerminalPane({
 
   return (
     <div
+      data-native-select={isTouchEnv ? 'true' : undefined}
+      onPointerDown={(e) => {
+        lastPointerTypeRef.current = e.pointerType;
+      }}
       onContextMenu={(e) => {
+        // Touch long-press: never open custom right-click menu; let Android/iOS show its native
+        // floating selection / copy / paste bar directly on the live terminal.
+        if (lastPointerTypeRef.current === 'touch') {
+          const sel = window.getSelection()?.toString() ?? '';
+          if (!sel) {
+            // Long-press on empty area / cursor: focus xterm's hidden textarea so OS shows native Paste
+            termRef.current?.focus();
+          }
+          return;
+        }
+        // Physical mouse right-click (Desktop or Mobile with mouse attached)
         e.preventDefault();
         e.stopPropagation();
         setCtxMenu({ x: e.clientX, y: e.clientY });
       }}
-      style={{ backgroundColor: theme.background ?? '#090d14', touchAction: 'none' }}
+      style={{
+        backgroundColor: theme.background ?? '#090d14',
+        touchAction: isTouchEnv ? 'auto' : 'none',
+      }}
       className={`relative h-full w-full overflow-hidden px-2 py-1.5 ${
-        active ? 'block' : 'hidden'
-      }`}
+        isTouchEnv ? 'issh-touch-terminal' : ''
+      } ${active ? 'block' : 'hidden'}`}
     >
       <div ref={containerRef} className="h-full w-full" />
+      {searchOpen && (
+        <div
+          data-terminal-surface="true"
+          className="absolute right-3 top-2 z-40 flex items-center gap-1 rounded-lg border border-white/15 bg-[#111827]/95 px-2 py-1 text-xs text-slate-200 shadow-2xl backdrop-blur-md"
+        >
+          <Search className="h-3.5 w-3.5 shrink-0 text-slate-400" />
+          <input
+            ref={searchInputRef}
+            value={searchQuery}
+            onChange={(e) => setSearchQuery(e.target.value)}
+            onKeyDown={(e) => {
+              if (e.key === 'Enter') {
+                e.preventDefault();
+                jumpSearch(e.shiftKey ? -1 : 1);
+              } else if (e.key === 'Escape') {
+                e.preventDefault();
+                closeSearch();
+              }
+            }}
+            placeholder="查找终端内容..."
+            className="w-40 bg-transparent px-1 py-0.5 text-xs text-slate-100 outline-none placeholder:text-slate-500"
+          />
+          <span className="min-w-[38px] text-center font-mono text-[10px] text-slate-400">
+            {searchMatches.length > 0 ? `${searchIdx + 1}/${searchMatches.length}` : '0/0'}
+          </span>
+          <button
+            type="button"
+            onClick={() => jumpSearch(-1)}
+            disabled={searchMatches.length === 0}
+            className="rounded p-0.5 text-slate-300 hover:bg-white/10 disabled:opacity-30"
+            title="上一处 (Shift+Enter)"
+          >
+            <ChevronUp className="h-3.5 w-3.5" />
+          </button>
+          <button
+            type="button"
+            onClick={() => jumpSearch(1)}
+            disabled={searchMatches.length === 0}
+            className="rounded p-0.5 text-slate-300 hover:bg-white/10 disabled:opacity-30"
+            title="下一处 (Enter)"
+          >
+            <ChevronDown className="h-3.5 w-3.5" />
+          </button>
+          <button
+            type="button"
+            onClick={closeSearch}
+            className="rounded p-0.5 text-slate-400 hover:bg-white/10 hover:text-white"
+            title="关闭 (Esc)"
+          >
+            <X className="h-3.5 w-3.5" />
+          </button>
+        </div>
+      )}
       {copiedToast && (
         <div className="pointer-events-none absolute right-4 top-3 z-40 rounded-md border border-emerald-500/30 bg-emerald-500/20 px-2.5 py-1 text-[11px] font-medium text-emerald-300 shadow-lg backdrop-blur-sm">
           ✓ 已复制
         </div>
       )}
-      {textSelectMode &&
-        createPortal(
-          <div
-            data-native-select="true"
-            style={{
-              backgroundColor: theme.background ?? '#090d14',
-              color: theme.foreground ?? '#e2e8f0',
-            }}
-            className="fixed inset-0 z-[100] flex flex-col pt-[env(safe-area-inset-top)] pb-[env(safe-area-inset-bottom)]"
-          >
-            <pre
-              ref={textSelectRef}
-              data-native-select="true"
-              onContextMenu={(e) => e.stopPropagation()}
-              onClick={() => {
-                // Tap with no active selection seamlessly returns to the live terminal
-                window.setTimeout(() => {
-                  const sel = window.getSelection()?.toString() ?? '';
-                  if (!sel) closeTextSelect();
-                }, 60);
-              }}
-              className="m-0 h-full w-full flex-1 overflow-auto whitespace-pre-wrap break-all px-2.5 py-2 font-mono text-[13.5px] leading-[1.35]"
-              style={{
-                touchAction: 'pan-y',
-                userSelect: 'text',
-                WebkitUserSelect: 'text',
-                WebkitTouchCallout: 'default',
-              }}
-            >
-              {terminalText}
-            </pre>
-            {copiedToast && (
-              <div className="pointer-events-none fixed left-1/2 top-[calc(0.75rem+env(safe-area-inset-top))] z-[110] -translate-x-1/2 rounded-full border border-emerald-500/35 bg-emerald-500/20 px-3 py-1 text-[11px] font-medium text-emerald-300 shadow-lg backdrop-blur-md">
-                ✓ 已复制
-              </div>
-            )}
-          </div>,
-          document.body
-        )}
+      {fontSizeToast !== null && (
+        <div className="pointer-events-none absolute left-1/2 top-3 z-40 -translate-x-1/2 rounded-full border border-sky-500/35 bg-[#111827]/90 px-3 py-1 font-mono text-[11px] font-medium text-sky-300 shadow-lg backdrop-blur-md">
+          字号 {fontSizeToast}px
+        </div>
+      )}
       {(status === 'disconnected' || status === 'error') && onReconnect && (
         <div className="absolute inset-0 z-30 flex flex-col items-center justify-center gap-3 bg-black/40 backdrop-blur-[1px]">
           <p className="max-w-[80%] text-center text-sm text-slate-300">

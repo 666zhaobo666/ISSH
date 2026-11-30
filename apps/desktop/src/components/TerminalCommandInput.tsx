@@ -2,10 +2,20 @@ import { useEffect, useMemo, useRef, useState, type ReactNode } from 'react';
 import {
   ChevronDown,
   ChevronUp,
+  ClipboardPaste,
+  Copy,
   CornerDownLeft,
+  Maximize2,
+  Minimize2,
+  PanelBottomClose,
+  PanelBottomOpen,
+  Search,
+  Settings,
   Terminal,
   X,
+  Zap,
 } from 'lucide-react';
+import type { ConnectionStatus } from '@issh/core';
 
 const COLLAPSE_STORAGE_KEY = 'issh.cmd_input_collapsed.v1';
 
@@ -16,6 +26,18 @@ interface TerminalCommandInputProps {
   isMobile: boolean;
   /** When changed on Desktop, focuses the command input automatically. */
   focusKey?: string | null;
+  /** Terminal theme background color so the bar blends seamlessly into the terminal. */
+  terminalBg?: string;
+  connectionStatus?: ConnectionStatus;
+  bottomVisible?: boolean;
+  isFullscreen?: boolean;
+  onToggleConnection?: () => void;
+  onCopy?: () => void;
+  onPaste?: () => void;
+  onSearch?: () => void;
+  onEditHost?: () => void;
+  onToggleBottom?: () => void;
+  onToggleFullscreen?: () => void;
   onExecute: (payload: string) => void;
 }
 
@@ -234,9 +256,21 @@ export function TerminalCommandInput({
   disabled = false,
   isMobile,
   focusKey,
+  terminalBg,
+  connectionStatus,
+  bottomVisible = true,
+  isFullscreen = false,
+  onToggleConnection,
+  onCopy,
+  onPaste,
+  onSearch,
+  onEditHost,
+  onToggleBottom,
+  onToggleFullscreen,
   onExecute,
 }: TerminalCommandInputProps) {
   const [value, setValue] = useState('');
+  const [focused, setFocused] = useState(false);
   const [collapsed, setCollapsed] = useState<boolean>(() => {
     try {
       return localStorage.getItem(COLLAPSE_STORAGE_KEY) === '1';
@@ -342,9 +376,121 @@ export function TerminalCommandInput({
     }
   };
 
+  const isConnected = connectionStatus === 'connected';
+  const isConnecting = connectionStatus === 'connecting';
+  const showDesktopToolbar = !isMobile && Boolean(terminalBg);
+
+  const renderToolbarIcons = () => {
+    if (!showDesktopToolbar) return null;
+    return (
+      <div className="flex shrink-0 items-center gap-0.5 border-l border-white/10 pl-1.5">
+        {onToggleConnection && (
+          <button
+            type="button"
+            onClick={onToggleConnection}
+            title={
+              isConnected
+                ? '已连接（点击断开）'
+                : isConnecting
+                  ? '正在连接...'
+                  : '已断开（点击重连）'
+            }
+            className={`flex h-7 w-7 items-center justify-center rounded-md transition hover:bg-white/10 ${
+              isConnected
+                ? 'text-emerald-400'
+                : isConnecting
+                  ? 'animate-pulse text-amber-300'
+                  : 'text-rose-400'
+            }`}
+          >
+            <Zap className="h-3.5 w-3.5 fill-current" />
+          </button>
+        )}
+        {onCopy && (
+          <button
+            type="button"
+            onClick={onCopy}
+            title="复制"
+            className="flex h-7 w-7 items-center justify-center rounded-md text-slate-300 transition hover:bg-white/10 hover:text-white"
+          >
+            <Copy className="h-3.5 w-3.5" />
+          </button>
+        )}
+        {onPaste && (
+          <button
+            type="button"
+            onClick={onPaste}
+            title="粘贴"
+            className="flex h-7 w-7 items-center justify-center rounded-md text-slate-300 transition hover:bg-white/10 hover:text-white"
+          >
+            <ClipboardPaste className="h-3.5 w-3.5" />
+          </button>
+        )}
+        {onSearch && (
+          <button
+            type="button"
+            onClick={onSearch}
+            title="查找"
+            className="flex h-7 w-7 items-center justify-center rounded-md text-slate-300 transition hover:bg-white/10 hover:text-white"
+          >
+            <Search className="h-3.5 w-3.5" />
+          </button>
+        )}
+        {onEditHost && (
+          <button
+            type="button"
+            onClick={onEditHost}
+            title="设置（编辑主机）"
+            className="flex h-7 w-7 items-center justify-center rounded-md text-slate-300 transition hover:bg-white/10 hover:text-white"
+          >
+            <Settings className="h-3.5 w-3.5" />
+          </button>
+        )}
+        {onToggleBottom && !isFullscreen && (
+          <button
+            type="button"
+            onClick={onToggleBottom}
+            title={bottomVisible ? '隐藏底栏' : '显示底栏'}
+            className={`flex h-7 w-7 items-center justify-center rounded-md transition hover:bg-white/10 ${
+              bottomVisible ? 'text-slate-300 hover:text-white' : 'text-sky-400'
+            }`}
+          >
+            {bottomVisible ? (
+              <PanelBottomClose className="h-3.5 w-3.5" />
+            ) : (
+              <PanelBottomOpen className="h-3.5 w-3.5" />
+            )}
+          </button>
+        )}
+        {onToggleFullscreen && (
+          <button
+            type="button"
+            onClick={onToggleFullscreen}
+            title={isFullscreen ? '退出全屏 (Esc)' : '全屏'}
+            className={`flex h-7 w-7 items-center justify-center rounded-md transition hover:bg-white/10 ${
+              isFullscreen ? 'text-sky-400' : 'text-slate-300 hover:text-white'
+            }`}
+          >
+            {isFullscreen ? (
+              <Minimize2 className="h-3.5 w-3.5" />
+            ) : (
+              <Maximize2 className="h-3.5 w-3.5" />
+            )}
+          </button>
+        )}
+      </div>
+    );
+  };
+
   if (collapsed) {
     return (
-      <div className="flex h-7 shrink-0 items-center justify-between border-t border-white/10 bg-[#0d121c] px-3 text-[11px] text-slate-400">
+      <div
+        data-terminal-surface={terminalBg ? 'true' : undefined}
+        style={terminalBg ? { backgroundColor: terminalBg } : undefined}
+        className={`flex h-8 shrink-0 items-center justify-between border-t border-white/10 px-3 text-[11px] text-slate-400 ${
+          terminalBg ? '' : 'bg-[#0d121c]'
+        }`}
+      >
         <button
           type="button"
           onClick={toggleCollapsed}
@@ -354,12 +500,19 @@ export function TerminalCommandInput({
           <span>命令输入框</span>
           <ChevronUp className="h-3 w-3" />
         </button>
+        {renderToolbarIcons()}
       </div>
     );
   }
 
   return (
-    <div className="shrink-0 border-t border-white/10 bg-[#0d121c] px-2.5 py-2">
+    <div
+      data-terminal-surface={terminalBg ? 'true' : undefined}
+      style={terminalBg ? { backgroundColor: terminalBg } : undefined}
+      className={`shrink-0 border-t border-white/10 px-2.5 py-1.5 ${
+        terminalBg ? '' : 'bg-[#0d121c]'
+      }`}
+    >
       {/* Compact meta bar when multi-line / continuation */}
       {lineCount > 1 && (
         <div className="mb-1.5 flex items-center justify-between px-0.5 text-[10px] text-slate-400">
@@ -395,7 +548,13 @@ export function TerminalCommandInput({
         </button>
 
         {/* Highlighted Shell Editor Overlay */}
-        <div className="relative min-w-0 flex-1 overflow-hidden rounded-xl border border-white/10 bg-[#090d14] focus-within:border-sky-500/60">
+        <div
+          className={`relative min-w-0 flex-1 overflow-hidden rounded-lg border transition focus-within:border-sky-400/70 ${
+            terminalBg
+              ? 'border-white/10 bg-white/[0.06]'
+              : 'border-white/10 bg-[#090d14]'
+          }`}
+        >
           <pre
             ref={highlightRef}
             aria-hidden="true"
@@ -404,12 +563,14 @@ export function TerminalCommandInput({
           >
             {value ? (
               highlighted
-            ) : (
+            ) : !focused ? (
               <span className="text-slate-500">
                 {isMobile
                   ? '输入或粘贴多行命令（回车换行，点右侧发送）'
                   : '输入或粘贴多行命令（Enter 发送 · Shift+Enter 换行 · 支持 \\ 续行）'}
               </span>
+            ) : (
+              ' '
             )}
           </pre>
           <textarea
@@ -417,6 +578,8 @@ export function TerminalCommandInput({
             rows={1}
             disabled={disabled}
             value={value}
+            onFocus={() => setFocused(true)}
+            onBlur={() => setFocused(false)}
             onChange={(e) => {
               setValue(e.target.value);
               if (histIdx !== -1) setHistIdx(-1);
@@ -432,7 +595,7 @@ export function TerminalCommandInput({
             autoCapitalize="off"
             autoCorrect="off"
             autoComplete="off"
-            className="absolute inset-0 m-0 h-full w-full resize-none overflow-auto whitespace-pre-wrap break-words bg-transparent px-3 py-2 font-mono text-[13px] leading-[1.45] text-transparent caret-sky-400 outline-none selection:bg-sky-500/30 disabled:cursor-not-allowed disabled:opacity-50"
+            className="issh-cmd-caret absolute inset-0 m-0 h-full w-full resize-none overflow-auto whitespace-pre-wrap break-words bg-transparent px-3 py-2 font-mono text-[13px] leading-[1.45] text-transparent outline-none selection:bg-sky-500/30 disabled:cursor-not-allowed disabled:opacity-50"
             style={{ wordBreak: 'break-word' }}
           />
         </div>
@@ -455,11 +618,14 @@ export function TerminalCommandInput({
           disabled={disabled}
           onClick={handleSend}
           title={isMobile ? '发送（空内容发送回车）' : '发送命令 / 空内容回车 (Enter)'}
-          className="flex h-9 shrink-0 items-center justify-center gap-1 rounded-xl bg-sky-500 px-3 text-xs font-medium text-white transition hover:bg-sky-400 active:scale-95 disabled:opacity-40"
+          className="flex h-8 shrink-0 items-center justify-center gap-1 rounded-lg bg-sky-500 px-2.5 text-xs font-medium text-white transition hover:bg-sky-400 active:scale-95 disabled:opacity-40"
         >
           <CornerDownLeft className="h-3.5 w-3.5" />
           <span>发送</span>
         </button>
+
+        {/* FinalShell-style quick terminal action icons */}
+        {renderToolbarIcons()}
       </div>
     </div>
   );

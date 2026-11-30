@@ -28,6 +28,49 @@ fn read_local_text_file(path: String) -> Result<String, String> {
 }
 
 #[tauri::command]
+fn open_external_url(url: String) -> Result<(), String> {
+    let trimmed = url.trim();
+    if !(trimmed.starts_with("http://") || trimmed.starts_with("https://")) {
+        return Err("仅支持打开 http:// 或 https:// 链接".to_string());
+    }
+
+    #[cfg(target_os = "windows")]
+    {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x08000000;
+        std::process::Command::new("rundll32")
+            .args(["url.dll,FileProtocolHandler", trimmed])
+            .creation_flags(CREATE_NO_WINDOW)
+            .spawn()
+            .map_err(|e| format!("打开浏览器失败: {e}"))?;
+        return Ok(());
+    }
+
+    #[cfg(target_os = "macos")]
+    {
+        std::process::Command::new("open")
+            .arg(trimmed)
+            .spawn()
+            .map_err(|e| format!("打开浏览器失败: {e}"))?;
+        return Ok(());
+    }
+
+    #[cfg(all(unix, not(any(target_os = "macos", target_os = "android"))))]
+    {
+        std::process::Command::new("xdg-open")
+            .arg(trimmed)
+            .spawn()
+            .map_err(|e| format!("打开浏览器失败: {e}"))?;
+        return Ok(());
+    }
+
+    #[cfg(target_os = "android")]
+    {
+        Err("android_fallback".to_string())
+    }
+}
+
+#[tauri::command]
 async fn open_ai_window(app: tauri::AppHandle, dark: Option<bool>) -> Result<(), String> {
     #[cfg(mobile)]
     {
@@ -149,6 +192,7 @@ pub fn run() {
             sftp::sftp_open_external_editor,
             read_clipboard_text,
             read_local_text_file,
+            open_external_url,
             open_ai_window,
             show_ai_window,
             close_ai_window,
