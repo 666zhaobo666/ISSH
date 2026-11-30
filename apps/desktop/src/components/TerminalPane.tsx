@@ -711,6 +711,14 @@ export function TerminalPane({
           spellCheck={false}
           autoCorrect="off"
           autoCapitalize="off"
+          onClick={() => {
+            // Single tap with no active text selection -> synchronously focus xterm's textarea
+            // inside the user gesture so Android/iOS immediately opens the virtual keyboard.
+            const sel = window.getSelection()?.toString() ?? '';
+            if (!sel) {
+              termRef.current?.focus();
+            }
+          }}
           onBeforeInput={(e) => {
             e.preventDefault();
           }}

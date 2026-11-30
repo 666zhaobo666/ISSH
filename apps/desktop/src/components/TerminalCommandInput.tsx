@@ -293,18 +293,24 @@ export function TerminalCommandInput({
   );
   const highlighted = useMemo(() => highlightShellLines(value), [value]);
 
-  // Auto-resize textarea height smoothly (1 line ~36px, max ~156px ~6.5 lines)
+  // Auto-resize textarea & highlight backdrop height smoothly (1 line 36px, max 156px ~6.5 lines)
   useEffect(() => {
     const ta = textareaRef.current;
-    if (!ta) return;
-    ta.style.height = 'auto';
-    const nextH = Math.min(Math.max(ta.scrollHeight, 36), 156);
-    ta.style.height = `${nextH}px`;
-    if (highlightRef.current) {
-      highlightRef.current.style.height = `${nextH}px`;
-      highlightRef.current.scrollTop = ta.scrollTop;
-      highlightRef.current.scrollLeft = ta.scrollLeft;
+    const hl = highlightRef.current;
+    if (!ta || !hl) return;
+    if (!value) {
+      hl.style.height = '36px';
+      ta.style.height = '36px';
+      hl.scrollTop = 0;
+      hl.scrollLeft = 0;
+      return;
     }
+    hl.style.height = 'auto';
+    const nextH = Math.min(Math.max(hl.scrollHeight, 36), 156);
+    hl.style.height = `${nextH}px`;
+    ta.style.height = `${nextH}px`;
+    hl.scrollTop = ta.scrollTop;
+    hl.scrollLeft = ta.scrollLeft;
   }, [value, collapsed]);
 
   const toggleCollapsed = () => {
