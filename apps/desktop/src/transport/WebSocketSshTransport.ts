@@ -56,8 +56,61 @@ export class WebSocketSshTransport implements ISshTransport {
     Set<(status: ConnectionStatus, error?: string) => void>
   >();
   private cwdListeners = new Map<string, Set<(cwd: string) => void>>();
+  private activeSessions = new Set<string>();
   private lastCwd = new Map<string, string>();
   private decoder = new TextDecoder();
+
+  private sendRawRpc<T>(
+    ws: WebSocket,
+    action: string,
+    payload?: Record<string, unknown>,
+    sessionId?: string
+  ): Promise<T> {
+    const reqId = crypto.randomUUID();
+    return new Promise<T>((resolve, reject) => {
+      this.pending.set(reqId, {
+        resolve: (d) => resolve(d as T),
+        reject,
+      });
+      ws.send(JSON.stringify({ reqId, action, sessionId, payload }));
+    });
+  }
+
+  private async reattachSessions(ws: WebSocket): Promise<void> {
+    if (this.activeSessions.size === 0) return;
+    const ids = Array.from(this.activeSessions);
+    await Promise.all(
+      ids.map(async (sid) => {
+        try {
+          await this.sendRawRpc(ws, 'attach', undefined, sid);
+        } catch {
+          // Server-side session expired or was closed; mark disconnected so UI/foreground can reconnect
+          this.activeSessions.delete(sid);
+          const set = this.statusListeners.get(sid);
+          if (set) {
+            for (const h of set) {
+              try {
+                h('disconnected', '会话已过期');
+              } catch {
+                // ignore
+              }
+            }
+          }
+        }
+      })
+    );
+  }
+
+  /** Re-establish WebSocket after returning from background and seamlessly re-attach live server sessions. */
+  async resumeSessions(): Promise<void> {
+    if (this.activeSessions.size === 0) return;
+    if (this.ws && this.ws.readyState === WebSocket.OPEN) return;
+    try {
+      await this.ensureSocket();
+    } catch {
+      // Network might still be waking up; caller's liveness check will handle fallback
+    }
+  }
 
   private ensureSocket(): Promise<WebSocket> {
     if (this.ws && this.ws.readyState === WebSocket.OPEN) {
@@ -75,7 +128,7 @@ export class WebSocketSshTransport implements ISshTransport {
       ws.onopen = () => {
         this.ws = ws;
         this.connectPromise = null;
-        resolve(ws);
+        void this.reattachSessions(ws).finally(() => resolve(ws));
       };
       ws.onerror = () => {
         this.connectPromise = null;
@@ -88,17 +141,8 @@ export class WebSocketSshTransport implements ISshTransport {
           p.reject(new Error('WebSocket 连接已断开'));
         }
         this.pending.clear();
-        // Notify all active SSH sessions immediately so UI status updates from 'connected' to 'disconnected'
-        // and foreground auto-reconnect can restore them cleanly instead of showing a stale 'connected' state.
-        for (const [, set] of this.statusListeners) {
-          for (const h of set) {
-            try {
-              h('disconnected', '连接已断开');
-            } catch {
-              // ignore listener errors
-            }
-          }
-        }
+        // Do NOT mark activeSessions as disconnected on transient WS close (e.g. mobile browser backgrounded):
+        // the server keeps the SSH sessions alive and buffers PTY output so reattachSessions() resumes seamlessly!
       };
       ws.onmessage = (ev) => {
         try {
@@ -201,10 +245,12 @@ export class WebSocketSshTransport implements ISshTransport {
       cols: initialSize.cols,
       rows: initialSize.rows,
     });
+    this.activeSessions.add(res.sessionId);
     return res.sessionId;
   }
 
   async disconnect(sessionId: string): Promise<void> {
+    this.activeSessions.delete(sessionId);
     await this.rpc('disconnect', undefined, sessionId).catch(() => {});
     this.ptyListeners.delete(sessionId);
     this.pendingPtyBuffers.delete(sessionId);

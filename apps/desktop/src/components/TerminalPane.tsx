@@ -241,15 +241,53 @@ export function TerminalPane({
     }
 
     let syncRafId: number | null = null;
+    let lastOverlaySig = '';
+    const measureCanvas = document.createElement('canvas');
+    const measureCtx = measureCanvas.getContext('2d');
+
     const syncTouchOverlay = () => {
       if (!isTouchEnv) return;
       if (syncRafId !== null) return;
       syncRafId = window.requestAnimationFrame(() => {
         syncRafId = null;
         const overlay = touchOverlayRef.current;
-        if (!overlay) return;
+        const pane = paneRef.current;
+        if (!overlay || !pane) return;
         // Never overwrite DOM while user has an active native selection / dragging handles
         if ((window.getSelection()?.toString() ?? '').length > 0) return;
+
+        // Measure xterm's exact rendered rows geometry & typography for 1:1 subpixel alignment
+        const rowsEl = container.querySelector<HTMLElement>('.xterm-rows');
+        const firstRowEl = rowsEl?.firstElementChild as HTMLElement | null;
+        const rowsRect = rowsEl?.getBoundingClientRect();
+        const paneRect = pane.getBoundingClientRect();
+        const rowH =
+          firstRowEl && firstRowEl.getBoundingClientRect().height > 0
+            ? firstRowEl.getBoundingClientRect().height
+            : Math.round((term.options.fontSize ?? DEFAULT_TERM_FONT_SIZE) * 1.35);
+
+        if (rowsEl && rowsRect && rowsRect.width > 0 && paneRect.width > 0) {
+          const cs = window.getComputedStyle(rowsEl);
+          overlay.style.left = `${rowsRect.left - paneRect.left}px`;
+          overlay.style.top = `${rowsRect.top - paneRect.top}px`;
+          overlay.style.width = `${rowsRect.width}px`;
+          overlay.style.height = `${rowsRect.height}px`;
+          overlay.style.fontFamily = cs.fontFamily;
+          overlay.style.fontSize = cs.fontSize;
+          overlay.style.fontWeight = cs.fontWeight;
+          overlay.style.lineHeight = `${rowH}px`;
+
+          // Compensate any sub-pixel difference between xterm cell width and browser monospace advance
+          if (measureCtx && term.cols > 0) {
+            measureCtx.font = `${cs.fontWeight} ${cs.fontSize} ${cs.fontFamily}`;
+            const measuredCellW = measureCtx.measureText('M'.repeat(40)).width / 40;
+            const xtermCellW = rowsRect.width / term.cols;
+            const diff = xtermCellW - measuredCellW;
+            overlay.style.letterSpacing =
+              Math.abs(diff) > 0.02 && Math.abs(diff) < 8 ? `${diff.toFixed(3)}px` : '0px';
+          }
+        }
+
         const buf = term.buffer.active;
         const startY = buf.viewportY;
         const lines: string[] = [];
@@ -257,9 +295,21 @@ export function TerminalPane({
           const line = buf.getLine(startY + i);
           lines.push(line ? line.translateToString(true) : '');
         }
-        const nextText = lines.join('\n');
-        if (overlay.textContent !== nextText) {
-          overlay.textContent = nextText;
+        const sig = `${rowH}|${lines.join('\n')}`;
+        if (sig !== lastOverlaySig) {
+          lastOverlaySig = sig;
+          const frag = document.createDocumentFragment();
+          for (let i = 0; i < lines.length; i++) {
+            const div = document.createElement('div');
+            div.style.height = `${rowH}px`;
+            div.style.lineHeight = `${rowH}px`;
+            div.style.whiteSpace = 'pre';
+            div.style.margin = '0';
+            div.style.padding = '0';
+            div.textContent = lines[i] || '\n';
+            frag.appendChild(div);
+          }
+          overlay.replaceChildren(frag);
         }
       });
     };
@@ -687,9 +737,11 @@ export function TerminalPane({
             userSelect: 'text',
             WebkitUserSelect: 'text',
             WebkitTouchCallout: 'default',
+            WebkitTextSizeAdjust: 'none',
+            textSizeAdjust: 'none',
             whiteSpace: 'pre',
           }}
-          className="issh-touch-overlay absolute inset-0 z-10 overflow-hidden px-2 py-1.5 outline-none"
+          className="issh-touch-overlay absolute z-10 overflow-hidden outline-none"
         />
       )}
       {searchOpen && (

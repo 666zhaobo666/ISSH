@@ -25,6 +25,8 @@ var upgrader = websocket.Upgrader{
 	CheckOrigin: func(r *http.Request) bool { return true },
 }
 
+const maxPendingPtyBytes = 256 * 1024
+
 type sshSession struct {
 	id             string
 	userID         string
@@ -36,12 +38,77 @@ type sshSession struct {
 	metricsMu      sync.Mutex
 	metricsTracker *metricsTracker
 	lastActive     time.Time
+	connID         string
+	sendFn         func(wsMessage)
+	pendingBuf     []byte
+	closed         bool
 	mu             sync.Mutex
 }
 
 func (s *sshSession) touch() {
 	s.mu.Lock()
 	s.lastActive = time.Now()
+	s.mu.Unlock()
+}
+
+func (s *sshSession) emitPty(chunk []byte) {
+	s.mu.Lock()
+	s.lastActive = time.Now()
+	fn := s.sendFn
+	if fn == nil {
+		// Client WebSocket temporarily detached (e.g. mobile browser backgrounded):
+		// buffer output so it replays seamlessly when the client re-attaches.
+		s.pendingBuf = append(s.pendingBuf, chunk...)
+		if len(s.pendingBuf) > maxPendingPtyBytes {
+			s.pendingBuf = append([]byte(nil), s.pendingBuf[len(s.pendingBuf)-maxPendingPtyBytes:]...)
+		}
+		s.mu.Unlock()
+		return
+	}
+	s.mu.Unlock()
+	fn(wsMessage{
+		Type:      "pty_data",
+		SessionID: s.id,
+		Data:      base64.StdEncoding.EncodeToString(chunk),
+	})
+}
+
+func (s *sshSession) emitStatus(status string) {
+	s.mu.Lock()
+	if status == "disconnected" {
+		s.closed = true
+	}
+	fn := s.sendFn
+	s.mu.Unlock()
+	if fn != nil {
+		fn(wsMessage{
+			Type:      "status",
+			SessionID: s.id,
+			Data:      map[string]any{"status": status},
+		})
+	}
+}
+
+func (s *sshSession) attach(connID string, fn func(wsMessage)) ([]byte, bool) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.closed {
+		return nil, false
+	}
+	s.connID = connID
+	s.sendFn = fn
+	s.lastActive = time.Now()
+	pending := s.pendingBuf
+	s.pendingBuf = nil
+	return pending, true
+}
+
+func (s *sshSession) detachIfConn(connID string) {
+	s.mu.Lock()
+	if s.connID == connID {
+		s.sendFn = nil
+		s.connID = ""
+	}
 	s.mu.Unlock()
 }
 
@@ -174,6 +241,7 @@ func (g *Gateway) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 	defer conn.Close()
 
+	wsConnID := uuid.NewString()
 	var writeMu sync.Mutex
 	send := func(msg wsMessage) {
 		writeMu.Lock()
@@ -181,7 +249,10 @@ func (g *Gateway) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		_ = conn.WriteJSON(msg)
 	}
 
-	// Track sessions created by this WebSocket connection so we clean up on disconnect
+	// Track sessions attached to this WebSocket connection.
+	// On WebSocket disconnect (e.g. mobile browser backgrounded), DETACH instead of killing
+	// the SSH session so running tasks keep executing on the server and resume seamlessly
+	// when the client reconnects (reaperLoop cleans up truly abandoned sessions after idle timeout).
 	var ownedMu sync.Mutex
 	ownedIDs := map[string]struct{}{}
 	defer func() {
@@ -191,14 +262,13 @@ func (g *Gateway) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			ids = append(ids, id)
 		}
 		ownedMu.Unlock()
-		g.mu.Lock()
+		g.mu.RLock()
 		for _, id := range ids {
 			if s, ok := g.sessions[id]; ok {
-				s.close()
-				delete(g.sessions, id)
+				s.detachIfConn(wsConnID)
 			}
 		}
-		g.mu.Unlock()
+		g.mu.RUnlock()
 	}()
 
 	for {
@@ -207,7 +277,7 @@ func (g *Gateway) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		go func(req wsRequest) {
-			data, err := g.dispatch(user.ID, req, send, func(sid string) {
+			data, err := g.dispatch(user.ID, wsConnID, req, send, func(sid string) {
 				ownedMu.Lock()
 				ownedIDs[sid] = struct{}{}
 				ownedMu.Unlock()
@@ -223,11 +293,31 @@ func (g *Gateway) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 
 func (g *Gateway) dispatch(
 	userID string,
+	wsConnID string,
 	req wsRequest,
 	send func(wsMessage),
 	onOwned func(string),
 ) (any, error) {
 	switch req.Action {
+	case "attach":
+		sess, err := g.getUserSession(userID, req.SessionID)
+		if err != nil {
+			return nil, err
+		}
+		pending, ok := sess.attach(wsConnID, send)
+		if !ok {
+			return nil, errors.New("SSH 会话已结束")
+		}
+		onOwned(req.SessionID)
+		if len(pending) > 0 {
+			send(wsMessage{
+				Type:      "pty_data",
+				SessionID: req.SessionID,
+				Data:      base64.StdEncoding.EncodeToString(pending),
+			})
+		}
+		return map[string]bool{"attached": true}, nil
+
 	case "connect":
 		maxConns := 10
 		if v, ok, _ := g.srv.Store().GetSetting("web_max_ssh_conns"); ok {
@@ -333,6 +423,8 @@ func (g *Gateway) dispatch(
 			ptyStdin:       stdin,
 			metricsTracker: newMetricsTracker(),
 			lastActive:     time.Now(),
+			connID:         wsConnID,
+			sendFn:         send,
 		}
 		g.mu.Lock()
 		g.sessions[sid] = sess
@@ -344,19 +436,16 @@ func (g *Gateway) dispatch(
 			for {
 				n, err := stdout.Read(buf)
 				if n > 0 {
-					sess.touch()
-					send(wsMessage{
-						Type:      "pty_data",
-						SessionID: sid,
-						Data:      base64.StdEncoding.EncodeToString(buf[:n]),
-					})
+					sess.emitPty(buf[:n])
 				}
 				if err != nil {
-					send(wsMessage{
-						Type:      "status",
-						SessionID: sid,
-						Data:      map[string]any{"status": "disconnected"},
-					})
+					sess.emitStatus("disconnected")
+					g.mu.Lock()
+					if cur, ok := g.sessions[sid]; ok && cur == sess {
+						delete(g.sessions, sid)
+					}
+					g.mu.Unlock()
+					sess.close()
 					return
 				}
 			}

@@ -1091,13 +1091,19 @@ export function App() {
     let hiddenAt = 0;
     const checkingIds = new Set<string>();
 
-    const verifyAndRecover = () => {
+    const verifyAndRecover = async () => {
       if (document.visibilityState !== 'visible') {
         hiddenAt = Date.now();
         return;
       }
       const awayMs = hiddenAt > 0 ? Date.now() - hiddenAt : 0;
       hiddenAt = 0;
+
+      // On Web mode, seamlessly re-attach WebSocket to server-side persisted SSH sessions first
+      // (keeps running tasks alive in background without creating a new shell!)
+      if ('resumeSessions' in appTransport && typeof appTransport.resumeSessions === 'function') {
+        await appTransport.resumeSessions();
+      }
 
       for (const t of tabsRef.current) {
         if (t.status === 'disconnected' || t.status === 'error') {
@@ -1125,13 +1131,17 @@ export function App() {
       }
     };
 
-    document.addEventListener('visibilitychange', verifyAndRecover);
-    window.addEventListener('focus', verifyAndRecover);
-    window.addEventListener('pageshow', verifyAndRecover);
+    const onWake = () => {
+      void verifyAndRecover();
+    };
+
+    document.addEventListener('visibilitychange', onWake);
+    window.addEventListener('focus', onWake);
+    window.addEventListener('pageshow', onWake);
     return () => {
-      document.removeEventListener('visibilitychange', verifyAndRecover);
-      window.removeEventListener('focus', verifyAndRecover);
-      window.removeEventListener('pageshow', verifyAndRecover);
+      document.removeEventListener('visibilitychange', onWake);
+      window.removeEventListener('focus', onWake);
+      window.removeEventListener('pageshow', onWake);
     };
   }, []);
 
