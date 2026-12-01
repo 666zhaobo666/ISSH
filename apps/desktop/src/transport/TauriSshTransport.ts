@@ -1,5 +1,6 @@
 import { invoke } from '@tauri-apps/api/core';
 import { listen, type UnlistenFn } from '@tauri-apps/api/event';
+import { resolveHostForConnect } from '../keys/sshKeyStore';
 import type {
   ConnectionStatus,
   ExecResult,
@@ -114,12 +115,50 @@ export class TauriSshTransport implements ISshTransport {
 
   async connect(config: HostConfig, initialSize: PtySize): Promise<string> {
     await this.ensureListeners();
+    if (config.protocol === 'telnet') {
+      return await invoke<string>('telnet_connect', {
+        host: config.host,
+        port: config.port || 23,
+        cols: initialSize.cols,
+        rows: initialSize.rows,
+      });
+    }
+    if (config.protocol === 'serial') {
+      const sc = config.serial;
+      return await invoke<string>('serial_connect', {
+        portName: sc?.portName || config.host,
+        baudRate: sc?.baudRate || 115200,
+        dataBits: sc?.dataBits ?? 8,
+        stopBits: sc?.stopBits ?? 1,
+        parity: sc?.parity ?? 'none',
+      });
+    }
+    let jumpHostPayload: Record<string, unknown> | undefined;
+    if (config.jumpHostId) {
+      try {
+        const raw = localStorage.getItem('issh.hosts.v1');
+        const list = raw ? (JSON.parse(raw) as HostConfig[]) : [];
+        const found = list.find((h) => h.id === config.jumpHostId);
+        if (found) {
+          const resolvedJump = resolveHostForConnect(found);
+          jumpHostPayload = {
+            host: resolvedJump.host,
+            port: resolvedJump.port,
+            username: resolvedJump.username,
+            auth: resolvedJump.auth,
+          };
+        }
+      } catch {
+        // ignore
+      }
+    }
     const sessionId = await invoke<string>('ssh_connect', {
       config: {
         host: config.host,
         port: config.port,
         username: config.username,
         auth: config.auth,
+        jumpHost: jumpHostPayload,
       },
       cols: initialSize.cols,
       rows: initialSize.rows,
@@ -128,7 +167,15 @@ export class TauriSshTransport implements ISshTransport {
   }
 
   async disconnect(sessionId: string): Promise<void> {
-    await invoke('ssh_disconnect', { sessionId });
+    if (sessionId.startsWith('local-')) {
+      await invoke('local_pty_close', { sessionId });
+    } else if (sessionId.startsWith('telnet-')) {
+      await invoke('telnet_close', { sessionId });
+    } else if (sessionId.startsWith('serial-')) {
+      await invoke('serial_close', { sessionId });
+    } else {
+      await invoke('ssh_disconnect', { sessionId });
+    }
     this.ptyListeners.delete(sessionId);
     this.pendingPtyBuffers.delete(sessionId);
     this.statusListeners.delete(sessionId);
@@ -137,14 +184,27 @@ export class TauriSshTransport implements ISshTransport {
 
   async writePty(sessionId: string, data: string | Uint8Array): Promise<void> {
     const bytes = typeof data === 'string' ? new TextEncoder().encode(data) : data;
-    await invoke('ssh_write_pty', {
+    const cmd = sessionId.startsWith('local-')
+      ? 'local_pty_write'
+      : sessionId.startsWith('telnet-')
+        ? 'telnet_write'
+        : sessionId.startsWith('serial-')
+          ? 'serial_write'
+          : 'ssh_write_pty';
+    await invoke(cmd, {
       sessionId,
       dataB64: bytesToBase64(bytes),
     });
   }
 
   async resizePty(sessionId: string, size: PtySize): Promise<void> {
-    await invoke('ssh_resize_pty', {
+    if (sessionId.startsWith('serial-')) return;
+    const cmd = sessionId.startsWith('local-')
+      ? 'local_pty_resize'
+      : sessionId.startsWith('telnet-')
+        ? 'telnet_resize'
+        : 'ssh_resize_pty';
+    await invoke(cmd, {
       sessionId,
       cols: size.cols,
       rows: size.rows,
@@ -152,6 +212,7 @@ export class TauriSshTransport implements ISshTransport {
   }
 
   onPtyData(sessionId: string, handler: (chunk: Uint8Array) => void): Unsubscribe {
+    void this.ensureListeners();
     let set = this.ptyListeners.get(sessionId);
     if (!set) {
       set = new Set();

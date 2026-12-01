@@ -1,7 +1,11 @@
+mod local_pty;
 mod metrics;
+mod protocols;
 mod sftp;
 mod ssh;
 
+use local_pty::LocalPtyManager;
+use protocols::ProtocolManager;
 use ssh::SshManager;
 use tauri::Manager;
 
@@ -25,6 +29,18 @@ fn read_local_text_file(path: String) -> Result<String, String> {
         return Err("密钥文件过大（超过 256KB）".to_string());
     }
     std::fs::read_to_string(&path).map_err(|e| format!("读取密钥内容失败: {e}"))
+}
+
+#[tauri::command]
+fn read_default_ssh_config() -> Result<String, String> {
+    let home = std::env::var("USERPROFILE")
+        .or_else(|_| std::env::var("HOME"))
+        .map_err(|_| "无法定位用户主目录".to_string())?;
+    let path = std::path::PathBuf::from(home).join(".ssh").join("config");
+    if !path.exists() {
+        return Err(format!("未找到默认 SSH 配置文件: {}", path.display()));
+    }
+    std::fs::read_to_string(&path).map_err(|e| format!("读取 ~/.ssh/config 失败: {e}"))
 }
 
 #[tauri::command]
@@ -152,7 +168,9 @@ async fn close_ai_window(app: tauri::AppHandle) -> Result<(), String> {
 pub fn run() {
     let builder = tauri::Builder::default()
         .plugin(tauri_plugin_process::init())
-        .manage(SshManager::default());
+        .manage(SshManager::default())
+        .manage(LocalPtyManager::default())
+        .manage(ProtocolManager::default());
 
     #[cfg(not(mobile))]
     let builder = builder
@@ -180,6 +198,27 @@ pub fn run() {
             ssh::ssh_disconnect,
             ssh::ssh_exec,
             ssh::ssh_fetch_metrics,
+            ssh::ssh_start_reverse_forward,
+            ssh::ssh_stop_reverse_forward,
+            ssh::ssh_start_local_forward,
+            ssh::ssh_stop_local_forward,
+            ssh::ssh_respond_host_key,
+            ssh::ssh_respond_auth_prompt,
+            ssh::ssh_list_known_hosts,
+            ssh::ssh_remove_known_host,
+            local_pty::local_list_shells,
+            local_pty::local_pty_spawn,
+            local_pty::local_pty_write,
+            local_pty::local_pty_resize,
+            local_pty::local_pty_close,
+            protocols::telnet_connect,
+            protocols::telnet_write,
+            protocols::telnet_resize,
+            protocols::telnet_close,
+            protocols::serial_list_ports,
+            protocols::serial_connect,
+            protocols::serial_write,
+            protocols::serial_close,
             sftp::sftp_realpath,
             sftp::sftp_list,
             sftp::sftp_read,
@@ -192,6 +231,7 @@ pub fn run() {
             sftp::sftp_open_external_editor,
             read_clipboard_text,
             read_local_text_file,
+            read_default_ssh_config,
             open_external_url,
             open_ai_window,
             show_ai_window,

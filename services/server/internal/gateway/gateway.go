@@ -145,18 +145,74 @@ func (s *sshSession) close() {
 }
 
 type Gateway struct {
-	srv      *api.Server
-	mu       sync.RWMutex
-	sessions map[string]*sshSession
+	srv            *api.Server
+	mu             sync.RWMutex
+	sessions       map[string]*sshSession
+	promptsMu      sync.Mutex
+	pendingPrompts map[string]chan []string
 }
 
 func NewGateway(srv *api.Server) *Gateway {
 	g := &Gateway{
-		srv:      srv,
-		sessions: map[string]*sshSession{},
+		srv:            srv,
+		sessions:       map[string]*sshSession{},
+		pendingPrompts: map[string]chan []string{},
 	}
 	go g.reaperLoop()
 	return g
+}
+
+func (g *Gateway) makeKeyboardInteractive(host, username string, send func(wsMessage)) ssh.AuthMethod {
+	return ssh.KeyboardInteractive(func(user, instruction string, questions []string, echos []bool) ([]string, error) {
+		if len(questions) == 0 {
+			return []string{}, nil
+		}
+		reqID := fmt.Sprintf("ki-%d", time.Now().UnixNano())
+		ch := make(chan []string, 1)
+		g.promptsMu.Lock()
+		g.pendingPrompts[reqID] = ch
+		g.promptsMu.Unlock()
+		defer func() {
+			g.promptsMu.Lock()
+			delete(g.pendingPrompts, reqID)
+			g.promptsMu.Unlock()
+		}()
+
+		type promptItem struct {
+			Prompt string `json:"prompt"`
+			Echo   bool   `json:"echo"`
+		}
+		items := make([]promptItem, len(questions))
+		for i, q := range questions {
+			echo := false
+			if i < len(echos) {
+				echo = echos[i]
+			}
+			items[i] = promptItem{Prompt: q, Echo: echo}
+		}
+
+		send(wsMessage{
+			Type: "auth_prompt",
+			Data: map[string]any{
+				"requestId":    reqID,
+				"host":         host,
+				"username":     username,
+				"name":         "",
+				"instructions": instruction,
+				"prompts":      items,
+			},
+		})
+
+		select {
+		case ans := <-ch:
+			if ans == nil {
+				return nil, errors.New("已取消交互式认证")
+			}
+			return ans, nil
+		case <-time.After(120 * time.Second):
+			return nil, errors.New("交互式认证已超时")
+		}
+	})
 }
 
 func (g *Gateway) reaperLoop() {
@@ -299,6 +355,25 @@ func (g *Gateway) dispatch(
 	onOwned func(string),
 ) (any, error) {
 	switch req.Action {
+	case "auth_prompt_response":
+		var p struct {
+			RequestID string   `json:"requestId"`
+			Answers   []string `json:"answers"`
+		}
+		if err := json.Unmarshal(req.Payload, &p); err != nil {
+			return nil, err
+		}
+		g.promptsMu.Lock()
+		ch, ok := g.pendingPrompts[p.RequestID]
+		if ok {
+			delete(g.pendingPrompts, p.RequestID)
+		}
+		g.promptsMu.Unlock()
+		if ok {
+			ch <- p.Answers
+		}
+		return map[string]bool{"ok": true}, nil
+
 	case "attach":
 		sess, err := g.getUserSession(userID, req.SessionID)
 		if err != nil {
@@ -355,6 +430,7 @@ func (g *Gateway) dispatch(
 			p.Rows = 30
 		}
 
+		kbAuth := g.makeKeyboardInteractive(p.Host, p.Username, send)
 		var authMethods []ssh.AuthMethod
 		switch p.Auth.Type {
 		case "privateKey":
@@ -368,9 +444,18 @@ func (g *Gateway) dispatch(
 			if err != nil {
 				return nil, fmt.Errorf("私钥解析失败: %w", err)
 			}
-			authMethods = append(authMethods, ssh.PublicKeys(signer))
+			authMethods = append(authMethods, ssh.PublicKeys(signer), kbAuth)
+		case "agent":
+			return nil, errors.New("SSH Agent 认证仅在桌面端客户端（Windows / macOS / Linux）中可用")
+		case "keyboardInteractive":
+			authMethods = append(authMethods, kbAuth)
+		case "auto":
+			if p.Auth.Password != "" {
+				authMethods = append(authMethods, ssh.Password(p.Auth.Password))
+			}
+			authMethods = append(authMethods, kbAuth)
 		default:
-			authMethods = append(authMethods, ssh.Password(p.Auth.Password))
+			authMethods = append(authMethods, ssh.Password(p.Auth.Password), kbAuth)
 		}
 
 		clientCfg := &ssh.ClientConfig{

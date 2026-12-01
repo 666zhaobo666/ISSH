@@ -1035,7 +1035,7 @@ export function FileManagerPane({
             className="flex-1"
           >
             <input
-              autoFocus
+              autoFocus={false}
               value={pathInput}
               onChange={(e) => setPathInput(e.target.value)}
               onBlur={() => setEditingPath(false)}

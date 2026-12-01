@@ -1,6 +1,6 @@
 [package]
 name = "issh-desktop"
-version = "0.1.30"
+version = "0.1.31"
 description = "ISSH — Modern AI SSH Workspace"
 authors = ["ISSH"]
 edition = "2021"
@@ -28,3 +28,5 @@ tauri-plugin-single-instance = "2"
 tauri-plugin-updater = "2"
 window-vibrancy = "0.6"
 arboard = "3"
+portable-pty = "0.9"
+serial2 = "0.2"

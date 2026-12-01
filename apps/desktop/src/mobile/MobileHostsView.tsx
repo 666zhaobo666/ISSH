@@ -8,18 +8,21 @@ import {
   Search,
   Server,
   Trash2,
+  Upload,
   X,
 } from 'lucide-react';
 import type { HostConfig } from '@issh/core';
 import { useDialog } from '../components/DialogProvider';
 import { HostBadgeIcon } from '../components/HostBadges';
 import { pushBackHandler } from '../utils/backStack';
+import { useI18n } from '../i18n';
 
 interface MobileHostsViewProps {
   hosts: HostConfig[];
   isTablet: boolean;
   onConnect: (host: HostConfig) => void;
   onNewHost: () => void;
+  onImportHosts?: () => void;
   onEditHost: (host: HostConfig) => void;
   onDuplicateHost: (host: HostConfig) => void;
   onDeleteHost: (id: string) => void;
@@ -30,10 +33,12 @@ export function MobileHostsView({
   isTablet,
   onConnect,
   onNewHost,
+  onImportHosts,
   onEditHost,
   onDuplicateHost,
   onDeleteHost,
 }: MobileHostsViewProps) {
+  const { t } = useI18n();
   const dialog = useDialog();
   const [query, setQuery] = useState('');
   const [selectedGroup, setSelectedGroup] = useState<string>('ALL');
@@ -78,33 +83,47 @@ export function MobileHostsView({
 
   return (
     <div className="relative flex h-full flex-col bg-[#0b0f17] text-slate-100">
-      {/* Search + Group Pills */}
+      {/* Search + Import + Group Pills */}
       <div className="shrink-0 space-y-3 border-b border-white/10 bg-[#0e1420] px-4 pb-3 pt-3">
-        <div className="relative flex items-center">
-          <Search className="pointer-events-none absolute left-3.5 h-4 w-4 text-slate-400" />
-          <input
-            value={query}
-            onChange={(e) => setQuery(e.target.value)}
-            placeholder="搜索主机名称、IP 或标签..."
-            className="h-11 w-full rounded-xl border border-white/10 bg-[#090d14] pl-10 pr-10 text-sm text-slate-100 outline-none focus:border-sky-500"
-          />
-          {query && (
+        <div className="flex items-center gap-2">
+          <div className="relative flex flex-1 items-center">
+            <Search className="pointer-events-none absolute left-3.5 h-4 w-4 text-slate-400" />
+            <input
+              value={query}
+              onChange={(e) => setQuery(e.target.value)}
+              placeholder={t('hosts.searchPlaceholder')}
+              className="h-11 w-full rounded-xl border border-white/10 bg-[#090d14] pl-10 pr-10 text-sm text-slate-100 outline-none focus:border-emerald-500/60"
+            />
+            {query && (
+              <button
+                type="button"
+                onClick={() => setQuery('')}
+                className="absolute right-2.5 flex h-7 w-7 items-center justify-center rounded-full text-slate-400 active:bg-white/10"
+              >
+                <X className="h-4 w-4" />
+              </button>
+            )}
+          </div>
+          {onImportHosts && (
             <button
               type="button"
-              onClick={() => setQuery('')}
-              className="absolute right-2.5 flex h-7 w-7 items-center justify-center rounded-full text-slate-400 active:bg-white/10"
+              onClick={onImportHosts}
+              className="jelly-press flex h-11 shrink-0 items-center justify-center gap-1.5 rounded-xl border border-white/10 bg-white/5 px-3 text-xs font-medium text-slate-200 active:bg-white/10"
+              aria-label="导入主机"
+              title="导入主机配置"
             >
-              <X className="h-4 w-4" />
+              <Upload className="h-4 w-4 text-emerald-400" />
+              <span>导入</span>
             </button>
           )}
         </div>
 
         <div className="flex items-center gap-2 overflow-x-auto pb-0.5">
           {[
-            { id: 'ALL', label: `全部 (${hosts.length})` },
+            { id: 'ALL', label: `${t('hosts.allGroups')} (${hosts.length})` },
             ...groups.map((g) => ({ id: g, label: g })),
             ...(hosts.some((h) => !h.group?.trim())
-              ? [{ id: 'UNGROUPED', label: '未分组' }]
+              ? [{ id: 'UNGROUPED', label: t('hosts.ungrouped') }]
               : []),
           ].map((g) => {
             const active = selectedGroup === g.id;
@@ -201,8 +220,8 @@ export function MobileHostsView({
       <button
         type="button"
         onClick={onNewHost}
-        className="fixed bottom-20 right-5 z-20 flex h-14 w-14 items-center justify-center rounded-2xl bg-gradient-to-br from-sky-500 to-blue-600 text-white shadow-xl shadow-sky-500/30 transition active:scale-90 md:bottom-6 md:right-6"
-        aria-label="新建主机"
+        className="jelly-press fixed bottom-20 right-5 z-20 flex h-14 w-14 items-center justify-center rounded-2xl bg-gradient-to-br from-emerald-500 to-green-600 text-white shadow-xl shadow-emerald-500/30 transition md:bottom-6 md:right-6"
+        aria-label={t('hosts.addHost')}
       >
         <Plus className="h-6 w-6" />
       </button>
@@ -235,9 +254,9 @@ export function MobileHostsView({
                   setSheetHost(null);
                   onConnect(target);
                 }}
-                className="flex h-11 w-full items-center gap-3 rounded-xl px-3.5 text-sm font-medium text-emerald-300 active:bg-white/10"
+                className="jelly-press flex h-11 w-full items-center gap-3 rounded-xl px-3.5 text-sm font-medium text-emerald-400 active:bg-emerald-500/15"
               >
-                <Play className="h-4 w-4" /> 连接
+                <Play className="h-4 w-4" /> {t('hosts.connect')}
               </button>
               <button
                 type="button"
@@ -246,9 +265,9 @@ export function MobileHostsView({
                   setSheetHost(null);
                   onEditHost(target);
                 }}
-                className="flex h-11 w-full items-center gap-3 rounded-xl px-3.5 text-sm text-slate-200 active:bg-white/10"
+                className="jelly-press flex h-11 w-full items-center gap-3 rounded-xl px-3.5 text-sm text-slate-200 active:bg-white/10"
               >
-                <Edit3 className="h-4 w-4 text-sky-400" /> 编辑
+                <Edit3 className="h-4 w-4 text-sky-400" /> {t('hosts.edit')}
               </button>
               <button
                 type="button"

@@ -2,17 +2,165 @@
 
 :root {
   color-scheme: dark;
+
+  /* Motty-inspired Cool Graphite surface hierarchy + crisp readability */
+  --issh-terminal: #0b0e13;
+  --issh-workspace: #11151b;
+  --issh-shell: #181c23;
+  --issh-surface: #1f242d;
+  --issh-surface-soft: #252b35;
+  --issh-surface-hot: #364050;
+  --issh-line: rgba(148, 163, 184, 0.16);
+  --issh-line-subtle: rgba(148, 163, 184, 0.10);
+
+  --issh-text: #e2e7ee;
+  --issh-muted: #9ea8b6;
+  --issh-faint: #717c8c;
+
+  /* Semantic contrast accents (kept vivid for clear action affordance) */
+  --issh-connect: #22c55e;
+  --issh-connect-hover: #16a34a;
+  --issh-disconnect: #ef4444;
+  --issh-disconnect-hover: #dc2626;
+
+  /* Dynamic corner radius & typography tokens */
+  --issh-radius-ctrl: 8px;
+  --issh-radius-card: 12px;
+  --issh-radius-modal: 16px;
+  --issh-ui-font-size: 14px;
+  --issh-ui-font-family: "Inter", "Segoe UI", "PingFang SC", "Microsoft YaHei UI", system-ui, -apple-system, sans-serif;
+  --issh-term-alpha: 1;
+
+  /* Spring / Jelly easing curves */
+  --issh-spring: cubic-bezier(0.34, 1.56, 0.64, 1);
+  --issh-spring-soft: cubic-bezier(0.34, 1.36, 0.64, 1);
+  --issh-ease-out: cubic-bezier(0.22, 1, 0.36, 1);
 }
 
 :root.light {
   color-scheme: light;
+  --issh-terminal: #f4f4f7;
+  --issh-workspace: #f0f1f4;
+  --issh-shell: #e7e8ec;
+  --issh-surface: #ffffff;
+  --issh-surface-soft: #eceef2;
+  --issh-surface-hot: #dfe2e8;
+  --issh-line: rgba(15, 23, 42, 0.12);
+  --issh-line-subtle: rgba(15, 23, 42, 0.08);
+
+  --issh-text: #1e232a;
+  --issh-muted: #5b6472;
+  --issh-faint: #848e9c;
+}
+
+:root.issh-corners-sharp {
+  --issh-radius-ctrl: 3px;
+  --issh-radius-card: 5px;
+  --issh-radius-modal: 7px;
 }
 
 body {
   margin: 0;
-  font-family: "Segoe UI", "Microsoft YaHei UI", "PingFang SC", "Inter", system-ui, -apple-system, sans-serif;
+  font-family: var(--issh-ui-font-family);
+  font-size: var(--issh-ui-font-size);
+  background-color: var(--issh-workspace);
+  color: var(--issh-text);
   overflow: hidden;
   text-rendering: optimizeLegibility;
+  -webkit-font-smoothing: antialiased;
+  -moz-osx-font-smoothing: grayscale;
+}
+
+/* Harmonize existing dark surfaces to the calmer cool-graphite palette */
+html:not(.light) .bg-\[\#0b0f17\],
+html:not(.light) .bg-\[\#0a0e17\] {
+  background-color: var(--issh-workspace);
+}
+html:not(.light) .bg-\[\#090d14\] {
+  background-color: var(--issh-terminal);
+}
+html:not(.light) .bg-\[\#0e1420\],
+html:not(.light) .bg-\[\#0c111b\],
+html:not(.light) .bg-\[\#0d121c\] {
+  background-color: var(--issh-shell);
+}
+html:not(.light) .bg-\[\#101622\],
+html:not(.light) .bg-\[\#111827\] {
+  background-color: var(--issh-surface);
+}
+html:not(.light) .bg-\[\#141c2b\] {
+  background-color: var(--issh-surface-soft);
+}
+
+/* ================= Jelly / Spring Micro-Interactions ================= */
+@keyframes isshModalPop {
+  0% {
+    opacity: 0;
+    transform: translateY(8px) scale(0.965);
+  }
+  100% {
+    opacity: 1;
+    transform: translateY(0) scale(1);
+  }
+}
+
+@keyframes isshIconJelly {
+  0% { transform: scale(1) rotate(0deg); }
+  35% { transform: scale(1.18, 0.88) rotate(-6deg); }
+  65% { transform: scale(0.92, 1.12) rotate(4deg); }
+  100% { transform: scale(1) rotate(0deg); }
+}
+
+.issh-jelly .jelly-switch-thumb {
+  transition: transform 340ms var(--issh-spring), width 160ms ease;
+}
+.issh-jelly .jelly-switch:active .jelly-switch-thumb {
+  width: 20px;
+}
+
+.issh-jelly .jelly-segmented-pill {
+  transition: transform 360ms var(--issh-spring-soft), width 320ms var(--issh-spring-soft);
+}
+
+.issh-jelly .jelly-press {
+  transition: transform 240ms var(--issh-spring), background-color 150ms ease, border-color 150ms ease, color 150ms ease;
+}
+.issh-jelly .jelly-press:active:not(:disabled) {
+  transform: scale(0.95);
+}
+
+.issh-jelly .jelly-modal-enter {
+  animation: isshModalPop 280ms var(--issh-spring-soft) both;
+}
+
+.issh-jelly .jelly-icon-active {
+  animation: isshIconJelly 420ms var(--issh-spring-soft) both;
+}
+
+.issh-no-motion .jelly-switch-thumb,
+.issh-no-motion .jelly-segmented-pill,
+.issh-no-motion .jelly-press {
+  transition: none !important;
+}
+.issh-no-motion .jelly-modal-enter,
+.issh-no-motion .jelly-icon-active {
+  animation: none !important;
+}
+
+/* Custom sleek thin scrollbars */
+::-webkit-scrollbar {
+  width: 6px;
+  height: 6px;
+}
+::-webkit-scrollbar-track {
+  background: transparent;
+}
+::-webkit-scrollbar-thumb {
+  background: rgba(148, 163, 184, 0.22);
+  border-radius: 999px;
+}
+::-webkit-scrollbar-thumb:hover {
+  background: rgba(148, 163, 184, 0.42);
 }
 
 /* Native touch selection directly inside live xterm.js DOM renderer (no fullscreen copy overlay) */

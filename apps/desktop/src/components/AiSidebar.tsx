@@ -1053,7 +1053,7 @@ export function AiSidebar({
                         className="flex flex-1 items-center gap-1"
                       >
                         <input
-                          autoFocus
+                          autoFocus={false}
                           value={renameText}
                           onChange={(e) => setRenameText(e.target.value)}
                           onBlur={() => setRenamingId(null)}

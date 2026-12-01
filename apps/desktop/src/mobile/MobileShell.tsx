@@ -1,23 +1,35 @@
 import { useEffect, useRef, useState } from 'react';
 import {
   Activity,
+  ArrowLeftRight,
+  BookOpen,
   Bot,
+  CircleDot,
   Crown,
   Download,
+  FileText,
   FolderTree,
+  Globe,
+  KeyRound,
+  Languages,
+  LayoutGrid,
   Maximize2,
   Minimize2,
   Moon,
+  PanelLeftClose,
+  PanelLeftOpen,
   Play,
   Plus,
   RefreshCw,
   Search,
   Server,
   Settings,
+  Square,
   Sun,
   Terminal as TerminalIcon,
   Unplug,
   User,
+  Wrench,
   X,
   Zap,
 } from 'lucide-react';
@@ -40,7 +52,12 @@ import type { SettingsTab } from '../components/SettingsModal';
 import {
   TerminalPane,
   type TerminalContextHandle,
+  type TerminalEncoding,
 } from '../components/TerminalPane';
+import { SshKeyManager } from '../components/SshKeyManager';
+import { JumpRoutesPane } from '../components/JumpRoutesPane';
+import { PortForwardPane } from '../components/PortForwardPane';
+import { KnownHostsPane } from '../components/KnownHostsPane';
 import { TerminalKeybar } from '../components/TerminalKeybar';
 import { TerminalCommandInput } from '../components/TerminalCommandInput';
 import { SavedCommandsPane } from '../components/SavedCommandsPane';
@@ -50,8 +67,19 @@ import { MobileFileManager } from './MobileFileManager';
 import { MobileMonitorView } from './MobileMonitorView';
 import { pushBackHandler } from '../utils/backStack';
 import type { FeatureFlags } from '../utils/featureFlags';
+import { useI18n } from '../i18n';
 
-export type MobileNavTab = 'hosts' | 'terminal' | 'files' | 'metrics' | 'ai';
+export type MobileNavTab =
+  | 'hosts'
+  | 'terminal'
+  | 'files'
+  | 'metrics'
+  | 'keychain'
+  | 'jumpRoutes'
+  | 'portForward'
+  | 'knownHosts'
+  | 'snippets'
+  | 'ai';
 
 export interface MobileSessionTab {
   tabId: string;
@@ -87,10 +115,12 @@ interface MobileShellProps {
   onReconnectTab: (tab: MobileSessionTab) => void;
   onDisconnectTab: (tab: MobileSessionTab) => void;
   onNewHost: () => void;
+  onImportHosts?: () => void;
   onEditHost: (host: HostConfig) => void;
   onDuplicateHost: (host: HostConfig) => void;
   onDeleteHost: (id: string) => void;
   onSendCommand: (cmd: string, autoExecute: boolean) => void;
+  onSetJumpHost: (targetHostId: string, jumpHostId: string | undefined) => void;
   uiMode: 'dark' | 'light';
   onToggleUiMode: () => void;
   onOpenSettings: (tab?: SettingsTab) => void;
@@ -103,14 +133,55 @@ interface MobileShellProps {
 
 const NAV_ITEMS: Array<{
   id: MobileNavTab;
-  label: string;
+  zhLabel: string;
+  enLabel: string;
+  zhDesc?: string;
+  enDesc?: string;
+  tabletOnly?: boolean;
   icon: typeof Server;
 }> = [
-  { id: 'hosts', label: '主机', icon: Server },
-  { id: 'terminal', label: '终端', icon: TerminalIcon },
-  { id: 'files', label: '文件', icon: FolderTree },
-  { id: 'metrics', label: '监控', icon: Activity },
-  { id: 'ai', label: 'AI', icon: Bot },
+  { id: 'hosts', zhLabel: '主机', enLabel: 'Hosts', icon: Server },
+  { id: 'terminal', zhLabel: '终端', enLabel: 'Terminal', icon: TerminalIcon },
+  { id: 'files', zhLabel: '文件', enLabel: 'Files', icon: FolderTree },
+  { id: 'metrics', zhLabel: '监控', enLabel: 'Metrics', icon: Activity },
+  { id: 'keychain', zhLabel: '密钥链', enLabel: 'Keychain', icon: KeyRound },
+  {
+    id: 'jumpRoutes',
+    zhLabel: '跳板路由',
+    enLabel: 'Jump Routes',
+    zhDesc: '串联跳板机直连内网主机',
+    enDesc: 'Chain bastion hops',
+    tabletOnly: true,
+    icon: Globe,
+  },
+  {
+    id: 'portForward',
+    zhLabel: '端口转发',
+    enLabel: 'Port Forward',
+    zhDesc: '本地 (-L) 与远程 (-R) 隧道',
+    enDesc: 'Local & remote SSH tunnels',
+    tabletOnly: true,
+    icon: ArrowLeftRight,
+  },
+  {
+    id: 'knownHosts',
+    zhLabel: '已知主机',
+    enLabel: 'Known Hosts',
+    zhDesc: '管理已信任的 SSH 主机指纹',
+    enDesc: 'Trusted SSH fingerprints',
+    tabletOnly: true,
+    icon: BookOpen,
+  },
+  {
+    id: 'snippets',
+    zhLabel: '快捷命令',
+    enLabel: 'Snippets',
+    zhDesc: '一键发送常用命令片段',
+    enDesc: 'Reusable command snippets',
+    tabletOnly: true,
+    icon: Zap,
+  },
+  { id: 'ai', zhLabel: 'AI', enLabel: 'AI', icon: Bot },
 ];
 
 export function MobileShell({
@@ -138,10 +209,12 @@ export function MobileShell({
   onReconnectTab,
   onDisconnectTab,
   onNewHost,
+  onImportHosts,
   onEditHost,
   onDuplicateHost,
   onDeleteHost,
   onSendCommand,
+  onSetJumpHost,
   uiMode,
   onToggleUiMode,
   onOpenSettings,
@@ -150,9 +223,34 @@ export function MobileShell({
   updateInfo,
   onOpenDownload,
 }: MobileShellProps) {
+  const { locale, setLocale, t } = useI18n();
+  const isEn = locale === 'en';
   const [commandsOpen, setCommandsOpen] = useState(false);
+  const [toolsOpen, setToolsOpen] = useState(false);
+  const [phoneToolboxOpen, setPhoneToolboxOpen] = useState(false);
+  const [recordingByTab, setRecordingByTab] = useState<Record<string, boolean>>({});
+  const [hasRecordingByTab, setHasRecordingByTab] = useState<Record<string, boolean>>({});
+  const [encodingByTab, setEncodingByTab] = useState<Record<string, TerminalEncoding>>({});
   const [tabMenuTarget, setTabMenuTarget] = useState<MobileSessionTab | null>(null);
   const [mobileFullscreen, setMobileFullscreen] = useState(false);
+  const [tabletNavCollapsed, setTabletNavCollapsed] = useState<boolean>(() => {
+    try {
+      return localStorage.getItem('issh.tablet_nav_collapsed.v1') === '1';
+    } catch {
+      return false;
+    }
+  });
+  const toggleTabletNavCollapsed = () => {
+    setTabletNavCollapsed((prev) => {
+      const next = !prev;
+      try {
+        localStorage.setItem('issh.tablet_nav_collapsed.v1', next ? '1' : '0');
+      } catch {
+        // ignore
+      }
+      return next;
+    });
+  };
   const localTermHandlesRef = useRef<Map<string, TerminalContextHandle>>(new Map());
   const tabLongPressRef = useRef<number | null>(null);
   const tabLongPressedRef = useRef(false);
@@ -181,11 +279,36 @@ export function MobileShell({
     });
   }, [tabMenuTarget]);
 
+  useEffect(() => {
+    if (!toolsOpen) return;
+    return pushBackHandler(() => {
+      setToolsOpen(false);
+      return true;
+    });
+  }, [toolsOpen]);
+
+  useEffect(() => {
+    if (!phoneToolboxOpen) return;
+    return pushBackHandler(() => {
+      setPhoneToolboxOpen(false);
+      return true;
+    });
+  }, [phoneToolboxOpen]);
+
   const visibleNavItems = NAV_ITEMS.filter((item) => {
     if (item.id === 'files' && !features.fileManager) return false;
     if (item.id === 'metrics' && !features.metrics) return false;
     return true;
   });
+  const phoneBottomNavItems = visibleNavItems.filter((item) => !item.tabletOnly);
+  const phoneToolboxItems = visibleNavItems.filter((item) => item.tabletOnly);
+  const isPhoneToolboxTabActive = phoneToolboxItems.some((item) => item.id === activeTab);
+  const connectedSessionByHostId: Record<string, string> = {};
+  for (const t of tabs) {
+    if (t.status === 'connected' && t.sessionId) {
+      connectedSessionByHostId[t.host.id] = t.sessionId;
+    }
+  }
 
   useEffect(() => {
     if (activeTab === 'files' && !features.fileManager) onChangeTab('terminal');
@@ -257,60 +380,110 @@ export function MobileShell({
       className="fixed inset-x-0 flex w-screen flex-col overflow-hidden bg-[#0b0f17] pt-[env(safe-area-inset-top)] text-slate-100"
     >
       <div className="flex min-h-0 flex-1 overflow-hidden">
-        {/* TABLET LEFT NAVIGATION RAIL (Termius Touch Tablet Style, hidden in fullscreen) */}
+        {/* TABLET LEFT NAVIGATION SIDEBAR (Motty-style collapsible & scrollable, hidden in fullscreen) */}
         {isTablet && !mobileFullscreen && (
-          <aside className="flex w-20 shrink-0 flex-col items-center justify-between border-r border-white/10 bg-[#0e1420] py-3">
-            <div className="flex flex-col items-center gap-2">
-              <div className="mb-2 flex h-11 w-11 items-center justify-center rounded-2xl border border-white/10 bg-[#090d14] p-1.5">
-                <img src="./favicon.png" alt="ISSH" className="h-full w-full" />
-              </div>
+          <aside
+            className={`flex shrink-0 flex-col border-r border-white/10 bg-[#0d121c] transition-[width] duration-200 ease-out select-none ${
+              tabletNavCollapsed ? 'w-16' : 'w-44'
+            }`}
+          >
+            {/* Top Brand + Expand/Collapse Toggle */}
+            <div
+              className={`flex h-14 shrink-0 items-center border-b border-white/10 ${
+                tabletNavCollapsed ? 'justify-center px-2' : 'justify-between px-3'
+              }`}
+            >
+              {!tabletNavCollapsed && (
+                <button
+                  type="button"
+                  onClick={() => onChangeTab('hosts')}
+                  className="flex items-center gap-2 text-left"
+                >
+                  <div className="flex h-8 w-8 items-center justify-center rounded-xl bg-emerald-500/20 text-emerald-400 ring-1 ring-emerald-500/35">
+                    <TerminalIcon className="h-4 w-4" />
+                  </div>
+                  <span className="text-sm font-bold tracking-wide text-slate-100">
+                    ISSH
+                  </span>
+                </button>
+              )}
+              <button
+                type="button"
+                onClick={toggleTabletNavCollapsed}
+                className="jelly-press flex h-9 w-9 items-center justify-center rounded-xl text-slate-400 transition active:bg-white/10 hover:bg-white/10 hover:text-slate-100"
+                aria-label={
+                  tabletNavCollapsed
+                    ? isEn
+                      ? 'Expand sidebar'
+                      : '展开侧边栏'
+                    : isEn
+                      ? 'Collapse sidebar'
+                      : '收起侧边栏'
+                }
+              >
+                {tabletNavCollapsed ? (
+                  <PanelLeftOpen className="h-5 w-5" />
+                ) : (
+                  <PanelLeftClose className="h-5 w-5" />
+                )}
+              </button>
+            </div>
+
+            {/* Scrollable Primary Nav Items */}
+            <nav className="min-h-0 flex-1 space-y-1.5 overflow-y-auto px-2 py-2.5">
               {visibleNavItems.map((item) => {
                 const Icon = item.icon;
                 const active = activeTab === item.id;
+                const label = isEn ? item.enLabel : item.zhLabel;
                 return (
                   <button
                     key={item.id}
                     type="button"
                     onClick={() => onChangeTab(item.id)}
-                    className={`flex h-14 w-14 flex-col items-center justify-center gap-1 rounded-2xl text-[11px] font-medium transition active:scale-95 ${
+                    title={label}
+                    className={`jelly-press flex w-full items-center rounded-xl py-2.5 text-[13px] font-medium transition ${
+                      tabletNavCollapsed ? 'justify-center px-0' : 'gap-3 px-3'
+                    } ${
                       active
-                        ? 'bg-sky-500/20 text-sky-300 ring-1 ring-sky-500/40'
-                        : 'text-slate-400 active:bg-white/5'
+                        ? 'bg-emerald-500/18 text-emerald-300 ring-1 ring-emerald-500/40'
+                        : 'text-slate-300 active:bg-white/5 hover:bg-white/6 hover:text-white'
                     }`}
                   >
-                    <Icon className="h-5 w-5" />
-                    <span>{item.label}</span>
+                    <Icon
+                      className={`h-5 w-5 shrink-0 ${
+                        active ? 'jelly-icon-active text-emerald-400' : 'text-slate-400'
+                      }`}
+                    />
+                    {!tabletNavCollapsed && (
+                      <span className="truncate">{label}</span>
+                    )}
                   </button>
                 );
               })}
-            </div>
+            </nav>
 
-            <div className="flex flex-col items-center gap-2.5 pb-1">
-              {renderDownloadButton()}
+            {/* Bottom Pinned: Settings */}
+            <div className="shrink-0 border-t border-white/10 p-2 pb-[max(0.5rem,env(safe-area-inset-bottom))]">
               <button
                 type="button"
-                onClick={onToggleUiMode}
-                className="flex h-11 w-11 items-center justify-center rounded-xl border border-white/10 bg-white/5 text-slate-300 active:scale-95"
-                aria-label="切换亮暗色"
+                onClick={() => onOpenSettings(updateInfo?.hasUpdate ? 'about' : 'general')}
+                title={t('app.settings')}
+                className={`jelly-press relative flex w-full items-center rounded-xl py-2.5 text-[13px] font-medium text-slate-300 transition active:bg-white/5 hover:bg-white/6 hover:text-white ${
+                  tabletNavCollapsed ? 'justify-center px-0' : 'gap-3 px-3'
+                }`}
               >
-                {uiMode === 'light' ? (
-                  <Sun className="h-5 w-5 text-amber-400" />
-                ) : (
-                  <Moon className="h-5 w-5 text-indigo-400" />
+                <Settings className="h-5 w-5 shrink-0 text-slate-400" />
+                {!tabletNavCollapsed && (
+                  <span className="truncate">{isEn ? 'Settings' : '设置'}</span>
                 )}
-              </button>
-              <button
-                type="button"
-                onClick={() => onOpenSettings(updateInfo?.hasUpdate ? 'about' : 'providers')}
-                className="relative flex h-11 w-11 items-center justify-center rounded-xl border border-white/10 bg-white/5 text-slate-300 active:scale-95"
-                aria-label="设置"
-              >
-                <Settings className="h-5 w-5" />
                 {updateInfo?.hasUpdate && (
-                  <span className="absolute right-2 top-2 h-2 w-2 rounded-full bg-rose-500" />
+                  <span
+                    className={`h-2 w-2 rounded-full bg-rose-500 ${
+                      tabletNavCollapsed ? 'absolute right-3 top-2.5' : 'ml-auto'
+                    }`}
+                  />
                 )}
               </button>
-              {renderAvatarButton()}
             </div>
           </aside>
         )}
@@ -401,35 +574,60 @@ export function MobileShell({
               )}
             </div>
 
-            {!isTablet && (
-              <div className="flex shrink-0 items-center gap-1.5">
-                {renderDownloadButton()}
+            <div className="flex shrink-0 items-center gap-1.5">
+              {!isTablet && (
                 <button
                   type="button"
-                  onClick={onToggleUiMode}
-                  className="flex h-10 w-10 items-center justify-center rounded-xl border border-white/10 bg-white/5 text-slate-300 active:scale-95"
+                  onClick={() => setPhoneToolboxOpen(true)}
+                  className={`jelly-press flex h-10 w-10 items-center justify-center rounded-xl border transition ${
+                    isPhoneToolboxTabActive
+                      ? 'border-emerald-500/45 bg-emerald-500/18 text-emerald-300'
+                      : 'border-white/10 bg-white/5 text-slate-300'
+                  }`}
+                  aria-label={isEn ? 'Network & Tools' : '网络与工具'}
+                  title={isEn ? 'Jump Routes / Port Forward / Known Hosts / Snippets' : '跳板路由 / 端口转发 / 已知主机 / 快捷命令'}
                 >
-                  {uiMode === 'light' ? (
-                    <Sun className="h-4 w-4 text-amber-400" />
-                  ) : (
-                    <Moon className="h-4 w-4 text-indigo-400" />
-                  )}
+                  <LayoutGrid className="h-4 w-4" />
                 </button>
+              )}
+              {renderDownloadButton()}
+              <button
+                type="button"
+                onClick={() => setLocale(locale === 'zh-CN' ? 'en' : 'zh-CN')}
+                className="jelly-press flex h-10 w-10 items-center justify-center rounded-xl border border-white/10 bg-white/5 text-[11px] font-semibold text-emerald-400"
+                aria-label={t('app.langToggle')}
+              >
+                <Languages className="h-4 w-4" />
+              </button>
+              <button
+                type="button"
+                onClick={onToggleUiMode}
+                className="jelly-press flex h-10 w-10 items-center justify-center rounded-xl border border-white/10 bg-white/5 text-slate-300"
+                aria-label={t('app.themeToggle')}
+              >
+                {uiMode === 'light' ? (
+                  <Sun className="h-4 w-4 text-amber-400" />
+                ) : (
+                  <Moon className="h-4 w-4 text-indigo-400" />
+                )}
+              </button>
+              {!isTablet && (
                 <button
                   type="button"
                   onClick={() =>
-                    onOpenSettings(updateInfo?.hasUpdate ? 'about' : 'providers')
+                    onOpenSettings(updateInfo?.hasUpdate ? 'about' : 'general')
                   }
-                  className="relative flex h-10 w-10 items-center justify-center rounded-xl border border-white/10 bg-white/5 text-slate-300 active:scale-95"
+                  className="jelly-press relative flex h-10 w-10 items-center justify-center rounded-xl border border-white/10 bg-white/5 text-slate-300"
+                  aria-label={t('app.settings')}
                 >
                   <Settings className="h-4 w-4" />
                   {updateInfo?.hasUpdate && (
                     <span className="absolute right-2 top-2 h-2 w-2 rounded-full bg-rose-500" />
                   )}
                 </button>
-                {renderAvatarButton()}
-              </div>
-            )}
+              )}
+              {renderAvatarButton()}
+            </div>
           </header>
           )}
 
@@ -441,6 +639,7 @@ export function MobileShell({
                 isTablet={isTablet}
                 onConnect={onConnectHost}
                 onNewHost={onNewHost}
+                onImportHosts={onImportHosts}
                 onEditHost={onEditHost}
                 onDuplicateHost={onDuplicateHost}
                 onDeleteHost={onDeleteHost}
@@ -504,6 +703,21 @@ export function MobileShell({
                     </button>
                     <button
                       type="button"
+                      onClick={() => setToolsOpen(true)}
+                      title={isEn ? 'Terminal Tools (Record / Save / Encoding)' : '终端工具箱（录屏 / 保存文本 / 编码）'}
+                      className={`relative flex h-6 w-6 items-center justify-center rounded-md active:bg-white/15 ${
+                        recordingByTab[currentSessionTab.tabId]
+                          ? 'text-rose-400'
+                          : 'text-slate-300'
+                      }`}
+                    >
+                      <Wrench className="h-3.5 w-3.5" />
+                      {recordingByTab[currentSessionTab.tabId] && (
+                        <span className="absolute right-0.5 top-0.5 h-1.5 w-1.5 animate-ping rounded-full bg-rose-400" />
+                      )}
+                    </button>
+                    <button
+                      type="button"
                       onClick={() => setMobileFullscreen(true)}
                       title="全屏专注模式"
                       className="flex h-6 w-6 items-center justify-center rounded-md text-slate-300 active:bg-white/15"
@@ -551,7 +765,7 @@ export function MobileShell({
                       error={tab.error}
                       hostLabel={`${tab.host.username}@${tab.host.host}:${tab.host.port}`}
                       active={tab.tabId === activeSessionTabId && activeTab === 'terminal'}
-                      disableAutoFocus={features.commandInput}
+                      disableAutoFocus={true}
                       theme={terminalTheme}
                       transport={transport}
                       onReady={onReadyPty}
@@ -620,6 +834,45 @@ export function MobileShell({
             )}
 
             {/* 100% Full-Screen AI Workbench */}
+            {activeTab === 'keychain' && (
+              <div className="h-full overflow-y-auto bg-[var(--issh-workspace)] p-4">
+                <SshKeyManager />
+              </div>
+            )}
+
+            {activeTab === 'jumpRoutes' && (
+              <JumpRoutesPane
+                hosts={hosts}
+                onSetJumpHost={onSetJumpHost}
+                onConnectHost={onConnectHost}
+                onNewHost={onNewHost}
+              />
+            )}
+
+            {activeTab === 'portForward' && (
+              <PortForwardPane
+                hosts={hosts}
+                connectedSessionByHostId={connectedSessionByHostId}
+                onConnectHost={onConnectHost}
+              />
+            )}
+
+            {activeTab === 'knownHosts' && <KnownHostsPane />}
+
+            {activeTab === 'snippets' && (
+              <div className="flex h-full flex-col bg-[var(--issh-workspace)] p-3">
+                <SavedCommandsPane
+                  connected={currentSessionTab?.status === 'connected'}
+                  onSendCommand={(cmd, exec) => {
+                    onSendCommand(cmd, exec);
+                    if (currentSessionTab?.status === 'connected') {
+                      onChangeTab('terminal');
+                    }
+                  }}
+                />
+              </div>
+            )}
+
             {activeTab === 'ai' && (
               <div className="h-full w-full">
                 <AiSidebar
@@ -643,23 +896,24 @@ export function MobileShell({
             )}
           </div>
 
-          {/* PHONE BOTTOM 5-TAB NAVIGATION BAR (auto-hidden when keyboard opens or in fullscreen) */}
+          {/* PHONE BOTTOM NAVIGATION BAR (auto-hidden when keyboard opens or in fullscreen) */}
           {!isTablet && !keyboardOpen && !mobileFullscreen && (
-            <nav className="grid shrink-0 grid-cols-5 border-t border-white/10 bg-[#101622] pb-[env(safe-area-inset-bottom)]">
-              {visibleNavItems.map((item) => {
+            <nav className="grid shrink-0 auto-cols-fr grid-flow-col border-t border-white/10 bg-[#101622] pb-[env(safe-area-inset-bottom)]">
+              {phoneBottomNavItems.map((item) => {
                 const Icon = item.icon;
                 const active = activeTab === item.id;
+                const label = isEn ? item.enLabel : item.zhLabel;
                 return (
                   <button
                     key={item.id}
                     type="button"
                     onClick={() => onChangeTab(item.id)}
-                    className={`flex h-15 flex-col items-center justify-center gap-1 py-2 text-[11px] transition active:scale-95 ${
-                      active ? 'font-semibold text-sky-400' : 'text-slate-400'
+                    className={`jelly-press flex h-15 flex-col items-center justify-center gap-1 py-2 text-[10.5px] transition ${
+                      active ? 'font-semibold text-emerald-400' : 'text-slate-400'
                     }`}
                   >
-                    <Icon className="h-5 w-5" />
-                    <span>{item.label}</span>
+                    <Icon className={`h-5 w-5 ${active ? 'jelly-icon-active' : ''}`} />
+                    <span className="max-w-[56px] truncate">{label}</span>
                   </button>
                 );
               })}
@@ -698,7 +952,7 @@ export function MobileShell({
                       : 'bg-emerald-500/15 text-emerald-300'
                   }`}
                 >
-                  {isDisconnected ? '已断开' : '已连接'}
+                  {isDisconnected ? t('common.disconnected') : t('common.connected')}
                 </span>
               </div>
 
@@ -712,9 +966,9 @@ export function MobileShell({
                       onSelectSessionTab(target.tabId);
                       onReconnectTab(target);
                     }}
-                    className="flex h-11 w-full items-center gap-3 rounded-xl px-3.5 text-sm font-medium text-emerald-300 active:bg-white/10"
+                    className="jelly-press flex h-11 w-full items-center gap-3 rounded-xl px-3.5 text-sm font-medium text-emerald-400 active:bg-emerald-500/15"
                   >
-                    <Play className="h-4 w-4" /> 连接
+                    <Play className="h-4 w-4" /> {t('common.connect')}
                   </button>
                 ) : (
                   <>
@@ -725,9 +979,9 @@ export function MobileShell({
                         setTabMenuTarget(null);
                         onDisconnectTab(target);
                       }}
-                      className="flex h-11 w-full items-center gap-3 rounded-xl px-3.5 text-sm text-amber-300 active:bg-white/10"
+                      className="jelly-press flex h-11 w-full items-center gap-3 rounded-xl px-3.5 text-sm font-medium text-rose-400 active:bg-rose-500/15"
                     >
-                      <Unplug className="h-4 w-4" /> 断开连接
+                      <Unplug className="h-4 w-4" /> {t('common.disconnect')}
                     </button>
                     <button
                       type="button"
@@ -737,9 +991,9 @@ export function MobileShell({
                         onSelectSessionTab(target.tabId);
                         onReconnectTab(target);
                       }}
-                      className="flex h-11 w-full items-center gap-3 rounded-xl px-3.5 text-sm text-sky-300 active:bg-white/10"
+                      className="jelly-press flex h-11 w-full items-center gap-3 rounded-xl px-3.5 text-sm font-medium text-emerald-400 active:bg-emerald-500/15"
                     >
-                      <RefreshCw className="h-4 w-4" /> 重新连接
+                      <RefreshCw className="h-4 w-4" /> {t('common.reconnect')}
                     </button>
                   </>
                 )}
@@ -750,9 +1004,9 @@ export function MobileShell({
                     setTabMenuTarget(null);
                     onCloseSessionTab(target.tabId);
                   }}
-                  className="flex h-11 w-full items-center gap-3 rounded-xl px-3.5 text-sm text-rose-400 active:bg-rose-500/15"
+                  className="jelly-press flex h-11 w-full items-center gap-3 rounded-xl px-3.5 text-sm text-rose-400 active:bg-rose-500/15"
                 >
-                  <X className="h-4 w-4" /> 关闭
+                  <X className="h-4 w-4" /> {t('common.close')}
                 </button>
               </div>
             </div>
@@ -789,6 +1043,232 @@ export function MobileShell({
                   setCommandsOpen(false);
                 }}
               />
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* Mobile Terminal Toolbox Bottom Sheet (MP4 Record / Save Text / 12 Encodings) */}
+      {toolsOpen && currentSessionTab && (
+        <div
+          onClick={() => setToolsOpen(false)}
+          className="fixed inset-0 z-50 flex flex-col justify-end bg-black/65 backdrop-blur-sm"
+        >
+          <div
+            onClick={(e) => e.stopPropagation()}
+            className="jelly-modal-enter rounded-t-3xl border-t border-[var(--issh-line)] bg-[var(--issh-workspace)] p-4 pb-[calc(1rem+env(safe-area-inset-bottom))] text-xs text-[var(--issh-text)] shadow-2xl"
+          >
+            <div className="mx-auto mb-3 h-1 w-10 rounded-full bg-white/20" />
+            <div className="mb-3 flex items-center justify-between px-1">
+              <span className="text-sm font-semibold">
+                {isEn ? 'Terminal Toolbox' : '终端工具箱'}
+              </span>
+              <button
+                type="button"
+                onClick={() => setToolsOpen(false)}
+                className="flex h-8 w-8 items-center justify-center rounded-xl text-[var(--issh-muted)] active:bg-white/10"
+              >
+                <X className="h-4 w-4" />
+              </button>
+            </div>
+
+            <div className="space-y-2">
+              <div className="grid grid-cols-2 gap-2">
+                <button
+                  type="button"
+                  onClick={() => {
+                    const tid = currentSessionTab.tabId;
+                    const handle = localTermHandlesRef.current.get(tid);
+                    if (!handle) return;
+                    if (recordingByTab[tid]) {
+                      setRecordingByTab((p) => ({ ...p, [tid]: false }));
+                      void handle.stopRecording().then((ok) => {
+                        if (ok) setHasRecordingByTab((p) => ({ ...p, [tid]: true }));
+                      });
+                    } else {
+                      handle.startRecording();
+                      setRecordingByTab((p) => ({ ...p, [tid]: true }));
+                      setToolsOpen(false);
+                    }
+                  }}
+                  className={`jelly-press flex h-11 items-center justify-center gap-2 rounded-xl border font-medium ${
+                    recordingByTab[currentSessionTab.tabId]
+                      ? 'border-rose-500/40 bg-rose-500/15 text-rose-300'
+                      : 'border-[var(--issh-line)] bg-[var(--issh-surface)] text-[var(--issh-text)]'
+                  }`}
+                >
+                  {recordingByTab[currentSessionTab.tabId] ? (
+                    <>
+                      <Square className="h-3.5 w-3.5 fill-current" />
+                      {isEn ? 'Stop Recording' : '停止录屏'}
+                    </>
+                  ) : (
+                    <>
+                      <CircleDot className="h-4 w-4 text-rose-400" />
+                      {isEn ? 'Record MP4' : '录制画面 (MP4)'}
+                    </>
+                  )}
+                </button>
+
+                <button
+                  type="button"
+                  disabled={
+                    !hasRecordingByTab[currentSessionTab.tabId] &&
+                    !recordingByTab[currentSessionTab.tabId]
+                  }
+                  onClick={() => {
+                    const tid = currentSessionTab.tabId;
+                    const handle = localTermHandlesRef.current.get(tid);
+                    if (!handle) return;
+                    if (recordingByTab[tid]) {
+                      setRecordingByTab((p) => ({ ...p, [tid]: false }));
+                      void handle.stopRecording().then((ok) => {
+                        if (ok) setHasRecordingByTab((p) => ({ ...p, [tid]: true }));
+                        handle.exportRecording();
+                      });
+                    } else {
+                      handle.exportRecording();
+                    }
+                    setToolsOpen(false);
+                  }}
+                  className="jelly-press flex h-11 items-center justify-center gap-2 rounded-xl border border-emerald-500/35 bg-emerald-500/15 font-medium text-emerald-300 disabled:opacity-35"
+                >
+                  <Download className="h-4 w-4" />
+                  {isEn ? 'Export .mp4' : '导出录屏 (.mp4)'}
+                </button>
+              </div>
+
+              <button
+                type="button"
+                onClick={() => {
+                  localTermHandlesRef.current
+                    .get(currentSessionTab.tabId)
+                    ?.saveOutputAsText();
+                  setToolsOpen(false);
+                }}
+                className="jelly-press flex h-11 w-full items-center justify-center gap-2 rounded-xl border border-[var(--issh-line)] bg-[var(--issh-surface)] font-medium text-[var(--issh-text)]"
+              >
+                <FileText className="h-4 w-4 text-sky-400" />
+                {isEn ? 'Save Terminal Output (.txt)' : '将终端输出保存为文本 (.txt)'}
+              </button>
+
+              <div className="pt-2">
+                <div className="mb-2 px-1 text-[11px] font-medium text-[var(--issh-muted)]">
+                  {isEn ? 'Terminal Character Encoding' : '终端字符编码'}
+                </div>
+                <div className="grid grid-cols-3 gap-1.5">
+                  {(
+                    [
+                      'utf-8',
+                      'gb18030',
+                      'gbk',
+                      'gb2312',
+                      'big5',
+                      'shift_jis',
+                      'euc-jp',
+                      'euc-kr',
+                      'iso-8859-1',
+                      'iso-8859-15',
+                      'windows-1252',
+                      'koi8-r',
+                    ] as TerminalEncoding[]
+                  ).map((enc) => {
+                    const active =
+                      (encodingByTab[currentSessionTab.tabId] ?? 'utf-8') === enc;
+                    return (
+                      <button
+                        key={enc}
+                        type="button"
+                        onClick={() => {
+                          localTermHandlesRef.current
+                            .get(currentSessionTab.tabId)
+                            ?.setEncoding(enc);
+                          setEncodingByTab((p) => ({
+                            ...p,
+                            [currentSessionTab.tabId]: enc,
+                          }));
+                          setToolsOpen(false);
+                        }}
+                        className={`jelly-press rounded-lg border py-2 font-mono text-[11px] uppercase ${
+                          active
+                            ? 'border-emerald-500/60 bg-emerald-500/18 font-semibold text-emerald-300'
+                            : 'border-[var(--issh-line)] bg-[var(--issh-surface)] text-[var(--issh-muted)]'
+                        }`}
+                      >
+                        {enc}
+                      </button>
+                    );
+                  })}
+                </div>
+              </div>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* Phone Network & Tools Bottom Sheet (Jump Routes, Port Forward, Known Hosts, Snippets) */}
+      {!isTablet && phoneToolboxOpen && (
+        <div
+          onClick={() => setPhoneToolboxOpen(false)}
+          className="fixed inset-0 z-50 flex flex-col justify-end bg-black/60 backdrop-blur-sm"
+        >
+          <div
+            onClick={(e) => e.stopPropagation()}
+            className="jelly-modal-enter rounded-t-3xl border-t border-white/15 bg-[#101622] p-4 pb-[calc(1.25rem+env(safe-area-inset-bottom))] shadow-2xl"
+          >
+            <div className="mx-auto mb-3 h-1 w-10 rounded-full bg-white/20" />
+            <div className="mb-3 flex items-center justify-between px-1">
+              <span className="text-sm font-semibold text-white">
+                {isEn ? 'Network & Tools' : '网络与工具'}
+              </span>
+              <button
+                type="button"
+                onClick={() => setPhoneToolboxOpen(false)}
+                className="rounded-lg p-1.5 text-slate-400 active:bg-white/10"
+              >
+                <X className="h-4 w-4" />
+              </button>
+            </div>
+            <div className="grid grid-cols-2 gap-2.5">
+              {phoneToolboxItems.map((item) => {
+                const Icon = item.icon;
+                const active = activeTab === item.id;
+                return (
+                  <button
+                    key={item.id}
+                    type="button"
+                    onClick={() => {
+                      onChangeTab(item.id);
+                      setPhoneToolboxOpen(false);
+                    }}
+                    className={`jelly-press flex items-start gap-2.5 rounded-2xl border p-3 text-left transition ${
+                      active
+                        ? 'border-emerald-500/45 bg-emerald-500/18 text-emerald-200'
+                        : 'border-white/10 bg-white/[0.04] text-slate-200 active:bg-white/10'
+                    }`}
+                  >
+                    <div
+                      className={`mt-0.5 flex h-8 w-8 shrink-0 items-center justify-center rounded-xl ${
+                        active
+                          ? 'bg-emerald-500/25 text-emerald-300'
+                          : 'bg-white/8 text-slate-300'
+                      }`}
+                    >
+                      <Icon className="h-4 w-4" />
+                    </div>
+                    <div className="min-w-0">
+                      <div className="truncate text-xs font-semibold">
+                        {isEn ? item.enLabel : item.zhLabel}
+                      </div>
+                      {(item.zhDesc || item.enDesc) && (
+                        <div className="mt-0.5 line-clamp-2 text-[10.5px] text-slate-400">
+                          {isEn ? item.enDesc : item.zhDesc}
+                        </div>
+                      )}
+                    </div>
+                  </button>
+                );
+              })}
             </div>
           </div>
         </div>

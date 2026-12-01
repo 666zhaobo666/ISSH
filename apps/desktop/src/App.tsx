@@ -2,23 +2,34 @@ import { useEffect, useRef, useState } from 'react';
 import { invoke } from '@tauri-apps/api/core';
 import { emit, listen } from '@tauri-apps/api/event';
 import {
+  ArrowLeftRight,
+  BookOpen,
   Bot,
   Cloud,
   CloudOff,
   Crown,
   Download,
   FolderTree,
+  Globe,
+  KeyRound,
+  Languages,
+  LayoutGrid,
   Moon,
   Palette,
   PanelLeft,
+  PanelLeftClose,
+  PanelLeftOpen,
   Plus,
+  RefreshCw,
   Server,
   Settings,
   Sun,
   Terminal as TerminalIcon,
   TerminalSquare,
+  Unplug,
   User,
   X,
+  Zap,
 } from 'lucide-react';
 import type {
   ConnectionStatus,
@@ -31,7 +42,26 @@ import { isTauriRuntime } from './transport/runtime';
 import {
   TerminalPane,
   type TerminalContextHandle,
+  type TerminalEncoding,
 } from './components/TerminalPane';
+import { TerminalRightRail } from './components/TerminalRightRail';
+import {
+  WorkspaceModal,
+  type WorkspaceLayoutId,
+  type WorkspaceTarget,
+} from './components/WorkspaceModal';
+import { HostKeyTrustModal } from './components/HostKeyTrustModal';
+import { AuthPromptModal } from './components/AuthPromptModal';
+import { ImportHostsModal } from './components/ImportHostsModal';
+import { SshKeyManager } from './components/SshKeyManager';
+import { JumpRoutesPane } from './components/JumpRoutesPane';
+import { PortForwardPane } from './components/PortForwardPane';
+import { KnownHostsPane } from './components/KnownHostsPane';
+import {
+  listLocalShells,
+  spawnLocalShell,
+  type LocalShellInfo,
+} from './transport/localShell';
 import { TerminalCommandInput } from './components/TerminalCommandInput';
 import { CustomSelect } from './components/CustomSelect';
 import { MetricsSidebar } from './components/MetricsSidebar';
@@ -100,6 +130,13 @@ import {
   type FeatureFlags,
 } from './utils/featureFlags';
 import {
+  readAppPreferences,
+  resolveEffectiveTheme,
+  writeAppPreferences,
+  type AppPreferences,
+} from './utils/appPreferences';
+import { useI18n } from './i18n';
+import {
   loadAiSettings,
   saveAiSettings,
   type AiSettingsState,
@@ -117,6 +154,7 @@ interface SessionTab {
   status: ConnectionStatus;
   error?: string;
   cwd: string;
+  localShell?: LocalShellInfo;
 }
 
 const HOSTS_STORAGE_KEY = 'issh.hosts.v1';
@@ -182,6 +220,8 @@ function loadSavedHosts(): HostConfig[] {
 }
 
 export function App() {
+  const { locale, setLocale, t } = useI18n();
+  const [appPrefs, setAppPrefs] = useState<AppPreferences>(readAppPreferences);
   const [hosts, setHosts] = useState<HostConfig[]>(loadSavedHosts);
   const [tabs, setTabs] = useState<SessionTab[]>([]);
   const [activeTabId, setActiveTabId] = useState<string | null>(null);
@@ -195,7 +235,42 @@ export function App() {
   );
   const [bottomTab, setBottomTab] = useState<'files' | 'commands'>('files');
   const [processTabIds, setProcessTabIds] = useState<string[]>([]);
-  const [activeView, setActiveView] = useState<'hosts' | 'terminal' | 'process'>('hosts');
+  const [activeView, setActiveView] = useState<
+    'hosts' | 'keychain' | 'jumpRoutes' | 'portForward' | 'knownHosts' | 'snippets' | 'terminal' | 'process'
+  >('hosts');
+  const handleSetJumpHost = (targetHostId: string, jumpHostId: string | undefined) => {
+    setHosts((prev) => {
+      const next = prev.map((h) =>
+        h.id === targetHostId ? { ...h, jumpHostId } : h
+      );
+      localStorage.setItem(HOSTS_STORAGE_KEY, JSON.stringify(next));
+      return next;
+    });
+  };
+  const connectedSessionByHostId: Record<string, string> = {};
+  for (const tab of tabs) {
+    if (tab.status === 'connected' && tab.sessionId) {
+      connectedSessionByHostId[tab.host.id] = tab.sessionId;
+    }
+  }
+  const [navCollapsed, setNavCollapsed] = useState<boolean>(() => {
+    try {
+      return localStorage.getItem('issh.nav_collapsed.v1') === '1';
+    } catch {
+      return false;
+    }
+  });
+  const toggleNavCollapsed = () => {
+    setNavCollapsed((prev) => {
+      const next = !prev;
+      try {
+        localStorage.setItem('issh.nav_collapsed.v1', next ? '1' : '0');
+      } catch {
+        // ignore
+      }
+      return next;
+    });
+  };
   const {
     mode: deviceMode,
     isMobileOrTablet,
@@ -215,14 +290,42 @@ export function App() {
   const terminalMainRef = useRef<HTMLElement>(null);
   const [showBottomPane, setShowBottomPane] = useState(true);
   const [terminalFullscreen, setTerminalFullscreen] = useState(false);
+  const [recordingByTab, setRecordingByTab] = useState<Record<string, boolean>>({});
+  const [hasRecordingByTab, setHasRecordingByTab] = useState<Record<string, boolean>>({});
+  const [encodingByTab, setEncodingByTab] = useState<Record<string, TerminalEncoding>>({});
+  const [localShells, setLocalShells] = useState<LocalShellInfo[]>([]);
+  const [localMenuOpen, setLocalMenuOpen] = useState(false);
+  const [workspaceModalOpen, setWorkspaceModalOpen] = useState(false);
+  const [importHostsOpen, setImportHostsOpen] = useState(false);
+  const [splitLayout, setSplitLayout] = useState<WorkspaceLayoutId>('single');
+  const [splitTabIds, setSplitTabIds] = useState<string[]>([]);
+
+  useEffect(() => {
+    void listLocalShells().then(setLocalShells);
+  }, []);
   const [showAi, setShowAi] = useState(false);
   const [showDownload, setShowDownload] = useState(false);
   const [aiSettings, setAiSettings] = useState<AiSettingsState>(loadAiSettings);
   const [settingsOpen, setSettingsOpen] = useState(false);
-  const [settingsTab, setSettingsTab] = useState<SettingsTab>('providers');
-  const [uiMode, setUiMode] = useState<'dark' | 'light'>(
-    () => (localStorage.getItem(UI_MODE_STORAGE_KEY) as 'dark' | 'light') ?? 'dark'
+  const [settingsTab, setSettingsTab] = useState<SettingsTab>('general');
+  const [uiMode, setUiMode] = useState<'dark' | 'light'>(() =>
+    resolveEffectiveTheme(readAppPreferences().appearanceMode)
   );
+
+  const handleUpdateAppPrefs = (next: AppPreferences) => {
+    setAppPrefs(next);
+    writeAppPreferences(next);
+    setUiMode(resolveEffectiveTheme(next.appearanceMode));
+  };
+
+  useEffect(() => {
+    if (appPrefs.appearanceMode !== 'system') return;
+    const mq = window.matchMedia?.('(prefers-color-scheme: light)');
+    if (!mq) return;
+    const onChange = () => setUiMode(mq.matches ? 'light' : 'dark');
+    mq.addEventListener?.('change', onChange);
+    return () => mq.removeEventListener?.('change', onChange);
+  }, [appPrefs.appearanceMode]);
 
   // Cloud Account & VIP Heartbeat Sync state
   const [cloudUser, setCloudUser] = useState<CloudUser | null>(getCachedCloudUser);
@@ -1011,7 +1114,7 @@ export function App() {
     }
   };
 
-  const handleConnect = async (host: HostConfig) => {
+  const handleConnect = async (host: HostConfig): Promise<string> => {
     const tabId = crypto.randomUUID();
     const newTab: SessionTab = {
       tabId,
@@ -1026,14 +1129,143 @@ export function App() {
     setMobileTab('terminal');
     setMetrics(null);
 
-    await connectHostToTab(tabId, host);
+    void connectHostToTab(tabId, host);
+    return tabId;
   };
-  connectRef.current = handleConnect;
+  connectRef.current = async (host: HostConfig) => {
+    await handleConnect(host);
+  };
+
+  const connectLocalShellToTab = async (tabId: string, shell: LocalShellInfo) => {
+    setTabs((prev) =>
+      prev.map((t) =>
+        t.tabId === tabId
+          ? { ...t, sessionId: null, status: 'connecting', error: undefined }
+          : t
+      )
+    );
+    try {
+      const sid = await spawnLocalShell(shell, ptySize);
+      setTabs((prev) =>
+        prev.map((t) =>
+          t.tabId === tabId ? { ...t, sessionId: sid, status: 'connected' } : t
+        )
+      );
+      appTransport.onStatusChange(sid, (status, error) => {
+        setTabs((prev) =>
+          prev.map((t) =>
+            t.tabId === tabId ? { ...t, status, error } : t
+          )
+        );
+      });
+    } catch (err) {
+      setTabs((prev) =>
+        prev.map((t) =>
+          t.tabId === tabId
+            ? {
+                ...t,
+                status: 'error',
+                error: err instanceof Error ? err.message : String(err),
+              }
+            : t
+        )
+      );
+    }
+  };
+
+  const handleOpenLocalShell = async (shell: LocalShellInfo): Promise<string> => {
+    const tabId = crypto.randomUUID();
+    const now = Date.now();
+    const localHost: HostConfig = {
+      id: `local-${shell.id}`,
+      name: shell.name,
+      host: 'localhost',
+      port: 0,
+      username: shell.kind,
+      auth: { type: 'password', password: '' },
+      createdAt: now,
+      updatedAt: now,
+    };
+    const newTab: SessionTab = {
+      tabId,
+      host: localHost,
+      sessionId: null,
+      status: 'connecting',
+      cwd: '~',
+      localShell: shell,
+    };
+    setTabs((prev) => [...prev, newTab]);
+    setActiveTabId(tabId);
+    setActiveView('terminal');
+    setMetrics(null);
+    void connectLocalShellToTab(tabId, shell);
+    return tabId;
+  };
+
+  const handleSplitActive = async (direction: 'cols-2' | 'rows-2') => {
+    if (!activeTab) return;
+    const validSplitIds = splitTabIds.filter((id) => tabs.some((t) => t.tabId === id));
+    const isCurrentlyThisSplit = splitLayout === direction && validSplitIds.length >= 2;
+
+    // Toggle OFF: close secondary split pane(s) and return to primary single view
+    if (isCurrentlyThisSplit) {
+      const primaryId = validSplitIds[0] ?? activeTab.tabId;
+      const toCloseIds = validSplitIds.slice(1);
+      setSplitLayout('single');
+      setSplitTabIds([]);
+      setActiveTabId(primaryId);
+      for (const id of toCloseIds) {
+        const target = tabs.find((t) => t.tabId === id);
+        if (target) {
+          void handleCloseTab(target);
+        }
+      }
+      return;
+    }
+
+    // If already in another 2-pane split (e.g. cols-2 -> rows-2), just flip orientation without spawning new tabs
+    if (validSplitIds.length >= 2) {
+      setSplitLayout(direction);
+      setSplitTabIds(validSplitIds.slice(0, 2));
+      return;
+    }
+
+    // Toggle ON: spawn exactly 1 companion pane and arrange as 2-pane split
+    const primaryId = activeTab.tabId;
+    const newTabId = activeTab.localShell
+      ? await handleOpenLocalShell(activeTab.localShell)
+      : await handleConnect(activeTab.host);
+    setSplitLayout(direction);
+    setSplitTabIds([primaryId, newTabId]);
+  };
+
+  const handleLaunchWorkspace = async (
+    layout: WorkspaceLayoutId,
+    targets: WorkspaceTarget[]
+  ) => {
+    const createdIds: string[] = [];
+    for (const target of targets) {
+      if (target.kind === 'local') {
+        createdIds.push(await handleOpenLocalShell(target.shell));
+      } else {
+        createdIds.push(await handleConnect(target.host));
+      }
+    }
+    if (createdIds.length > 0) {
+      setActiveTabId(createdIds[0]);
+      setActiveView('terminal');
+      setSplitLayout(layout);
+      setSplitTabIds(layout === 'single' ? [] : createdIds);
+    }
+  };
 
   const handleReconnect = (tab: SessionTab) => {
-    // Drop the dead session (cleans up its listeners) then reconnect in-place using latest host config
     if (tab.sessionId) {
       void appTransport.disconnect(tab.sessionId).catch(() => {});
+    }
+    if (tab.localShell) {
+      void connectLocalShellToTab(tab.tabId, tab.localShell);
+      return;
     }
     const latestHost = hostsRef.current.find((h) => h.id === tab.host.id) ?? tab.host;
     if (latestHost !== tab.host) {
@@ -1255,7 +1487,31 @@ export function App() {
           <Download className="h-3.5 w-3.5" />
           下载 Windows / 安卓客户端
         </button>
-        {showDownload ? (
+        <WorkspaceModal
+        open={workspaceModalOpen}
+        hosts={hosts}
+        localShells={localShells}
+        onClose={() => setWorkspaceModalOpen(false)}
+        onLaunch={(layout, targets) => void handleLaunchWorkspace(layout, targets)}
+      />
+
+      <ImportHostsModal
+        open={importHostsOpen}
+        existingHosts={hosts}
+        onImport={(imported) => {
+          setHosts((prev) => {
+            const next = [...prev, ...imported];
+            localStorage.setItem(HOSTS_STORAGE_KEY, JSON.stringify(next));
+            return next;
+          });
+        }}
+        onClose={() => setImportHostsOpen(false)}
+      />
+
+      <HostKeyTrustModal />
+      <AuthPromptModal />
+
+      {showDownload ? (
           <DownloadPage onClose={() => setShowDownload(false)} />
         ) : null}
       </div>
@@ -1302,6 +1558,7 @@ export function App() {
             setEditingHost(null);
             setConnectModalOpen(true);
           }}
+          onImportHosts={() => setImportHostsOpen(true)}
           onEditHost={(h) => {
             setEditingHost(h);
             setConnectModalOpen(true);
@@ -1309,6 +1566,7 @@ export function App() {
           onDuplicateHost={duplicateHost}
           onDeleteHost={deleteHost}
           onSendCommand={handleSendCommand}
+          onSetJumpHost={handleSetJumpHost}
           uiMode={uiMode}
           onToggleUiMode={() =>
             setUiMode((m) => (m === 'dark' ? 'light' : 'dark'))
@@ -1329,8 +1587,13 @@ export function App() {
           uiMode={uiMode}
           terminalThemeId={themeId}
           features={features}
+          appPrefs={appPrefs}
+          onChangeAppPrefs={handleUpdateAppPrefs}
           onChangeSettings={handleUpdateAiSettings}
-          onChangeUiMode={setUiMode}
+          onChangeUiMode={(mode) => {
+            setUiMode(mode);
+            handleUpdateAppPrefs({ ...appPrefs, appearanceMode: mode });
+          }}
           onChangeTerminalTheme={handleThemeChange}
           onChangeFeatures={handleUpdateFeatures}
           onProfileImported={(bundle: IsshUserProfileBundle) => {
@@ -1397,7 +1660,31 @@ export function App() {
           }}
         />
 
-        {showDownload ? (
+        <WorkspaceModal
+        open={workspaceModalOpen}
+        hosts={hosts}
+        localShells={localShells}
+        onClose={() => setWorkspaceModalOpen(false)}
+        onLaunch={(layout, targets) => void handleLaunchWorkspace(layout, targets)}
+      />
+
+      <ImportHostsModal
+        open={importHostsOpen}
+        existingHosts={hosts}
+        onImport={(imported) => {
+          setHosts((prev) => {
+            const next = [...prev, ...imported];
+            localStorage.setItem(HOSTS_STORAGE_KEY, JSON.stringify(next));
+            return next;
+          });
+        }}
+        onClose={() => setImportHostsOpen(false)}
+      />
+
+      <HostKeyTrustModal />
+      <AuthPromptModal />
+
+      {showDownload ? (
           <DownloadPage onClose={() => setShowDownload(false)} />
         ) : null}
       </>
@@ -1410,20 +1697,6 @@ export function App() {
       {!terminalFullscreen && (
       <header className="flex h-10 shrink-0 items-center justify-between border-b border-white/10 bg-[#101622]/90 px-3 backdrop-blur-md">
         <div className="flex min-w-0 items-center gap-1.5 overflow-x-auto">
-          <button
-            type="button"
-            onClick={() => setActiveView('hosts')}
-            className={`flex shrink-0 items-center gap-1.5 rounded-md border px-2.5 py-1 text-xs font-medium transition ${
-              activeView === 'hosts' || tabs.length === 0
-                ? 'border-sky-500/40 bg-sky-500/20 text-sky-300'
-                : 'border-white/10 bg-white/5 text-slate-300 hover:bg-white/10'
-            }`}
-            title="打开主机管理（分组 / 标签）"
-          >
-            <Server className="h-3.5 w-3.5" />
-            <span>主机管理</span>
-          </button>
-
           {tabs.map((tab) => {
             const isActive = tab.tabId === activeTabId && activeView === 'terminal';
             const dotColor =
@@ -1501,16 +1774,16 @@ export function App() {
               setEditingHost(null);
               setConnectModalOpen(true);
             }}
-            className="flex shrink-0 items-center gap-1 rounded-md border border-dashed border-white/15 px-2 py-1 text-xs text-slate-400 transition hover:border-sky-400/50 hover:text-sky-300"
-            title="新建主机"
+            className="jelly-press flex shrink-0 items-center gap-1 rounded-md border border-emerald-500/35 bg-emerald-500/15 px-2 py-1 text-xs font-medium text-emerald-300 transition hover:bg-emerald-500 hover:text-white"
+            title={t('app.newConnection')}
           >
             <Plus className="h-3.5 w-3.5" />
-            <span>新建主机</span>
+            <span>{t('hosts.addHost')}</span>
           </button>
         </div>
 
         <div className="flex shrink-0 items-center gap-2 text-xs text-slate-400">
-          {activeView !== 'hosts' && tabs.length > 0 && (
+          {(activeView === 'terminal' || activeView === 'process') && tabs.length > 0 && (
             <button
               type="button"
               onClick={() => setShowMetrics((v) => !v)}
@@ -1552,9 +1825,22 @@ export function App() {
           />
           <button
             type="button"
-            onClick={() => setUiMode((m) => (m === 'dark' ? 'light' : 'dark'))}
-            className="rounded-md border border-white/10 bg-white/5 p-1.5 text-slate-300 transition hover:bg-white/10"
-            title={uiMode === 'dark' ? '切换到亮色模式' : '切换到暗色模式'}
+            onClick={() => setLocale(locale === 'zh-CN' ? 'en' : 'zh-CN')}
+            className="jelly-press flex items-center gap-1 rounded-md border border-white/10 bg-white/5 px-2 py-1 text-[11px] font-medium text-slate-300 transition hover:bg-white/10 hover:text-white"
+            title={t('app.langToggle')}
+          >
+            <Languages className="h-3.5 w-3.5 text-emerald-400" />
+            <span>{locale === 'zh-CN' ? '中' : 'EN'}</span>
+          </button>
+          <button
+            type="button"
+            onClick={() => {
+              const nextMode = uiMode === 'dark' ? 'light' : 'dark';
+              setUiMode(nextMode);
+              handleUpdateAppPrefs({ ...appPrefs, appearanceMode: nextMode });
+            }}
+            className="jelly-press rounded-md border border-white/10 bg-white/5 p-1.5 text-slate-300 transition hover:bg-white/10"
+            title={t('app.themeToggle')}
           >
             {uiMode === 'light' ? (
               <Sun className="h-3.5 w-3.5 text-amber-400" />
@@ -1566,7 +1852,7 @@ export function App() {
             <button
               type="button"
               onClick={() => setShowDownload(true)}
-              className="flex items-center gap-1 rounded-md border border-white/10 bg-white/5 px-2 py-1 text-xs text-slate-300 transition hover:border-sky-500/40 hover:bg-sky-500/10 hover:text-sky-300"
+              className="jelly-press flex items-center gap-1 rounded-md border border-white/10 bg-white/5 px-2 py-1 text-xs text-slate-300 transition hover:border-emerald-500/40 hover:bg-emerald-500/10 hover:text-emerald-300"
               title="下载 Windows / 安卓客户端"
             >
               <Download className="h-3.5 w-3.5" />
@@ -1575,12 +1861,12 @@ export function App() {
           ) : null}
           <button
             type="button"
-            onClick={() => openSettings(updateInfo?.hasUpdate ? 'about' : 'providers')}
-            className="relative rounded-md border border-white/10 bg-white/5 p-1.5 text-slate-300 transition hover:bg-white/10 hover:text-white"
+            onClick={() => openSettings(updateInfo?.hasUpdate ? 'about' : 'general')}
+            className="jelly-press relative rounded-md border border-white/10 bg-white/5 p-1.5 text-slate-300 transition hover:bg-white/10 hover:text-white"
             title={
               updateInfo?.hasUpdate
                 ? `发现新版本 ${updateInfo.tagName}（点击查看）`
-                : '软件设置 (AI 模型 / Skills / 权限 / 外观 / 账号 / 关于)'
+                : t('app.settings')
             }
           >
             <Settings className="h-3.5 w-3.5" />
@@ -1654,8 +1940,312 @@ export function App() {
 
       {/* Main Workspace */}
       <div className="flex min-h-0 flex-1">
-        {/* Left: Real-time System Metrics (hidden in Hosts Manager view, fullscreen, or when disabled in settings) */}
-        {!terminalFullscreen && features.metrics && activeView !== 'hosts' && tabs.length > 0 && showMetrics && (
+        {/* Left: Motty-style Collapsible Vertical Navigation Sidebar */}
+        {!terminalFullscreen && (
+          <aside
+            className={`relative z-30 flex shrink-0 flex-col border-r border-white/10 bg-[#0d121c] transition-[width] duration-200 ease-out select-none ${
+              navCollapsed ? 'w-14' : 'w-48'
+            }`}
+          >
+            {/* Brand Header + Expand/Collapse Toggle */}
+            <div
+              className={`flex h-12 shrink-0 items-center border-b border-white/10 ${
+                navCollapsed ? 'justify-center px-2' : 'justify-between px-3'
+              }`}
+            >
+              {!navCollapsed && (
+                <button
+                  type="button"
+                  onClick={() => setActiveView('hosts')}
+                  className="flex items-center gap-2 text-left"
+                >
+                  <div className="flex h-7 w-7 items-center justify-center rounded-lg bg-emerald-500/20 text-emerald-400 ring-1 ring-emerald-500/35">
+                    <TerminalIcon className="h-4 w-4" />
+                  </div>
+                  <span className="text-sm font-bold tracking-wide text-slate-100">
+                    ISSH
+                  </span>
+                </button>
+              )}
+              <button
+                type="button"
+                onClick={toggleNavCollapsed}
+                className="jelly-press flex h-7 w-7 items-center justify-center rounded-md text-slate-400 transition hover:bg-white/10 hover:text-slate-100"
+                title={
+                  navCollapsed
+                    ? locale === 'en'
+                      ? 'Expand sidebar'
+                      : '展开侧边栏'
+                    : locale === 'en'
+                      ? 'Collapse sidebar'
+                      : '收起侧边栏'
+                }
+              >
+                {navCollapsed ? (
+                  <PanelLeftOpen className="h-4 w-4" />
+                ) : (
+                  <PanelLeftClose className="h-4 w-4" />
+                )}
+              </button>
+            </div>
+
+            {/* Primary Vertical Tabs */}
+            <nav className="flex-1 space-y-1 overflow-y-auto px-2 py-2.5">
+              {/* 主机 */}
+              {(() => {
+                const isHostsActive =
+                  activeView === 'hosts' ||
+                  ((activeView === 'terminal' || activeView === 'process') &&
+                    tabs.length === 0);
+                return (
+                  <button
+                    type="button"
+                    onClick={() => setActiveView('hosts')}
+                    title={locale === 'en' ? 'Hosts' : '主机'}
+                    className={`jelly-press flex w-full items-center rounded-lg py-2 text-xs font-medium transition ${
+                      navCollapsed ? 'justify-center px-0' : 'gap-2.5 px-2.5'
+                    } ${
+                      isHostsActive
+                        ? 'bg-emerald-500/18 text-emerald-300 ring-1 ring-emerald-500/35'
+                        : 'text-slate-300 hover:bg-white/6 hover:text-white'
+                    }`}
+                  >
+                    <Server
+                      className={`h-4 w-4 shrink-0 ${isHostsActive ? 'jelly-icon-active text-emerald-400' : 'text-slate-400'}`}
+                    />
+                    {!navCollapsed && (
+                      <span className="truncate">{locale === 'en' ? 'Hosts' : '主机'}</span>
+                    )}
+                  </button>
+                );
+              })()}
+
+              {/* 工作区 */}
+              <button
+                type="button"
+                onClick={() => setWorkspaceModalOpen(true)}
+                title={locale === 'en' ? 'Workspace' : '工作区'}
+                className={`jelly-press flex w-full items-center rounded-lg py-2 text-xs font-medium transition ${
+                  navCollapsed ? 'justify-center px-0' : 'gap-2.5 px-2.5'
+                } ${
+                  splitLayout !== 'single' && splitTabIds.length > 1
+                    ? 'bg-emerald-500/18 text-emerald-300 ring-1 ring-emerald-500/35'
+                    : 'text-slate-300 hover:bg-white/6 hover:text-white'
+                }`}
+              >
+                <LayoutGrid
+                  className={`h-4 w-4 shrink-0 ${
+                    splitLayout !== 'single' && splitTabIds.length > 1
+                      ? 'text-emerald-400'
+                      : 'text-slate-400'
+                  }`}
+                />
+                {!navCollapsed && (
+                  <span className="truncate">{locale === 'en' ? 'Workspace' : '工作区'}</span>
+                )}
+              </button>
+
+              {/* 本地终端 / WSL */}
+              {localShells.length > 0 && (
+                <div className="relative">
+                  <button
+                    type="button"
+                    onClick={() => setLocalMenuOpen((v) => !v)}
+                    title={locale === 'en' ? 'Local Terminal / WSL' : '本地终端 / WSL'}
+                    className={`jelly-press flex w-full items-center rounded-lg py-2 text-xs font-medium transition ${
+                      navCollapsed ? 'justify-center px-0' : 'gap-2.5 px-2.5'
+                    } ${
+                      localMenuOpen
+                        ? 'bg-white/10 text-white'
+                        : 'text-slate-300 hover:bg-white/6 hover:text-white'
+                    }`}
+                  >
+                    <TerminalIcon className="h-4 w-4 shrink-0 text-emerald-400" />
+                    {!navCollapsed && (
+                      <span className="truncate">
+                        {locale === 'en' ? 'Local Shell' : '本地终端'}
+                      </span>
+                    )}
+                  </button>
+                  {localMenuOpen && (
+                    <>
+                      <div
+                        className="fixed inset-0 z-40"
+                        onClick={() => setLocalMenuOpen(false)}
+                      />
+                      <div className="jelly-modal-enter absolute left-full top-0 z-50 ml-2 w-56 overflow-hidden rounded-[var(--issh-radius-card)] border border-[var(--issh-line)] bg-[var(--issh-surface)] p-1.5 shadow-2xl">
+                        <div className="px-2 py-1 text-[10.5px] font-semibold text-[var(--issh-muted)]">
+                          {locale === 'en' ? 'Local Shells & WSL' : '本地终端与 WSL'}
+                        </div>
+                        {localShells.map((shell) => (
+                          <button
+                            key={shell.id}
+                            type="button"
+                            onClick={() => {
+                              setLocalMenuOpen(false);
+                              void handleOpenLocalShell(shell);
+                            }}
+                            className="jelly-press flex w-full items-center gap-2.5 rounded-md px-2 py-1.5 text-left text-xs text-[var(--issh-text)] hover:bg-[var(--issh-surface-soft)]"
+                          >
+                            <TerminalIcon className="h-3.5 w-3.5 shrink-0 text-emerald-400" />
+                            <div className="min-w-0">
+                              <div className="truncate font-medium">{shell.name}</div>
+                              <div className="truncate font-mono text-[10px] text-[var(--issh-muted)]">
+                                {shell.subtitle}
+                              </div>
+                            </div>
+                          </button>
+                        ))}
+                      </div>
+                    </>
+                  )}
+                </div>
+              )}
+
+              {/* 密钥链 */}
+              <button
+                type="button"
+                onClick={() => setActiveView('keychain')}
+                title={locale === 'en' ? 'Keychain' : '密钥链'}
+                className={`jelly-press flex w-full items-center rounded-lg py-2 text-xs font-medium transition ${
+                  navCollapsed ? 'justify-center px-0' : 'gap-2.5 px-2.5'
+                } ${
+                  activeView === 'keychain'
+                    ? 'bg-emerald-500/18 text-emerald-300 ring-1 ring-emerald-500/35'
+                    : 'text-slate-300 hover:bg-white/6 hover:text-white'
+                }`}
+              >
+                <KeyRound
+                  className={`h-4 w-4 shrink-0 ${
+                    activeView === 'keychain' ? 'jelly-icon-active text-emerald-400' : 'text-slate-400'
+                  }`}
+                />
+                {!navCollapsed && (
+                  <span className="truncate">{locale === 'en' ? 'Keychain' : '密钥链'}</span>
+                )}
+              </button>
+
+              {/* 跳板路由 */}
+              <button
+                type="button"
+                onClick={() => setActiveView('jumpRoutes')}
+                title={locale === 'en' ? 'Jump Routes' : '跳板路由'}
+                className={`jelly-press flex w-full items-center rounded-lg py-2 text-xs font-medium transition ${
+                  navCollapsed ? 'justify-center px-0' : 'gap-2.5 px-2.5'
+                } ${
+                  activeView === 'jumpRoutes'
+                    ? 'bg-emerald-500/18 text-emerald-300 ring-1 ring-emerald-500/35'
+                    : 'text-slate-300 hover:bg-white/6 hover:text-white'
+                }`}
+              >
+                <Globe
+                  className={`h-4 w-4 shrink-0 ${
+                    activeView === 'jumpRoutes' ? 'jelly-icon-active text-emerald-400' : 'text-slate-400'
+                  }`}
+                />
+                {!navCollapsed && (
+                  <span className="truncate">{locale === 'en' ? 'Jump Routes' : '跳板路由'}</span>
+                )}
+              </button>
+
+              {/* 端口转发 */}
+              <button
+                type="button"
+                onClick={() => setActiveView('portForward')}
+                title={locale === 'en' ? 'Port Forwarding' : '端口转发'}
+                className={`jelly-press flex w-full items-center rounded-lg py-2 text-xs font-medium transition ${
+                  navCollapsed ? 'justify-center px-0' : 'gap-2.5 px-2.5'
+                } ${
+                  activeView === 'portForward'
+                    ? 'bg-emerald-500/18 text-emerald-300 ring-1 ring-emerald-500/35'
+                    : 'text-slate-300 hover:bg-white/6 hover:text-white'
+                }`}
+              >
+                <ArrowLeftRight
+                  className={`h-4 w-4 shrink-0 ${
+                    activeView === 'portForward' ? 'jelly-icon-active text-emerald-400' : 'text-slate-400'
+                  }`}
+                />
+                {!navCollapsed && (
+                  <span className="truncate">{locale === 'en' ? 'Port Forward' : '端口转发'}</span>
+                )}
+              </button>
+
+              {/* 已知主机 */}
+              <button
+                type="button"
+                onClick={() => setActiveView('knownHosts')}
+                title={locale === 'en' ? 'Known Hosts' : '已知主机'}
+                className={`jelly-press flex w-full items-center rounded-lg py-2 text-xs font-medium transition ${
+                  navCollapsed ? 'justify-center px-0' : 'gap-2.5 px-2.5'
+                } ${
+                  activeView === 'knownHosts'
+                    ? 'bg-emerald-500/18 text-emerald-300 ring-1 ring-emerald-500/35'
+                    : 'text-slate-300 hover:bg-white/6 hover:text-white'
+                }`}
+              >
+                <BookOpen
+                  className={`h-4 w-4 shrink-0 ${
+                    activeView === 'knownHosts' ? 'jelly-icon-active text-emerald-400' : 'text-slate-400'
+                  }`}
+                />
+                {!navCollapsed && (
+                  <span className="truncate">{locale === 'en' ? 'Known Hosts' : '已知主机'}</span>
+                )}
+              </button>
+
+              {/* 快捷命令 */}
+              <button
+                type="button"
+                onClick={() => setActiveView('snippets')}
+                title={locale === 'en' ? 'Snippets' : '快捷命令'}
+                className={`jelly-press flex w-full items-center rounded-lg py-2 text-xs font-medium transition ${
+                  navCollapsed ? 'justify-center px-0' : 'gap-2.5 px-2.5'
+                } ${
+                  activeView === 'snippets'
+                    ? 'bg-emerald-500/18 text-emerald-300 ring-1 ring-emerald-500/35'
+                    : 'text-slate-300 hover:bg-white/6 hover:text-white'
+                }`}
+              >
+                <Zap
+                  className={`h-4 w-4 shrink-0 ${
+                    activeView === 'snippets' ? 'jelly-icon-active text-emerald-400' : 'text-slate-400'
+                  }`}
+                />
+                {!navCollapsed && (
+                  <span className="truncate">{locale === 'en' ? 'Snippets' : '快捷命令'}</span>
+                )}
+              </button>
+            </nav>
+
+            {/* Bottom Pinned: Settings */}
+            <div className="border-t border-white/10 p-2">
+              <button
+                type="button"
+                onClick={() => openSettings(updateInfo?.hasUpdate ? 'about' : 'general')}
+                title={locale === 'en' ? 'Settings' : '设置'}
+                className={`jelly-press relative flex w-full items-center rounded-lg py-2 text-xs font-medium text-slate-300 transition hover:bg-white/6 hover:text-white ${
+                  navCollapsed ? 'justify-center px-0' : 'gap-2.5 px-2.5'
+                }`}
+              >
+                <Settings className="h-4 w-4 shrink-0 text-slate-400" />
+                {!navCollapsed && (
+                  <span className="truncate">{locale === 'en' ? 'Settings' : '设置'}</span>
+                )}
+                {updateInfo?.hasUpdate && (
+                  <span
+                    className={`h-2 w-2 rounded-full bg-rose-500 ${
+                      navCollapsed ? 'absolute right-2.5 top-2' : 'ml-auto'
+                    }`}
+                  />
+                )}
+              </button>
+            </div>
+          </aside>
+        )}
+
+        {/* Left: Real-time System Metrics (hidden in Hosts/Keychain/Snippets view, fullscreen, or when disabled) */}
+        {!terminalFullscreen && features.metrics && (activeView === 'terminal' || activeView === 'process') && tabs.length > 0 && showMetrics && (
           <>
             <MetricsSidebar
               metrics={metrics}
@@ -1691,8 +2281,10 @@ export function App() {
           </>
         )}
 
-        {/* Center: Hosts Manager / Process Manager / Terminal+File Pane */}
-        {(activeView === 'hosts' || tabs.length === 0) && (
+        {/* Center: Hosts Manager / Keychain / Jump Routes / Port Forward / Known Hosts / Snippets / Process / Terminal */}
+        {(activeView === 'hosts' ||
+          ((activeView === 'terminal' || activeView === 'process') &&
+            tabs.length === 0)) && (
           <main className="flex min-w-0 flex-1 flex-col">
             <HostsManagerPane
               hosts={hosts}
@@ -1701,6 +2293,7 @@ export function App() {
                 setEditingHost(null);
                 setConnectModalOpen(true);
               }}
+              onImportHosts={() => setImportHostsOpen(true)}
               onEditHost={(h) => {
                 setEditingHost(h);
                 setConnectModalOpen(true);
@@ -1708,6 +2301,85 @@ export function App() {
               onDuplicateHost={duplicateHost}
               onDeleteHost={deleteHost}
             />
+          </main>
+        )}
+        {activeView === 'keychain' && (
+          <main className="min-h-0 min-w-0 flex-1 overflow-y-auto bg-[var(--issh-workspace)] p-6">
+            <div className="mx-auto max-w-4xl">
+              <div className="mb-4 flex items-center gap-2.5">
+                <div className="flex h-8 w-8 items-center justify-center rounded-lg bg-emerald-500/15 text-emerald-400">
+                  <KeyRound className="h-4 w-4" />
+                </div>
+                <div>
+                  <h1 className="text-base font-semibold text-[var(--issh-text)]">
+                    {t('settings.tab.keys')}
+                  </h1>
+                  <p className="text-xs text-[var(--issh-muted)]">
+                    {t('settings.tab.keysDesc')}
+                  </p>
+                </div>
+              </div>
+              <SshKeyManager />
+            </div>
+          </main>
+        )}
+        {activeView === 'jumpRoutes' && (
+          <main className="flex min-h-0 min-w-0 flex-1 flex-col">
+            <JumpRoutesPane
+              hosts={hosts}
+              onSetJumpHost={handleSetJumpHost}
+              onConnectHost={(h) => void handleConnect(h)}
+              onNewHost={() => {
+                setEditingHost(null);
+                setConnectModalOpen(true);
+              }}
+            />
+          </main>
+        )}
+        {activeView === 'portForward' && (
+          <main className="flex min-h-0 min-w-0 flex-1 flex-col">
+            <PortForwardPane
+              hosts={hosts}
+              connectedSessionByHostId={connectedSessionByHostId}
+              onConnectHost={(h) => void handleConnect(h)}
+            />
+          </main>
+        )}
+        {activeView === 'knownHosts' && (
+          <main className="flex min-h-0 min-w-0 flex-1 flex-col">
+            <KnownHostsPane />
+          </main>
+        )}
+        {activeView === 'snippets' && (
+          <main className="flex min-h-0 min-w-0 flex-1 flex-col bg-[var(--issh-workspace)] p-6">
+            <div className="mx-auto flex min-h-0 w-full max-w-4xl flex-1 flex-col">
+              <div className="mb-4 flex items-center gap-2.5">
+                <div className="flex h-8 w-8 items-center justify-center rounded-lg bg-emerald-500/15 text-emerald-400">
+                  <Zap className="h-4 w-4" />
+                </div>
+                <div>
+                  <h1 className="text-base font-semibold text-[var(--issh-text)]">
+                    {locale === 'en' ? 'Snippets' : '快捷命令'}
+                  </h1>
+                  <p className="text-xs text-[var(--issh-muted)]">
+                    {locale === 'en'
+                      ? 'Save reusable commands and run them directly in the active terminal'
+                      : '管理常用命令片段，一键发送到当前已连接的终端执行'}
+                  </p>
+                </div>
+              </div>
+              <div className="min-h-0 flex-1 overflow-hidden rounded-xl border border-white/10 bg-[#0d121c]">
+                <SavedCommandsPane
+                  connected={activeTab?.status === 'connected'}
+                  onSendCommand={(cmd, exec) => {
+                    handleSendCommand(cmd, exec);
+                    if (activeTab?.status === 'connected') {
+                      setActiveView('terminal');
+                    }
+                  }}
+                />
+              </div>
+            </div>
           </main>
         )}
         {activeView === 'process' && activeTab?.sessionId && (
@@ -1727,50 +2399,328 @@ export function App() {
           {/* Terminal Pane */}
           <section className="flex min-h-0 flex-1 flex-col bg-[#090d14]">
             <div className="flex items-center justify-between border-b border-white/5 px-3 py-1.5 text-xs text-slate-400">
-              <div className="flex items-center gap-2">
-                <TerminalIcon className="h-3.5 w-3.5 text-emerald-400" />
-                <span>
+              <div className="flex min-w-0 items-center gap-2">
+                <TerminalIcon className="h-3.5 w-3.5 shrink-0 text-emerald-400" />
+                <span className="truncate">
                   {activeTab
                     ? `${activeTab.host.username}@${activeTab.host.host}`
                     : 'SSH 终端 (xterm.js WebGL)'}
                 </span>
+                {activeTab && (
+                  <span
+                    className={`inline-flex items-center gap-1 rounded-full px-2 py-0.5 text-[10px] font-medium ${
+                      activeTab.status === 'connected'
+                        ? 'bg-emerald-500/15 text-emerald-400'
+                        : activeTab.status === 'connecting'
+                          ? 'bg-amber-500/15 text-amber-300'
+                          : 'bg-rose-500/15 text-rose-400'
+                    }`}
+                  >
+                    <span
+                      className={`h-1.5 w-1.5 rounded-full ${
+                        activeTab.status === 'connected'
+                          ? 'bg-emerald-400'
+                          : activeTab.status === 'connecting'
+                            ? 'animate-pulse bg-amber-400'
+                            : 'bg-rose-400'
+                      }`}
+                    />
+                    {activeTab.status === 'connected'
+                      ? t('common.connected')
+                      : activeTab.status === 'connecting'
+                        ? t('common.connecting')
+                        : t('common.disconnected')}
+                  </span>
+                )}
               </div>
-              {activeTab?.error && (
-                <span className="truncate text-rose-400">{activeTab.error}</span>
-              )}
-            </div>
-
-            <div className="min-h-0 flex-1">
-              {tabs.length > 0 ? (
-                tabs.map((tab) => (
-                  <TerminalPane
-                    key={tab.tabId}
-                    sessionId={tab.sessionId}
-                    status={tab.status}
-                    error={tab.error}
-                    hostLabel={`${tab.host.username}@${tab.host.host}:${tab.host.port}`}
-                    active={tab.tabId === activeTabId}
-                    disableAutoFocus={features.commandInput}
-                    theme={currentTheme.theme}
-                    transport={appTransport}
-                    onReady={setPtySize}
-                    onRegisterContext={(handle) => {
-                      termContextMapRef.current.set(tab.tabId, handle);
-                    }}
-                    onReconnect={() => handleReconnect(tab)}
-                  />
-                ))
-              ) : (
-                <div className="flex h-full flex-col items-center justify-center gap-3 text-xs text-slate-500">
-                  <p>点击上方「新建连接」开始连接你的 Linux 服务器</p>
+              <div className="flex shrink-0 items-center gap-2">
+                {activeTab?.error && (
+                  <span className="max-w-[240px] truncate text-rose-400">{activeTab.error}</span>
+                )}
+                {activeTab && activeTab.status === 'connected' && activeTab.sessionId && (
                   <button
                     type="button"
-                    onClick={() => setConnectModalOpen(true)}
-                    className="rounded-lg bg-sky-500/20 px-3.5 py-2 text-sky-300 transition hover:bg-sky-500/30"
+                    onClick={() => {
+                      const sid = activeTab.sessionId;
+                      if (sid) {
+                        void appTransport.disconnect(sid).catch(() => {});
+                      }
+                      setTabs((prev) =>
+                        prev.map((item) =>
+                          item.tabId === activeTab.tabId
+                            ? { ...item, status: 'disconnected', sessionId: null }
+                            : item
+                        )
+                      );
+                    }}
+                    className="jelly-press inline-flex items-center gap-1 rounded-md border border-rose-500/35 bg-rose-500/15 px-2 py-0.5 text-[11px] font-medium text-rose-300 transition hover:bg-rose-500 hover:text-white"
+                    title={t('app.disconnectSession')}
                   >
-                    + 添加 / 选择主机
+                    <Unplug className="h-3 w-3" />
+                    <span>{t('common.disconnect')}</span>
                   </button>
-                </div>
+                )}
+                {activeTab && activeTab.status !== 'connected' && activeTab.status !== 'connecting' && (
+                  <button
+                    type="button"
+                    onClick={() => handleReconnect(activeTab)}
+                    className="jelly-press inline-flex items-center gap-1 rounded-md border border-emerald-500/40 bg-emerald-500/18 px-2 py-0.5 text-[11px] font-medium text-emerald-300 transition hover:bg-emerald-500 hover:text-white"
+                    title={t('app.reconnectSession')}
+                  >
+                    <RefreshCw className="h-3 w-3" />
+                    <span>{t('common.reconnect')}</span>
+                  </button>
+                )}
+              </div>
+            </div>
+
+            <div className="flex min-h-0 flex-1 overflow-hidden">
+              {(() => {
+                const visibleSplitIds =
+                  splitLayout !== 'single'
+                    ? splitTabIds.filter((id) => tabs.some((t) => t.tabId === id))
+                    : [];
+                const inSplitMode = visibleSplitIds.length > 1;
+                const gridCls =
+                  splitLayout === 'cols-3'
+                    ? 'grid grid-cols-3 auto-rows-fr gap-1 bg-[var(--issh-shell)] p-1'
+                    : splitLayout === 'rows-2'
+                      ? 'grid grid-rows-2 auto-rows-fr gap-1 bg-[var(--issh-shell)] p-1'
+                      : splitLayout === 'main-right'
+                        ? 'grid grid-cols-3 grid-rows-2 gap-1 bg-[var(--issh-shell)] p-1'
+                        : splitLayout === 'main-bottom'
+                          ? 'grid grid-cols-2 grid-rows-3 gap-1 bg-[var(--issh-shell)] p-1'
+                          : 'grid grid-cols-2 auto-rows-fr gap-1 bg-[var(--issh-shell)] p-1';
+
+                return (
+                  <div
+                    className={`min-h-0 min-w-0 flex-1 ${
+                      inSplitMode ? gridCls : 'relative'
+                    }`}
+                  >
+                    {tabs.length > 0 ? (
+                      tabs.map((tab) => {
+                        const splitIdx = visibleSplitIds.indexOf(tab.tabId);
+                        const isVisible = inSplitMode
+                          ? splitIdx !== -1
+                          : tab.tabId === activeTabId;
+                        const isFocused = tab.tabId === activeTabId;
+                        const spanCls =
+                          inSplitMode && splitIdx === 0 && splitLayout === 'main-right'
+                            ? 'col-span-2 row-span-2'
+                            : inSplitMode && splitIdx === 0 && splitLayout === 'main-bottom'
+                              ? 'col-span-2 row-span-2'
+                              : '';
+
+                        return (
+                          <div
+                            key={tab.tabId}
+                            onMouseDown={() => {
+                              if (activeTabId !== tab.tabId) {
+                                setActiveTabId(tab.tabId);
+                              }
+                            }}
+                            className={`${
+                              isVisible ? 'flex flex-col' : 'hidden'
+                            } ${
+                              inSplitMode
+                                ? `min-h-0 min-w-0 overflow-hidden rounded-md border ${
+                                    isFocused
+                                      ? 'border-emerald-500/60'
+                                      : 'border-white/10'
+                                  } ${spanCls}`
+                                : 'h-full w-full'
+                            }`}
+                          >
+                            {inSplitMode && (
+                              <div className="flex h-6 shrink-0 items-center justify-between border-b border-white/10 bg-[var(--issh-shell)] px-2 text-[11px]">
+                                <span className="flex min-w-0 items-center gap-1.5 truncate">
+                                  <span
+                                    className={`h-1.5 w-1.5 shrink-0 rounded-full ${
+                                      tab.status === 'connected'
+                                        ? 'bg-emerald-400'
+                                        : tab.status === 'connecting'
+                                          ? 'animate-pulse bg-amber-400'
+                                          : 'bg-rose-400'
+                                    }`}
+                                  />
+                                  <span
+                                    className={`truncate ${
+                                      isFocused ? 'font-medium text-emerald-300' : 'text-slate-400'
+                                    }`}
+                                  >
+                                    {tab.host.name}
+                                  </span>
+                                </span>
+                                <button
+                                  type="button"
+                                  onClick={(e) => {
+                                    e.stopPropagation();
+                                    const remaining = visibleSplitIds.filter(
+                                      (id) => id !== tab.tabId
+                                    );
+                                    if (remaining.length <= 1) {
+                                      setSplitLayout('single');
+                                      setSplitTabIds([]);
+                                    } else {
+                                      setSplitTabIds(remaining);
+                                    }
+                                    if (activeTabId === tab.tabId && remaining[0]) {
+                                      setActiveTabId(remaining[0]);
+                                    }
+                                  }}
+                                  className="rounded p-0.5 text-slate-400 hover:bg-white/10 hover:text-white"
+                                  title={locale === 'en' ? 'Remove from split' : '移出分屏'}
+                                >
+                                  <X className="h-3 w-3" />
+                                </button>
+                              </div>
+                            )}
+                            <div className="min-h-0 flex-1">
+                              <TerminalPane
+                                sessionId={tab.sessionId}
+                                status={tab.status}
+                                error={tab.error}
+                                hostLabel={
+                                  tab.localShell
+                                    ? tab.localShell.name
+                                    : `${tab.host.username}@${tab.host.host}:${tab.host.port}`
+                                }
+                                active={isVisible}
+                                disableAutoFocus={features.commandInput || (inSplitMode && !isFocused)}
+                                theme={currentTheme.theme}
+                                transport={appTransport}
+                                onReady={setPtySize}
+                                onRegisterContext={(handle) => {
+                                  termContextMapRef.current.set(tab.tabId, handle);
+                                }}
+                                onReconnect={() => handleReconnect(tab)}
+                              />
+                            </div>
+                          </div>
+                        );
+                      })
+                    ) : (
+                      <div className="flex h-full flex-col items-center justify-center gap-3 text-xs text-slate-500">
+                        <p>{t('app.emptyHint')}</p>
+                        <button
+                          type="button"
+                          onClick={() => setConnectModalOpen(true)}
+                          className="jelly-press rounded-lg bg-emerald-500/20 px-3.5 py-2 text-emerald-300 transition hover:bg-emerald-500/30"
+                        >
+                          + {t('app.newConnection')}
+                        </button>
+                      </div>
+                    )}
+                  </div>
+                );
+              })()}
+
+              {activeTab && (
+                <TerminalRightRail
+                  sessionId={activeTab.sessionId}
+                  isLocalSession={
+                    Boolean(activeTab.localShell) ||
+                    Boolean(activeTab.host.protocol && activeTab.host.protocol !== 'ssh')
+                  }
+                  hostLabel={
+                    activeTab.localShell
+                      ? activeTab.localShell.name
+                      : activeTab.host.protocol === 'serial'
+                        ? `${activeTab.host.serial?.portName ?? activeTab.host.host} · ${activeTab.host.serial?.baudRate ?? 115200}`
+                        : activeTab.host.protocol === 'telnet'
+                          ? `telnet://${activeTab.host.host}:${activeTab.host.port}`
+                          : `${activeTab.host.username}@${activeTab.host.host}:${activeTab.host.port}`
+                  }
+                  metricsOn={features.metrics && showMetrics}
+                  onToggleMetrics={() => {
+                    if (!features.metrics) {
+                      handleUpdateFeatures({ ...features, metrics: true });
+                      setShowMetrics(true);
+                    } else if (showMetrics) {
+                      setShowMetrics(false);
+                      handleUpdateFeatures({ ...features, metrics: false });
+                    } else {
+                      setShowMetrics(true);
+                    }
+                  }}
+                  bottomVisible={showBottomPane}
+                  onToggleBottom={() => {
+                    if (!showBottomPane && !features.fileManager) {
+                      handleUpdateFeatures({ ...features, fileManager: true });
+                    }
+                    setShowBottomPane((v) => !v);
+                  }}
+                  commandInputOn={features.commandInput}
+                  onToggleCommandInput={() =>
+                    handleUpdateFeatures({
+                      ...features,
+                      commandInput: !features.commandInput,
+                    })
+                  }
+                  isFullscreen={terminalFullscreen}
+                  onToggleFullscreen={() => setTerminalFullscreen((v) => !v)}
+                  onEditHost={() => {
+                    const latest = hosts.find((h) => h.id === activeTab.host.id) ?? activeTab.host;
+                    setEditingHost(latest);
+                    setConnectModalOpen(true);
+                  }}
+                  splitLayout={splitLayout}
+                  isSplitActive={splitLayout !== 'single' && splitTabIds.length > 1}
+                  onSplitRight={() => void handleSplitActive('cols-2')}
+                  onSplitDown={() => void handleSplitActive('rows-2')}
+                  onOpenWorkspace={() => setWorkspaceModalOpen(true)}
+                  recording={Boolean(recordingByTab[activeTab.tabId])}
+                  hasRecording={Boolean(hasRecordingByTab[activeTab.tabId])}
+                  onToggleRecording={() => {
+                    const handle = termContextMapRef.current.get(activeTab.tabId);
+                    if (!handle) return;
+                    const isRec = Boolean(recordingByTab[activeTab.tabId]);
+                    if (isRec) {
+                      setRecordingByTab((prev) => ({ ...prev, [activeTab.tabId]: false }));
+                      void handle.stopRecording().then((hasData) => {
+                        if (hasData) {
+                          setHasRecordingByTab((prev) => ({ ...prev, [activeTab.tabId]: true }));
+                        }
+                      });
+                    } else {
+                      handle.startRecording();
+                      setRecordingByTab((prev) => ({ ...prev, [activeTab.tabId]: true }));
+                    }
+                  }}
+                  onExportRecording={() => {
+                    const handle = termContextMapRef.current.get(activeTab.tabId);
+                    if (!handle) return;
+                    if (recordingByTab[activeTab.tabId]) {
+                      setRecordingByTab((prev) => ({ ...prev, [activeTab.tabId]: false }));
+                      void handle.stopRecording().then((hasData) => {
+                        if (hasData) {
+                          setHasRecordingByTab((prev) => ({ ...prev, [activeTab.tabId]: true }));
+                        }
+                        handle.exportRecording();
+                      });
+                    } else {
+                      handle.exportRecording();
+                    }
+                  }}
+                  onSaveOutputText={() => {
+                    termContextMapRef.current.get(activeTab.tabId)?.saveOutputAsText();
+                  }}
+                  encoding={encodingByTab[activeTab.tabId] ?? 'utf-8'}
+                  onChangeEncoding={(enc) => {
+                    termContextMapRef.current.get(activeTab.tabId)?.setEncoding(enc);
+                    setEncodingByTab((prev) => ({ ...prev, [activeTab.tabId]: enc }));
+                  }}
+                  onSendProxyCommand={
+                    activeTab.sessionId
+                      ? (cmd) => {
+                          if (activeTab.sessionId) {
+                            void appTransport.writePty(activeTab.sessionId, cmd);
+                          }
+                        }
+                      : undefined
+                  }
+                />
               )}
             </div>
             {features.commandInput && (
@@ -1779,8 +2729,6 @@ export function App() {
                 isMobile={false}
                 terminalBg={currentTheme.theme.background ?? '#090d14'}
                 connectionStatus={activeTab?.status}
-                bottomVisible={showBottomPane}
-                isFullscreen={terminalFullscreen}
                 onToggleConnection={() => {
                   if (!activeTab) return;
                   if (activeTab.status === 'connected') {
@@ -1798,14 +2746,6 @@ export function App() {
                 onSearch={() => {
                   if (activeTab) termContextMapRef.current.get(activeTab.tabId)?.openSearch();
                 }}
-                onEditHost={() => {
-                  if (!activeTab) return;
-                  const latest = hosts.find((h) => h.id === activeTab.host.id) ?? activeTab.host;
-                  setEditingHost(latest);
-                  setConnectModalOpen(true);
-                }}
-                onToggleBottom={() => setShowBottomPane((v) => !v)}
-                onToggleFullscreen={() => setTerminalFullscreen((v) => !v)}
                 focusKey={
                   activeView === 'terminal' && activeTab?.status === 'connected'
                     ? activeTab.tabId
@@ -1951,8 +2891,13 @@ export function App() {
         uiMode={uiMode}
         terminalThemeId={themeId}
         features={features}
+        appPrefs={appPrefs}
+        onChangeAppPrefs={handleUpdateAppPrefs}
         onChangeSettings={handleUpdateAiSettings}
-        onChangeUiMode={setUiMode}
+        onChangeUiMode={(mode) => {
+          setUiMode(mode);
+          handleUpdateAppPrefs({ ...appPrefs, appearanceMode: mode });
+        }}
         onChangeTerminalTheme={handleThemeChange}
         onChangeFeatures={handleUpdateFeatures}
         onProfileImported={(bundle: IsshUserProfileBundle) => {
@@ -2006,6 +2951,7 @@ export function App() {
       <ConnectModal
         open={connectModalOpen}
         editingHost={editingHost}
+        allHosts={hosts}
         existingGroups={Array.from(
           new Set(hosts.map((h) => h.group?.trim()).filter(Boolean) as string[])
         )}
@@ -2018,6 +2964,30 @@ export function App() {
           if (connectNow) void handleConnect(h);
         }}
       />
+
+      <WorkspaceModal
+        open={workspaceModalOpen}
+        hosts={hosts}
+        localShells={localShells}
+        onClose={() => setWorkspaceModalOpen(false)}
+        onLaunch={(layout, targets) => void handleLaunchWorkspace(layout, targets)}
+      />
+
+      <ImportHostsModal
+        open={importHostsOpen}
+        existingHosts={hosts}
+        onImport={(imported) => {
+          setHosts((prev) => {
+            const next = [...prev, ...imported];
+            localStorage.setItem(HOSTS_STORAGE_KEY, JSON.stringify(next));
+            return next;
+          });
+        }}
+        onClose={() => setImportHostsOpen(false)}
+      />
+
+      <HostKeyTrustModal />
+      <AuthPromptModal />
 
       {showDownload ? (
         <DownloadPage onClose={() => setShowDownload(false)} />

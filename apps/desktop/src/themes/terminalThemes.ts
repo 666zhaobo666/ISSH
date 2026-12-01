@@ -8,6 +8,32 @@ export interface TerminalThemePreset {
 
 export const TERMINAL_THEMES: TerminalThemePreset[] = [
   {
+    id: 'motty-graphite',
+    name: 'Motty Graphite',
+    theme: {
+      background: '#0b0e13',
+      foreground: '#e2e7ee',
+      cursor: '#e2e7ee',
+      selectionBackground: '#334155',
+      black: '#0b0e13',
+      red: '#f07878',
+      green: '#62ce88',
+      yellow: '#e8c048',
+      blue: '#6ea0f0',
+      magenta: '#c68ce6',
+      cyan: '#58c8d2',
+      white: '#dad7d1',
+      brightBlack: '#7a766f',
+      brightRed: '#ff9696',
+      brightGreen: '#8ce6a8',
+      brightYellow: '#f5d66e',
+      brightBlue: '#96beff',
+      brightMagenta: '#deaaf8',
+      brightCyan: '#82e0e8',
+      brightWhite: '#f0eee9',
+    },
+  },
+  {
     id: 'tokyo-night',
     name: 'Tokyo Night',
     theme: {

@@ -92,7 +92,7 @@ export function CustomSelect({
         type="button"
         title={title}
         onClick={() => setOpen((v) => !v)}
-        className={`flex items-center justify-between gap-1.5 rounded-lg border border-white/10 bg-white/5 px-2 py-1 text-xs text-slate-200 transition hover:border-white/20 hover:bg-white/10 ${
+        className={`jelly-press flex items-center justify-between gap-1.5 rounded-[var(--issh-radius-ctrl)] border border-[var(--issh-line)] bg-[var(--issh-surface)] px-2.5 py-1.5 text-xs text-[var(--issh-text)] transition hover:bg-[var(--issh-surface-soft)] ${
           mono ? 'font-mono' : ''
         } ${className}`}
       >
@@ -107,7 +107,7 @@ export function CustomSelect({
           <span className="truncate">{selected?.label ?? value}</span>
         </span>
         <ChevronDown
-          className={`h-3 w-3 shrink-0 text-slate-400 transition-transform ${
+          className={`h-3.5 w-3.5 shrink-0 text-[var(--issh-muted)] transition-transform duration-200 ${
             open ? 'rotate-180' : ''
           }`}
         />
@@ -118,7 +118,7 @@ export function CustomSelect({
           <div
             ref={menuRef}
             style={{ top: pos.top, left: pos.left, minWidth: pos.minWidth }}
-            className="fixed z-[95] max-h-60 overflow-y-auto rounded-xl border border-white/15 bg-[#101622] p-1 shadow-2xl backdrop-blur-md"
+            className="jelly-modal-enter fixed z-[9999] max-h-64 overflow-y-auto rounded-[var(--issh-radius-card)] border border-[var(--issh-line)] bg-[var(--issh-surface)] p-1 shadow-2xl"
           >
             {options.map((opt) => {
               const active = opt.value === value;
@@ -130,12 +130,12 @@ export function CustomSelect({
                     onChange(opt.value);
                     setOpen(false);
                   }}
-                  className={`flex w-full items-center justify-between gap-2 rounded-lg px-2.5 py-1.5 text-left text-xs transition ${
+                  className={`jelly-press flex w-full items-center justify-between gap-2 rounded-md px-2.5 py-1.5 text-left text-xs transition ${
                     mono ? 'font-mono' : ''
                   } ${
                     active
-                      ? 'bg-sky-500/20 font-medium text-sky-300'
-                      : 'text-slate-200 hover:bg-white/10'
+                      ? 'bg-[var(--issh-surface-hot)] font-medium text-[var(--issh-text)]'
+                      : 'text-[var(--issh-text)] hover:bg-[var(--issh-surface-soft)]'
                   }`}
                 >
                   <span className="flex min-w-0 items-center gap-2">
@@ -147,7 +147,7 @@ export function CustomSelect({
                     )}
                     <span className="truncate">{opt.label}</span>
                   </span>
-                  {active && <Check className="h-3.5 w-3.5 shrink-0 text-sky-400" />}
+                  {active && <Check className="h-3.5 w-3.5 shrink-0 text-emerald-400" />}
                 </button>
               );
             })}

@@ -36,10 +36,10 @@ const SYNC_META_KEY = 'issh.cloud.sync_meta.v1';
 const DEFAULT_CLOUD_SERVER_URL = 'https://issh.cccg.top';
 
 export function getCloudServerUrl(): string {
-  // On Web build served from the same origin, always use current origin
+  // On Web build served from the same origin (not Vite dev server on :1420 and not Tauri), use current origin
   if (
     typeof window !== 'undefined' &&
-    !window.location.origin.startsWith('http://localhost:1420') &&
+    window.location.port !== '1420' &&
     !window.location.origin.startsWith('tauri://') &&
     !window.location.origin.startsWith('http://tauri.localhost')
   ) {

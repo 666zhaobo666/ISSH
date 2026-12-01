@@ -14,35 +14,45 @@ export interface CountryOption {
 
 export const OS_OPTIONS: OsOption[] = [
   { id: '', label: '自动识别', keywords: 'auto zidong 自动' },
-  { id: 'debian', label: 'Debian', keywords: 'debian deb bookworm bullseye trixie 德班' },
-  { id: 'ubuntu', label: 'Ubuntu', keywords: 'ubuntu ubu jammy noble 乌班图' },
-  { id: 'centos', label: 'CentOS', keywords: 'centos stream' },
-  { id: 'rocky', label: 'Rocky Linux', keywords: 'rocky' },
+  { id: 'aix', label: 'AIX', keywords: 'aix ibm unix' },
+  { id: 'alibaba', label: 'Alibaba Cloud Linux', keywords: 'alibaba alinux aliyun 阿里云' },
   { id: 'alma', label: 'AlmaLinux', keywords: 'alma almalinux' },
-  { id: 'redhat', label: 'Red Hat (RHEL)', keywords: 'redhat rhel 红帽' },
-  { id: 'fedora', label: 'Fedora', keywords: 'fedora' },
   { id: 'alpine', label: 'Alpine Linux', keywords: 'alpine musl' },
+  { id: 'amazon', label: 'Amazon Linux', keywords: 'amazon aws ec2 amzn 亚马逊' },
+  { id: 'anolis', label: 'Anolis OS', keywords: 'anolis openanolis 龙蜥' },
   { id: 'arch', label: 'Arch Linux', keywords: 'arch endeavour' },
-  { id: 'manjaro', label: 'Manjaro', keywords: 'manjaro arch' },
-  { id: 'mint', label: 'Linux Mint', keywords: 'mint linuxmint' },
-  { id: 'opensuse', label: 'openSUSE / SUSE', keywords: 'suse opensuse sles' },
-  { id: 'oracle', label: 'Oracle Linux', keywords: 'oracle ol' },
-  { id: 'openeuler', label: 'openEuler / 欧拉', keywords: 'openeuler euler huawei 欧拉 华为' },
-  { id: 'anolis', label: 'Anolis / Alibaba Cloud', keywords: 'anolis alinux alibaba 龙蜥 阿里云' },
-  { id: 'deepin', label: 'Deepin / 统信 UOS', keywords: 'deepin uos 深度 统信' },
-  { id: 'kali', label: 'Kali Linux', keywords: 'kali security pentest' },
-  { id: 'gentoo', label: 'Gentoo', keywords: 'gentoo' },
-  { id: 'nixos', label: 'NixOS', keywords: 'nix nixos' },
-  { id: 'raspbian', label: 'Raspberry Pi OS', keywords: 'raspberry raspbian pi 树莓派' },
-  { id: 'proxmox', label: 'Proxmox VE (PVE)', keywords: 'proxmox pve 虚拟化' },
+  { id: 'azure', label: 'Azure Linux', keywords: 'azure mariner microsoft 微软云' },
+  { id: 'centos', label: 'CentOS', keywords: 'centos stream' },
+  { id: 'debian', label: 'Debian', keywords: 'debian deb bookworm bullseye trixie 德班' },
+  { id: 'deepin', label: 'deepin / 统信 UOS', keywords: 'deepin uos 深度 统信' },
+  { id: 'elementary', label: 'elementary OS', keywords: 'elementary eos' },
+  { id: 'fedora', label: 'Fedora', keywords: 'fedora' },
+  { id: 'fnos', label: 'fnOS (飞牛 NAS)', keywords: 'fnos feiniu nas 飞牛' },
   { id: 'freebsd', label: 'FreeBSD / BSD', keywords: 'freebsd openbsd netbsd bsd' },
-  { id: 'openwrt', label: 'OpenWrt / 软路由', keywords: 'openwrt immortalwrt router 软路由 路由' },
-  { id: 'synology', label: 'Synology / 群晖 NAS', keywords: 'synology dsm nas 群晖' },
-  { id: 'truenas', label: 'TrueNAS / Unraid', keywords: 'truenas unraid fnos 飞牛 nas' },
+  { id: 'gentoo', label: 'Gentoo', keywords: 'gentoo' },
+  { id: 'kali', label: 'Kali Linux', keywords: 'kali security pentest' },
+  { id: 'kylin', label: 'Kylin (银河麒麟)', keywords: 'kylin ukylin 麒麟 银河麒麟' },
+  { id: 'linux', label: 'Linux', keywords: 'linux server unix 通用' },
+  { id: 'mint', label: 'Linux Mint', keywords: 'mint linuxmint' },
   { id: 'macos', label: 'macOS / Darwin', keywords: 'macos darwin apple mac 苹果' },
+  { id: 'manjaro', label: 'Manjaro', keywords: 'manjaro arch' },
+  { id: 'nixos', label: 'NixOS', keywords: 'nix nixos' },
+  { id: 'openeuler', label: 'openEuler (欧拉)', keywords: 'openeuler euler huawei 欧拉 华为' },
+  { id: 'opensuse', label: 'openSUSE / SUSE', keywords: 'suse opensuse sles' },
+  { id: 'openwrt', label: 'OpenWrt / 软路由', keywords: 'openwrt immortalwrt router 软路由 路由' },
+  { id: 'oracle', label: 'Oracle Linux', keywords: 'oracle ol' },
+  { id: 'proxmox', label: 'Proxmox VE (PVE)', keywords: 'proxmox pve 虚拟化' },
+  { id: 'raspbian', label: 'Raspberry Pi OS', keywords: 'raspberry raspbian pi 树莓派' },
+  { id: 'redhat', label: 'Red Hat (RHEL)', keywords: 'redhat rhel 红帽' },
+  { id: 'rocky', label: 'Rocky Linux', keywords: 'rocky' },
+  { id: 'synology', label: 'Synology (群晖 NAS)', keywords: 'synology dsm nas 群晖' },
+  { id: 'tencent', label: 'TencentOS', keywords: 'tencent tlinux 腾讯 腾讯云' },
+  { id: 'truenas', label: 'TrueNAS / Unraid', keywords: 'truenas unraid nas' },
+  { id: 'ubuntu', label: 'Ubuntu', keywords: 'ubuntu ubu jammy noble 乌班图' },
   { id: 'windows', label: 'Windows Server', keywords: 'windows win server' },
   { id: 'docker', label: 'Docker / 容器', keywords: 'docker container podman k8s 容器' },
-  { id: 'linux', label: '通用 Linux', keywords: 'linux server unix 通用' },
+  { id: 'router', label: '交换机 / 路由器', keywords: 'router switch cisco huawei h3c 交换机 路由器' },
+  { id: 'serial', label: '串口 (Serial)', keywords: 'serial com uart rs232 串口 嵌入式' },
 ];
 
 export const COUNTRY_OPTIONS: CountryOption[] = [
@@ -758,6 +768,111 @@ export function OsBrandSvg({ osType }: { osType?: string }) {
     );
   }
 
+  if (os === 'aix') {
+    return (
+      <svg viewBox="0 0 32 32" className="h-full w-full" fill="none">
+        <rect width="32" height="32" rx="9" fill="#4d7c0f" />
+        <circle cx="16" cy="16" r="8.5" stroke="#ecfccb" strokeWidth="2" />
+        <path d="M11 19.5L13.5 12.5L16 19.5M12 17.5H15M18 12.5V19.5M20.5 12.5L23 19.5M23 12.5L20.5 19.5" stroke="#ffffff" strokeWidth="1.6" strokeLinecap="round" strokeLinejoin="round" />
+      </svg>
+    );
+  }
+
+  if (os === 'alibaba') {
+    return (
+      <svg viewBox="0 0 32 32" className="h-full w-full" fill="none">
+        <rect width="32" height="32" rx="9" fill="#ea580c" />
+        <path d="M11 11.5H8.5C7.4 11.5 6.5 12.4 6.5 13.5V18.5C6.5 19.6 7.4 20.5 8.5 20.5H11M21 11.5H23.5C24.6 11.5 25.5 12.4 25.5 13.5V18.5C25.5 19.6 24.6 20.5 23.5 20.5H21M12.5 16H19.5" stroke="#ffffff" strokeWidth="2.4" strokeLinecap="round" />
+      </svg>
+    );
+  }
+
+  if (os === 'amazon') {
+    return (
+      <svg viewBox="0 0 32 32" className="h-full w-full" fill="none">
+        <rect width="32" height="32" rx="9" fill="#232f3e" />
+        <path d="M8.5 20C12.5 23 19.5 23 23.5 19.5" stroke="#ff9900" strokeWidth="2.2" strokeLinecap="round" />
+        <path d="M21.5 19L24 19.3L23.2 21.8" stroke="#ff9900" strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round" />
+        <text x="16" y="16" textAnchor="middle" fill="#ffffff" fontSize="8.5" fontWeight="700" fontFamily="sans-serif">AWS</text>
+      </svg>
+    );
+  }
+
+  if (os === 'azure') {
+    return (
+      <svg viewBox="0 0 32 32" className="h-full w-full" fill="none">
+        <rect width="32" height="32" rx="9" fill="#0284c7" />
+        <path d="M13.5 8L7.5 23H12.5L15 16.5L19 23H24.5L17.5 8H13.5Z" fill="#ffffff" />
+      </svg>
+    );
+  }
+
+  if (os === 'elementary') {
+    return (
+      <svg viewBox="0 0 32 32" className="h-full w-full" fill="none">
+        <rect width="32" height="32" rx="9" fill="#0369a1" />
+        <circle cx="16" cy="16" r="8" stroke="#e0f2fe" strokeWidth="2" />
+        <path d="M12.5 17C14 14.5 19 11.5 20 13.5C21 15.5 15 18.5 13 18.5C15 20.5 18.5 20 20.5 18" stroke="#ffffff" strokeWidth="1.8" strokeLinecap="round" />
+      </svg>
+    );
+  }
+
+  if (os === 'fnos') {
+    return (
+      <svg viewBox="0 0 32 32" className="h-full w-full" fill="none">
+        <rect width="32" height="32" rx="9" fill="#2563eb" />
+        <path d="M8.5 11C9 15 12 17 16 17C20 17 23 15 23.5 11" stroke="#ffffff" strokeWidth="2.4" strokeLinecap="round" />
+        <path d="M11.5 17L16 23L20.5 17" stroke="#bfdbfe" strokeWidth="2.2" strokeLinecap="round" strokeLinejoin="round" />
+      </svg>
+    );
+  }
+
+  if (os === 'kylin') {
+    return (
+      <svg viewBox="0 0 32 32" className="h-full w-full" fill="none">
+        <rect width="32" height="32" rx="9" fill="#dc2626" />
+        <path d="M10 22C10.5 16 14 10.5 21.5 9.5C19 13 19.5 16 22 19C18 18.5 15 20 10 22Z" fill="#fef2f2" />
+        <circle cx="16" cy="13.5" r="1.4" fill="#dc2626" />
+      </svg>
+    );
+  }
+
+  if (os === 'tencent') {
+    return (
+      <svg viewBox="0 0 32 32" className="h-full w-full" fill="none">
+        <rect width="32" height="32" rx="9" fill="#0052d9" />
+        <path d="M8.5 11.5H23.5L21.5 15H17.2L15 22.5H11.5L13.7 15H10.5L8.5 11.5Z" fill="#ffffff" />
+      </svg>
+    );
+  }
+
+  if (os === 'serial') {
+    return (
+      <svg viewBox="0 0 32 32" className="h-full w-full" fill="none">
+        <rect width="32" height="32" rx="9" fill="#0e7490" />
+        <rect x="7" y="10.5" width="18" height="11" rx="3" stroke="#ecfeff" strokeWidth="2" />
+        <circle cx="11.5" cy="14.5" r="1.1" fill="#ecfeff" />
+        <circle cx="16" cy="14.5" r="1.1" fill="#ecfeff" />
+        <circle cx="20.5" cy="14.5" r="1.1" fill="#ecfeff" />
+        <circle cx="13.7" cy="18" r="1.1" fill="#67e8f9" />
+        <circle cx="18.3" cy="18" r="1.1" fill="#67e8f9" />
+      </svg>
+    );
+  }
+
+  if (os === 'router') {
+    return (
+      <svg viewBox="0 0 32 32" className="h-full w-full" fill="none">
+        <rect width="32" height="32" rx="9" fill="#334155" />
+        <rect x="6.5" y="15" width="19" height="8" rx="2" stroke="#38bdf8" strokeWidth="2" />
+        <path d="M11 15V9.5M21 15V9.5" stroke="#94a3b8" strokeWidth="2" strokeLinecap="round" />
+        <circle cx="11" cy="19" r="1.2" fill="#34d399" />
+        <circle cx="15.5" cy="19" r="1.2" fill="#34d399" />
+        <circle cx="20.5" cy="19" r="1.2" fill="#38bdf8" />
+      </svg>
+    );
+  }
+
   if (os === 'nixos' || os === 'gentoo') {
     return (
       <svg viewBox="0 0 32 32" className="h-full w-full" fill="none">
@@ -786,16 +901,18 @@ export function HostBadgeIcon({
   host,
   size = 'md',
 }: {
-  host: Pick<HostConfig, 'name' | 'osType' | 'countryCode' | 'tags'>;
+  host: Pick<HostConfig, 'name' | 'osType' | 'countryCode' | 'tags' | 'protocol'>;
   size?: 'sm' | 'md' | 'lg';
 }) {
   const country = inferCountryCode(host);
   const dim =
     size === 'sm' ? 'h-8 w-8' : size === 'lg' ? 'h-12 w-12' : 'h-10 w-10';
+  const resolvedOs =
+    host.osType || (host.protocol === 'serial' ? 'serial' : undefined);
 
   return (
     <div className={`relative shrink-0 ${dim}`}>
-      <OsBrandSvg osType={host.osType} />
+      <OsBrandSvg osType={resolvedOs} />
       {country && <MiniCountryFlag code={country} />}
     </div>
   );

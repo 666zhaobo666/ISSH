@@ -1,4 +1,5 @@
 import { useEffect, useMemo, useRef, useState, type ReactNode } from 'react';
+import { isTouchDevice } from '../utils/touchEnv';
 import {
   ChevronDown,
   ChevronUp,
@@ -327,7 +328,7 @@ export function TerminalCommandInput({
 
   // Prioritize focusing the command input on Desktop when a session activates
   useEffect(() => {
-    if (!isMobile && !disabled && !collapsed && focusKey) {
+    if (!isMobile && !isTouchDevice() && !disabled && !collapsed && focusKey) {
       textareaRef.current?.focus();
     }
   }, [isMobile, disabled, collapsed, focusKey]);

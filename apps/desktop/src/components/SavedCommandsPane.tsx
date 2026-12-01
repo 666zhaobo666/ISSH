@@ -174,11 +174,11 @@ export function SavedCommandsPane({
       )}
 
       {/* Command Grid */}
-      <div className="grid flex-1 grid-cols-1 gap-1.5 overflow-y-auto md:grid-cols-2 lg:grid-cols-3">
+      <div className="grid flex-1 auto-rows-max content-start grid-cols-1 gap-2.5 overflow-y-auto md:grid-cols-2 lg:grid-cols-3">
         {filtered.map((item) => (
           <div
             key={item.id}
-            className="group flex flex-col justify-between rounded-lg border border-white/10 bg-white/[0.02] p-2 transition hover:border-sky-500/30 hover:bg-white/[0.05]"
+            className="group flex flex-col justify-between rounded-lg border border-white/10 bg-white/[0.02] p-2.5 transition hover:border-sky-500/30 hover:bg-white/[0.05]"
           >
             <div className="flex items-start justify-between gap-2">
               <div className="min-w-0">

@@ -7,6 +7,7 @@ import {
   type ReactNode,
 } from 'react';
 import { AlertTriangle, HelpCircle, X } from 'lucide-react';
+import { isTouchDevice } from '../utils/touchEnv';
 
 interface ConfirmOptions {
   title?: string;
@@ -115,7 +116,7 @@ export function DialogProvider({ children }: { children: ReactNode }) {
                   </button>
                   <button
                     type="button"
-                    autoFocus
+                    autoFocus={!isTouchDevice()}
                     onClick={() => closeWith(true)}
                     className={`rounded-lg px-3.5 py-1.5 font-medium text-white transition ${
                       dialog.opts.danger
@@ -139,7 +140,7 @@ export function DialogProvider({ children }: { children: ReactNode }) {
                   <p className="mb-2 text-slate-400">{dialog.opts.message}</p>
                 )}
                 <input
-                  autoFocus
+                  autoFocus={!isTouchDevice()}
                   value={dialog.value}
                   onChange={(e) =>
                     setDialog((d) =>

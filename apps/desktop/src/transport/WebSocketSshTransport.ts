@@ -10,9 +10,14 @@ import type {
   Unsubscribe,
 } from '@issh/core';
 import { getCloudServerUrl, getCloudToken } from '../cloud/cloudClient';
+import {
+  closeWebSerialSession,
+  openWebSerialSession,
+  writeWebSerialSession,
+} from './webSerial';
 
 interface WsResponseMsg {
-  type: 'response' | 'pty_data' | 'status';
+  type: 'response' | 'pty_data' | 'status' | 'auth_prompt';
   reqId?: string;
   sessionId?: string;
   ok?: boolean;
@@ -112,7 +117,23 @@ export class WebSocketSshTransport implements ISshTransport {
     }
   }
 
+  private wsReplyListenerBound = false;
+
+  private ensureWsAuthReplyListener() {
+    if (this.wsReplyListenerBound || typeof window === 'undefined') return;
+    this.wsReplyListenerBound = true;
+    window.addEventListener('issh-ws-auth-prompt-reply', (ev: Event) => {
+      const detail = (ev as CustomEvent<{ requestId: string; answers: string[] | null }>).detail;
+      if (!detail || !this.ws || this.ws.readyState !== WebSocket.OPEN) return;
+      void this.sendRawRpc(this.ws, 'auth_prompt_response', {
+        requestId: detail.requestId,
+        answers: detail.answers,
+      }).catch(() => {});
+    });
+  }
+
   private ensureSocket(): Promise<WebSocket> {
+    this.ensureWsAuthReplyListener();
     if (this.ws && this.ws.readyState === WebSocket.OPEN) {
       return Promise.resolve(this.ws);
     }
@@ -147,7 +168,13 @@ export class WebSocketSshTransport implements ISshTransport {
       ws.onmessage = (ev) => {
         try {
           const msg = JSON.parse(String(ev.data)) as WsResponseMsg;
-          if (msg.type === 'response' && msg.reqId) {
+          if (msg.type === 'auth_prompt' && msg.data && typeof window !== 'undefined') {
+          window.dispatchEvent(
+            new CustomEvent('issh-ws-auth-prompt', { detail: msg.data })
+          );
+          return;
+        }
+        if (msg.type === 'response' && msg.reqId) {
             const p = this.pending.get(msg.reqId);
             if (p) {
               this.pending.delete(msg.reqId);
@@ -237,6 +264,28 @@ export class WebSocketSshTransport implements ISshTransport {
   }
 
   async connect(config: HostConfig, initialSize: PtySize): Promise<string> {
+    if (config.protocol === 'serial') {
+      return await openWebSerialSession(
+        config.serial ?? { portName: config.host, baudRate: 115200 },
+        (sid, chunk) => {
+          const handlers = this.ptyListeners.get(sid);
+          if (handlers && handlers.size > 0) {
+            for (const h of handlers) h(chunk);
+          } else {
+            const buf = this.pendingPtyBuffers.get(sid) ?? [];
+            buf.push(chunk);
+            this.pendingPtyBuffers.set(sid, buf);
+          }
+        },
+        (sid, status, error) => {
+          const handlers = this.statusListeners.get(sid);
+          if (handlers) {
+            for (const h of handlers) h(status, error);
+          }
+        }
+      );
+    }
+
     const res = await this.rpc<{ sessionId: string }>('connect', {
       host: config.host,
       port: config.port,
@@ -250,8 +299,12 @@ export class WebSocketSshTransport implements ISshTransport {
   }
 
   async disconnect(sessionId: string): Promise<void> {
-    this.activeSessions.delete(sessionId);
-    await this.rpc('disconnect', undefined, sessionId).catch(() => {});
+    if (sessionId.startsWith('webserial-')) {
+      await closeWebSerialSession(sessionId);
+    } else {
+      this.activeSessions.delete(sessionId);
+      await this.rpc('disconnect', undefined, sessionId).catch(() => {});
+    }
     this.ptyListeners.delete(sessionId);
     this.pendingPtyBuffers.delete(sessionId);
     this.statusListeners.delete(sessionId);
@@ -262,10 +315,15 @@ export class WebSocketSshTransport implements ISshTransport {
   async writePty(sessionId: string, data: string | Uint8Array): Promise<void> {
     const bytes =
       typeof data === 'string' ? new TextEncoder().encode(data) : data;
+    if (sessionId.startsWith('webserial-')) {
+      await writeWebSerialSession(sessionId, bytes);
+      return;
+    }
     await this.rpc('write_pty', { dataB64: bytesToBase64(bytes) }, sessionId);
   }
 
   async resizePty(sessionId: string, size: PtySize): Promise<void> {
+    if (sessionId.startsWith('webserial-')) return;
     await this.rpc(
       'resize_pty',
       { cols: size.cols, rows: size.rows },

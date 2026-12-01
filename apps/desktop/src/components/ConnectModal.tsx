@@ -3,16 +3,23 @@ import { invoke } from '@tauri-apps/api/core';
 import { getCurrentWebview } from '@tauri-apps/api/webview';
 import { isTauriRuntime } from '../transport/runtime';
 import {
+  hasWebSerialSupport,
+  listWebSerialPorts,
+  requestWebSerialPort,
+} from '../transport/webSerial';
+import {
   ChevronDown,
   FileKey2,
   KeyRound,
-  Lock,
   Plus,
+  RefreshCw,
   Save,
   Upload,
   X,
 } from 'lucide-react';
-import type { AuthMethod, HostConfig, SshKey } from '@issh/core';
+import type { AuthMethod, HostConfig, HostProtocol, SshKey } from '@issh/core';
+import { JellySegmented } from './JellyControls';
+import { CustomSelect } from './CustomSelect';
 import {
   COUNTRY_OPTIONS,
   CountryFlagSvg,
@@ -20,13 +27,15 @@ import {
   OsBrandSvg,
 } from './HostBadges';
 import { BadgePickerModal, type BadgePickerOption } from './BadgePickerModal';
-import { addSshKey, readSshKeys, useSshKeys } from '../keys/sshKeyStore';
+import { addSshKey, readSshKeys, resolveHostForConnect, useSshKeys } from '../keys/sshKeyStore';
+import { appTransport } from '../transport';
 import { KeyPickerModal } from './KeyPickerModal';
 
 interface ConnectModalProps {
   open: boolean;
   editingHost?: HostConfig | null;
   existingGroups: string[];
+  allHosts?: HostConfig[];
   onClose: () => void;
   onSaveHost: (host: HostConfig, connectNow: boolean) => void;
 }
@@ -35,20 +44,32 @@ export function ConnectModal({
   open,
   editingHost,
   existingGroups,
+  allHosts = [],
   onClose,
   onSaveHost,
 }: ConnectModalProps) {
   const [name, setName] = useState('');
+  const [protocol, setProtocol] = useState<HostProtocol>('ssh');
   const [group, setGroup] = useState('');
   const [tagsInput, setTagsInput] = useState('');
   const [osType, setOsType] = useState('');
   const [countryCode, setCountryCode] = useState('');
+  const [jumpHostId, setJumpHostId] = useState('');
+  const [serialPortName, setSerialPortName] = useState('COM1');
+  const [serialBaudRate, setSerialBaudRate] = useState(115200);
+  const [serialDataBits, setSerialDataBits] = useState<5 | 6 | 7 | 8>(8);
+  const [serialStopBits, setSerialStopBits] = useState<1 | 2>(1);
+  const [serialParity, setSerialParity] = useState<'none' | 'odd' | 'even'>('none');
+  const [serialFlowControl, setSerialFlowControl] = useState<'none' | 'rtscts' | 'xonxoff'>('none');
+  const [availableSerialPorts, setAvailableSerialPorts] = useState<string[]>([]);
   const [osPickerOpen, setOsPickerOpen] = useState(false);
   const [countryPickerOpen, setCountryPickerOpen] = useState(false);
   const [host, setHost] = useState('');
   const [port, setPort] = useState('22');
   const [username, setUsername] = useState('root');
-  const [authType, setAuthType] = useState<'password' | 'privateKey'>('password');
+  const [authType, setAuthType] = useState<
+    'auto' | 'password' | 'privateKey' | 'agent' | 'keyboardInteractive'
+  >('password');
   const [keySource, setKeySource] = useState<'manual' | 'managed'>('manual');
   const [keyPickerOpen, setKeyPickerOpen] = useState(false);
   const [password, setPassword] = useState('');
@@ -57,6 +78,11 @@ export function ConnectModal({
   const [selectedKeyId, setSelectedKeyId] = useState('');
   const [keyFileName, setKeyFileName] = useState<string | null>(null);
   const [keyError, setKeyError] = useState<string | null>(null);
+  const [testingConn, setTestingConn] = useState(false);
+  const [testResult, setTestResult] = useState<{
+    ok: boolean;
+    message: string;
+  } | null>(null);
   const [draggingKey, setDraggingKey] = useState(false);
   const keyFileInputRef = useRef<HTMLInputElement>(null);
   const sshKeys = useSshKeys();
@@ -103,17 +129,66 @@ export function ConnectModal({
     };
   }, [open, authType]);
 
+  const refreshSerialPorts = () => {
+    if (isTauriRuntime()) {
+      void invoke<string[]>('serial_list_ports')
+        .then((ports) => {
+          setAvailableSerialPorts(ports);
+          if (ports.length > 0 && (!serialPortName || serialPortName === 'COM1')) {
+            setSerialPortName(ports[0]);
+          }
+        })
+        .catch(() => {});
+      return;
+    }
+    if (hasWebSerialSupport()) {
+      void listWebSerialPorts().then((ports) => {
+        setAvailableSerialPorts(ports);
+        if (ports.length > 0 && (!serialPortName || serialPortName === 'COM1')) {
+          setSerialPortName(ports[0]);
+        }
+      });
+    }
+  };
+
+  const handleRequestWebSerial = async () => {
+    try {
+      const { selected, ports } = await requestWebSerialPort();
+      setAvailableSerialPorts(ports);
+      if (selected) setSerialPortName(selected);
+    } catch {
+      // user cancelled browser picker
+    }
+  };
+
+  useEffect(() => {
+    if (open && protocol === 'serial') {
+      refreshSerialPorts();
+    }
+  }, [open, protocol]);
+
   useEffect(() => {
     if (!open) return;
+    setTestResult(null);
+    setTestingConn(false);
     if (editingHost) {
       setName(editingHost.name);
+      setProtocol(editingHost.protocol ?? 'ssh');
       setGroup(editingHost.group ?? '');
       setTagsInput((editingHost.tags ?? []).join(', '));
       setOsType(editingHost.osType ?? '');
       setCountryCode(editingHost.countryCode ?? '');
+      setJumpHostId(editingHost.jumpHostId ?? '');
       setHost(editingHost.host);
       setPort(String(editingHost.port));
       setUsername(editingHost.username);
+      if (editingHost.serial) {
+        setSerialPortName(editingHost.serial.portName);
+        setSerialBaudRate(editingHost.serial.baudRate);
+        setSerialDataBits(editingHost.serial.dataBits ?? 8);
+        setSerialStopBits(editingHost.serial.stopBits ?? 1);
+        setSerialParity(editingHost.serial.parity ?? 'none');
+      }
       if (editingHost.auth.type === 'privateKey') {
         setAuthType('privateKey');
         setKeySource('manual');
@@ -128,6 +203,27 @@ export function ConnectModal({
         setPassword('');
         setPrivateKey('');
         setPassphrase('');
+      } else if (editingHost.auth.type === 'auto') {
+        setAuthType('auto');
+        setKeySource('manual');
+        setPassword(editingHost.auth.password ?? '');
+        setPrivateKey('');
+        setPassphrase('');
+        setSelectedKeyId('');
+      } else if (editingHost.auth.type === 'agent') {
+        setAuthType('agent');
+        setKeySource('manual');
+        setPassword('');
+        setPrivateKey('');
+        setPassphrase('');
+        setSelectedKeyId('');
+      } else if (editingHost.auth.type === 'keyboardInteractive') {
+        setAuthType('keyboardInteractive');
+        setKeySource('manual');
+        setPassword('');
+        setPrivateKey('');
+        setPassphrase('');
+        setSelectedKeyId('');
       } else {
         setAuthType('password');
         setKeySource('manual');
@@ -161,15 +257,21 @@ export function ConnectModal({
   const buildConfig = (): HostConfig => {
     const normalizedKey = privateKey.replace(/\r\n?/g, '\n').trim();
     const auth: AuthMethod =
-      authType === 'password'
-        ? { type: 'password', password }
-        : keySource === 'managed' && selectedKeyId
-          ? { type: 'managedKey', keyId: selectedKeyId }
-          : {
-              type: 'privateKey',
-              privateKey: normalizedKey,
-              passphrase: passphrase || undefined,
-            };
+      authType === 'auto'
+        ? { type: 'auto', password: password || undefined }
+        : authType === 'agent'
+          ? { type: 'agent' }
+          : authType === 'keyboardInteractive'
+            ? { type: 'keyboardInteractive' }
+            : authType === 'password'
+              ? { type: 'password', password }
+              : keySource === 'managed' && selectedKeyId
+                ? { type: 'managedKey', keyId: selectedKeyId }
+                : {
+                    type: 'privateKey',
+                    privateKey: normalizedKey,
+                    passphrase: passphrase || undefined,
+                  };
 
     const tags = tagsInput
       .split(/[,，\s]+/)
@@ -177,18 +279,47 @@ export function ConnectModal({
       .filter(Boolean);
 
     const now = Date.now();
+    if (protocol === 'serial') {
+      const pName = serialPortName.trim() || 'COM1';
+      return {
+        id: editingHost?.id ?? crypto.randomUUID(),
+        name: name.trim() || `${pName} (${serialBaudRate})`,
+        protocol: 'serial',
+        osType: osType || 'serial',
+        group: group.trim() || undefined,
+        tags: tags.length > 0 ? Array.from(new Set(tags)) : undefined,
+        host: pName,
+        port: serialBaudRate,
+        username: 'serial',
+        auth: { type: 'password', password: '' },
+        serial: {
+          portName: pName,
+          baudRate: serialBaudRate,
+          dataBits: serialDataBits,
+          stopBits: serialStopBits,
+          parity: serialParity,
+        },
+        createdAt: editingHost?.createdAt ?? now,
+        updatedAt: now,
+      };
+    }
+
     return {
       id: editingHost?.id ?? crypto.randomUUID(),
-      name: name.trim() || `${username}@${host}`,
+      name:
+        name.trim() ||
+        (protocol === 'telnet' ? `telnet://${host.trim()}` : `${username}@${host}`),
+      protocol,
       group: group.trim() || undefined,
       tags: tags.length > 0 ? Array.from(new Set(tags)) : undefined,
       osType: osType || undefined,
       countryCode: countryCode || undefined,
       host: host.trim(),
-      port: Number(port) || 22,
-      username: username.trim(),
-      auth,
-      enableOsc7Hook: true,
+      port: Number(port) || (protocol === 'telnet' ? 23 : 22),
+      username: protocol === 'telnet' ? username.trim() || 'telnet' : username.trim(),
+      auth: protocol === 'telnet' ? { type: 'password', password: '' } : auth,
+      jumpHostId: protocol === 'ssh' ? jumpHostId || undefined : undefined,
+      enableOsc7Hook: protocol === 'ssh',
       createdAt: editingHost?.createdAt ?? now,
       updatedAt: now,
     };
@@ -212,14 +343,54 @@ export function ConnectModal({
   };
 
   const doSave = (connectNow: boolean) => {
-    if (!host.trim() || !username.trim()) return;
-    if (authType === 'privateKey' && keySource === 'managed' && !selectedKeyId) {
+    if (protocol === 'serial') {
+      if (!serialPortName.trim()) return;
+      onSaveHost(buildConfig(), connectNow);
+      onClose();
+      return;
+    }
+    if (!host.trim()) return;
+    if (protocol === 'ssh' && !username.trim()) return;
+    if (protocol === 'ssh' && authType === 'privateKey' && keySource === 'managed' && !selectedKeyId) {
       setKeyError('请选择一个受管密钥');
       return;
     }
-    if (authType === 'privateKey' && keySource === 'manual') autoAddManualKey();
+    if (protocol === 'ssh' && authType === 'privateKey' && keySource === 'manual') autoAddManualKey();
     onSaveHost(buildConfig(), connectNow);
     onClose();
+  };
+
+  const handleTestConnection = async () => {
+    if (protocol === 'serial') {
+      if (!serialPortName.trim()) {
+        setTestResult({ ok: false, message: '请先选择或填写串口设备' });
+        return;
+      }
+    } else if (!host.trim()) {
+      setTestResult({ ok: false, message: '请先填写主机地址 / IP' });
+      return;
+    } else if (protocol === 'ssh' && !username.trim()) {
+      setTestResult({ ok: false, message: '请先填写用户名' });
+      return;
+    }
+
+    setTestingConn(true);
+    setTestResult(null);
+    const t0 = performance.now();
+    try {
+      const cfg = resolveHostForConnect(buildConfig());
+      const sid = await appTransport.connect(cfg, { cols: 80, rows: 24 });
+      const ms = Math.max(1, Math.round(performance.now() - t0));
+      void appTransport.disconnect(sid).catch(() => {});
+      setTestResult({ ok: true, message: `连接成功 (${ms} ms)` });
+    } catch (err) {
+      setTestResult({
+        ok: false,
+        message: err instanceof Error ? err.message : String(err),
+      });
+    } finally {
+      setTestingConn(false);
+    }
   };
 
   const handleSubmit = (e: React.FormEvent) => {
@@ -240,22 +411,39 @@ export function ConnectModal({
         onSubmit={handleSubmit}
         className="flex max-h-[90vh] w-full max-w-lg flex-col rounded-xl border border-white/15 bg-[#111827] p-5 shadow-2xl"
       >
-        <div className="mb-4 flex shrink-0 items-center justify-between">
+        <div className="mb-3 flex shrink-0 items-center justify-between">
           <h2 className="flex items-center gap-2 text-sm font-semibold text-white">
             {editingHost ? (
-              <Save className="h-4 w-4 text-sky-400" />
+              <Save className="h-4 w-4 text-emerald-400" />
             ) : (
-              <Plus className="h-4 w-4 text-sky-400" />
+              <Plus className="h-4 w-4 text-emerald-400" />
             )}
             {editingHost ? '编辑主机' : '新建主机'}
           </h2>
           <button
             type="button"
             onClick={onClose}
-            className="rounded p-1 text-slate-400 hover:bg-white/10 hover:text-white"
+            className="jelly-press rounded p-1 text-slate-400 hover:bg-white/10 hover:text-white"
           >
             <X className="h-4 w-4" />
           </button>
+        </div>
+
+        {/* Motty-style Protocol Segmented Switcher */}
+        <div className="mb-3.5 shrink-0">
+          <JellySegmented<HostProtocol>
+            value={protocol}
+            onChange={(next) => {
+              setProtocol(next);
+              if (next === 'telnet' && port === '22') setPort('23');
+              if (next === 'ssh' && port === '23') setPort('22');
+            }}
+            options={[
+              { value: 'ssh', label: 'SSH' },
+              { value: 'telnet', label: 'Telnet' },
+              { value: 'serial', label: '串口 (Serial)' },
+            ]}
+          />
         </div>
 
         <div className="min-h-0 flex-1 space-y-3 overflow-y-auto pr-1 text-xs">
@@ -335,68 +523,228 @@ export function ConnectModal({
             </div>
           </div>
 
-          <div className="grid grid-cols-3 gap-2">
-            <div className="col-span-2">
-              <label className="mb-1 block text-slate-400">主机地址 / IP</label>
-              <input
-                required
-                value={host}
-                onChange={(e) => setHost(e.target.value)}
-                placeholder="192.168.1.100"
-                className="w-full rounded-lg border border-white/10 bg-white/5 px-3 py-2 text-slate-200 outline-none focus:border-sky-500"
-              />
+          {protocol === 'serial' ? (
+            <div className="space-y-3 rounded-xl border border-white/10 bg-white/[0.03] p-3">
+              <div className="grid grid-cols-5 gap-2">
+                <div className="col-span-3">
+                  <label className="mb-1 block text-slate-400">设备</label>
+                  <input
+                    required
+                    value={serialPortName}
+                    onChange={(e) => setSerialPortName(e.target.value)}
+                    placeholder="COM1 / /dev/ttyUSB0"
+                    className="w-full rounded-lg border border-white/10 bg-[#090d14] px-3 py-2 font-mono text-slate-200 outline-none focus:border-emerald-500/60"
+                  />
+                </div>
+                <div className="col-span-2">
+                  <div className="mb-1 flex items-center justify-between">
+                    <label className="text-slate-400">已发现的串口</label>
+                    {isTauriRuntime() ? (
+                      <button
+                        type="button"
+                        onClick={refreshSerialPorts}
+                        className="inline-flex items-center gap-0.5 text-[10px] text-emerald-400 hover:underline"
+                        title="重新扫描本机串口"
+                      >
+                        <RefreshCw className="h-3 w-3" /> 刷新
+                      </button>
+                    ) : hasWebSerialSupport() ? (
+                      <button
+                        type="button"
+                        onClick={() => void handleRequestWebSerial()}
+                        className="inline-flex items-center gap-0.5 text-[10px] font-medium text-emerald-400 hover:underline"
+                        title="请求浏览器串口权限并选择 COM 设备"
+                      >
+                        + 授权串口
+                      </button>
+                    ) : null}
+                  </div>
+                  <CustomSelect
+                    align="left"
+                    mono
+                    className="w-full py-2"
+                    value={availableSerialPorts.includes(serialPortName) ? serialPortName : ''}
+                    onChange={(v) => {
+                      if (v) setSerialPortName(v);
+                    }}
+                    options={
+                      !isTauriRuntime() && !hasWebSerialSupport()
+                        ? [{ value: '', label: '浏览器不支持 Web Serial' }]
+                        : availableSerialPorts.length === 0
+                          ? [
+                              {
+                                value: '',
+                                label: isTauriRuntime()
+                                  ? '未检测到串口'
+                                  : '点击上方「+ 授权串口」',
+                              },
+                            ]
+                          : [
+                              ...(!availableSerialPorts.includes(serialPortName)
+                                ? [{ value: '', label: '选择串口...' }]
+                                : []),
+                              ...availableSerialPorts.map((p) => ({ value: p, label: p })),
+                            ]
+                    }
+                  />
+                </div>
+              </div>
+
+              <div className="grid grid-cols-4 gap-2">
+                <div>
+                  <label className="mb-1 block text-slate-400">波特率</label>
+                  <CustomSelect
+                    align="left"
+                    mono
+                    className="w-full"
+                    value={String(serialBaudRate)}
+                    onChange={(v) => setSerialBaudRate(Number(v))}
+                    options={[9600, 19200, 38400, 57600, 115200, 230400, 460800, 921600].map(
+                      (b) => ({ value: String(b), label: String(b) })
+                    )}
+                  />
+                </div>
+                <div>
+                  <label className="mb-1 block text-slate-400">数据位</label>
+                  <CustomSelect
+                    align="left"
+                    mono
+                    className="w-full"
+                    value={String(serialDataBits)}
+                    onChange={(v) => setSerialDataBits(Number(v) as 5 | 6 | 7 | 8)}
+                    options={[8, 7, 6, 5].map((n) => ({
+                      value: String(n),
+                      label: `${n} bit`,
+                    }))}
+                  />
+                </div>
+                <div>
+                  <label className="mb-1 block text-slate-400">校验位</label>
+                  <CustomSelect
+                    align="left"
+                    className="w-full"
+                    value={serialParity}
+                    onChange={(v) => setSerialParity(v as 'none' | 'odd' | 'even')}
+                    options={[
+                      { value: 'none', label: '无 (N)' },
+                      { value: 'odd', label: '奇校验 (O)' },
+                      { value: 'even', label: '偶校验 (E)' },
+                    ]}
+                  />
+                </div>
+                <div>
+                  <label className="mb-1 block text-slate-400">停止位</label>
+                  <CustomSelect
+                    align="left"
+                    mono
+                    className="w-full"
+                    value={String(serialStopBits)}
+                    onChange={(v) => setSerialStopBits(Number(v) as 1 | 2)}
+                    options={[
+                      { value: '1', label: '1' },
+                      { value: '2', label: '2' },
+                    ]}
+                  />
+                </div>
+              </div>
+
+              <div className="flex items-center justify-between pt-0.5">
+                <span className="text-slate-400">流控</span>
+                <JellySegmented<'none' | 'rtscts' | 'xonxoff'>
+                  size="sm"
+                  value={serialFlowControl}
+                  onChange={setSerialFlowControl}
+                  options={[
+                    { value: 'none', label: '无' },
+                    { value: 'rtscts', label: 'RTS/CTS' },
+                    { value: 'xonxoff', label: 'XON/XOFF' },
+                  ]}
+                />
+              </div>
             </div>
+          ) : (
+            <>
+              <div className="grid grid-cols-3 gap-2">
+                <div className="col-span-2">
+                  <label className="mb-1 block text-slate-400">主机地址 / IP</label>
+                  <input
+                    required
+                    value={host}
+                    onChange={(e) => setHost(e.target.value)}
+                    placeholder="192.168.1.100"
+                    className="w-full rounded-lg border border-white/10 bg-white/5 px-3 py-2 text-slate-200 outline-none focus:border-emerald-500/60"
+                  />
+                </div>
+                <div>
+                  <label className="mb-1 block text-slate-400">端口</label>
+                  <input
+                    required
+                    value={port}
+                    onChange={(e) => setPort(e.target.value)}
+                    className="w-full rounded-lg border border-white/10 bg-white/5 px-3 py-2 text-slate-200 outline-none focus:border-emerald-500/60"
+                  />
+                </div>
+              </div>
+
+              {protocol === 'ssh' && (
+                <>
+                  <div className="grid grid-cols-2 gap-2.5">
+                    <div>
+                      <label className="mb-1 block text-slate-400">用户名</label>
+                      <input
+                        required
+                        value={username}
+                        onChange={(e) => setUsername(e.target.value)}
+                        className="w-full rounded-lg border border-white/10 bg-white/5 px-3 py-2 text-slate-200 outline-none focus:border-emerald-500/60"
+                      />
+                    </div>
+                    <div>
+                      <label className="mb-1 block text-slate-400">认证方式</label>
+                      <CustomSelect
+                        align="left"
+                        className="w-full py-2"
+                        value={authType}
+                        onChange={(v) =>
+                          setAuthType(
+                            v as
+                              | 'auto'
+                              | 'password'
+                              | 'privateKey'
+                              | 'agent'
+                              | 'keyboardInteractive'
+                          )
+                        }
+                        options={[
+                          { value: 'auto', label: '自动' },
+                          { value: 'password', label: '密码' },
+                          { value: 'privateKey', label: '私钥' },
+                          { value: 'agent', label: 'SSH Agent' },
+                          { value: 'keyboardInteractive', label: '交互式 / 2FA' },
+                        ]}
+                      />
+                    </div>
+                  </div>
+
+                  {authType === 'agent' && (
+                    <div className="rounded-lg border border-white/10 bg-white/[0.03] px-3 py-2 text-[11px] text-slate-400">
+                      桌面端自动连接 Windows OpenSSH Agent / Pageant 或 macOS/Linux SSH_AUTH_SOCK。
+                    </div>
+                  )}
+                  {authType === 'keyboardInteractive' && (
+                    <div className="rounded-lg border border-white/10 bg-white/[0.03] px-3 py-2 text-[11px] text-slate-400">
+                      连接时将弹出交互式验证框，支持堡垒机动态口令、Google Authenticator 等 2FA 认证（Win / Android / Web 全端可用）。
+                    </div>
+                  )}
+                </>
+              )}
+            </>
+          )}
+
+          {protocol === 'ssh' && (authType === 'password' || authType === 'auto') ? (
             <div>
-              <label className="mb-1 block text-slate-400">端口</label>
-              <input
-                required
-                value={port}
-                onChange={(e) => setPort(e.target.value)}
-                className="w-full rounded-lg border border-white/10 bg-white/5 px-3 py-2 text-slate-200 outline-none focus:border-sky-500"
-              />
-            </div>
-          </div>
-
-          <div>
-            <label className="mb-1 block text-slate-400">用户名</label>
-            <input
-              required
-              value={username}
-              onChange={(e) => setUsername(e.target.value)}
-              className="w-full rounded-lg border border-white/10 bg-white/5 px-3 py-2 text-slate-200 outline-none focus:border-sky-500"
-            />
-          </div>
-
-          <div className="flex gap-2 pt-1">
-            <button
-              type="button"
-              onClick={() => setAuthType('password')}
-              className={`flex flex-1 items-center justify-center gap-1.5 rounded-lg border py-1.5 transition ${
-                authType === 'password'
-                  ? 'border-sky-500/50 bg-sky-500/15 text-sky-300'
-                  : 'border-white/10 bg-white/5 text-slate-400'
-              }`}
-            >
-              <Lock className="h-3.5 w-3.5" />
-              密码认证
-            </button>
-            <button
-              type="button"
-              onClick={() => setAuthType('privateKey')}
-              className={`flex flex-1 items-center justify-center gap-1.5 rounded-lg border py-1.5 transition ${
-                authType === 'privateKey'
-                  ? 'border-sky-500/50 bg-sky-500/15 text-sky-300'
-                  : 'border-white/10 bg-white/5 text-slate-400'
-              }`}
-            >
-              <KeyRound className="h-3.5 w-3.5" />
-              私钥认证
-            </button>
-          </div>
-
-          {authType === 'password' ? (
-            <div>
-              <label className="mb-1 block text-slate-400">密码</label>
+              <label className="mb-1 block text-slate-400">
+                {authType === 'auto' ? '备用密码 (可选，Agent/默认密钥失败时使用)' : '密码'}
+              </label>
               <input
                 type="password"
                 value={password}
@@ -405,7 +753,7 @@ export function ConnectModal({
                 className="w-full rounded-lg border border-white/10 bg-white/5 px-3 py-2 text-slate-200 outline-none focus:border-sky-500"
               />
             </div>
-          ) : (
+          ) : protocol === 'ssh' && authType === 'privateKey' ? (
             <div className="space-y-2">
               <div className="flex gap-2">
                 <button
@@ -546,32 +894,77 @@ export function ConnectModal({
                 </div>
               )}
             </div>
+          ) : null}
+
+          {protocol === 'ssh' && allHosts.filter((h) => h.id !== editingHost?.id && (!h.protocol || h.protocol === 'ssh')).length > 0 && (
+            <div>
+              <label className="mb-1 block text-slate-400">跳板机路由 (Jump Host，可选)</label>
+              <CustomSelect
+                align="left"
+                className="w-full py-2"
+                value={jumpHostId}
+                onChange={setJumpHostId}
+                options={[
+                  { value: '', label: '直连（不使用跳板机）' },
+                  ...allHosts
+                    .filter((h) => h.id !== editingHost?.id && (!h.protocol || h.protocol === 'ssh'))
+                    .map((h) => ({
+                      value: h.id,
+                      label: `${h.name} (${h.username}@${h.host}:${h.port})`,
+                    })),
+                ]}
+              />
+            </div>
           )}
         </div>
 
-        <div className="mt-5 flex shrink-0 justify-end gap-2">
+        {testResult && (
+          <div
+            className={`mt-3 shrink-0 rounded-lg border px-3 py-2 text-[11.5px] ${
+              testResult.ok
+                ? 'border-emerald-500/35 bg-emerald-500/12 text-emerald-300'
+                : 'border-rose-500/35 bg-rose-500/12 text-rose-300'
+            }`}
+          >
+            {testResult.message}
+          </div>
+        )}
+
+        <div className="mt-4 flex shrink-0 items-center justify-between gap-2">
           <button
             type="button"
-            onClick={onClose}
-            className="rounded-lg border border-white/10 px-4 py-2 text-xs text-slate-300 hover:bg-white/5"
+            disabled={testingConn}
+            onClick={() => void handleTestConnection()}
+            className="jelly-press inline-flex items-center gap-1.5 rounded-lg border border-white/15 bg-white/5 px-3.5 py-2 text-xs font-medium text-slate-200 transition hover:bg-white/10 disabled:opacity-50"
           >
-            取消
+            <RefreshCw className={`h-3.5 w-3.5 ${testingConn ? 'animate-spin text-emerald-400' : 'text-emerald-400'}`} />
+            <span>{testingConn ? '测试中...' : '测试连接'}</span>
           </button>
-          {!editingHost && (
+
+          <div className="flex items-center gap-2">
             <button
               type="button"
-              onClick={() => doSave(false)}
-              className="rounded-lg border border-sky-500/40 bg-sky-500/15 px-4 py-2 text-xs font-medium text-sky-300 transition hover:bg-sky-500/25"
+              onClick={onClose}
+              className="jelly-press rounded-lg border border-white/10 px-4 py-2 text-xs text-slate-300 hover:bg-white/5"
             >
-              仅保存
+              取消
             </button>
-          )}
-          <button
-            type="submit"
-            className="rounded-lg bg-sky-500 px-4 py-2 text-xs font-medium text-white transition hover:bg-sky-400"
-          >
-            {editingHost ? '保存修改' : '保存并连接'}
-          </button>
+            {!editingHost && (
+              <button
+                type="button"
+                onClick={() => doSave(false)}
+                className="jelly-press rounded-lg border border-white/15 bg-white/5 px-4 py-2 text-xs font-medium text-slate-200 transition hover:bg-white/10"
+              >
+                仅保存
+              </button>
+            )}
+            <button
+              type="submit"
+              className="jelly-press rounded-lg bg-emerald-500 px-4 py-2 text-xs font-medium text-white shadow-sm transition hover:bg-emerald-400"
+            >
+              {editingHost ? '保存修改' : '保存并连接'}
+            </button>
+          </div>
         </div>
       </form>
 

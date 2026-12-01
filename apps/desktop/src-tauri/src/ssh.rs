@@ -1,19 +1,23 @@
 use crate::metrics::{MetricsTracker, SystemMetrics, METRICS_PROBE_CMD};
 use base64::{engine::general_purpose::STANDARD as B64, Engine as _};
-use russh::client::{self, AuthResult, Config, Handle};
-use russh::keys::{decode_secret_key, PrivateKeyWithHashAlg, PublicKeyOrCertificate};
+use russh::client::{self, AuthResult, Config, Handle, KeyboardInteractiveAuthResponse};
+use russh::keys::{decode_secret_key, HashAlg, PrivateKeyWithHashAlg, PublicKeyOrCertificate};
 use russh::ChannelMsg;
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
+use std::path::PathBuf;
 use std::sync::Arc;
-use std::time::Duration;
-use tauri::{AppHandle, Emitter, State};
-use tokio::sync::{mpsc, Mutex, RwLock};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use tauri::{AppHandle, Emitter, Manager, State};
+use tokio::sync::{mpsc, oneshot, Mutex, RwLock};
 use uuid::Uuid;
 
 #[derive(Debug, Deserialize)]
 #[serde(tag = "type", rename_all = "camelCase")]
 pub enum AuthMethodInput {
+    Auto {
+        password: Option<String>,
+    },
     Password {
         password: String,
     },
@@ -23,6 +27,25 @@ pub enum AuthMethodInput {
         passphrase: Option<String>,
     },
     Agent,
+    KeyboardInteractive,
+}
+
+#[derive(Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct AuthPromptItemPayload {
+    prompt: String,
+    echo: bool,
+}
+
+#[derive(Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct AuthPromptPayload {
+    request_id: String,
+    host: String,
+    username: String,
+    name: String,
+    instructions: String,
+    prompts: Vec<AuthPromptItemPayload>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -32,6 +55,28 @@ pub struct ConnectConfigInput {
     pub port: u16,
     pub username: String,
     pub auth: AuthMethodInput,
+    pub jump_host: Option<Box<ConnectConfigInput>>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct KnownHostEntry {
+    pub host_key: String,
+    pub key_type: String,
+    pub fingerprint: String,
+    pub trusted_at: u64,
+}
+
+#[derive(Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct HostKeyVerifyPayload {
+    request_id: String,
+    host: String,
+    port: u16,
+    key_type: String,
+    fingerprint: String,
+    changed: bool,
+    previous_fingerprint: Option<String>,
 }
 
 #[derive(Debug, Serialize)]
@@ -64,30 +109,208 @@ enum PtyCmd {
     Close,
 }
 
-struct ClientHandler;
+struct KnownHostStore {
+    entries: RwLock<Option<HashMap<String, KnownHostEntry>>>,
+    pending: Mutex<HashMap<String, oneshot::Sender<String>>>,
+}
+
+impl Default for KnownHostStore {
+    fn default() -> Self {
+        Self {
+            entries: RwLock::new(None),
+            pending: Mutex::new(HashMap::new()),
+        }
+    }
+}
+
+impl KnownHostStore {
+    fn storage_path(app: &AppHandle) -> Option<PathBuf> {
+        app.path()
+            .app_data_dir()
+            .ok()
+            .map(|dir| dir.join("known_hosts.json"))
+    }
+
+    async fn ensure_loaded(&self, app: &AppHandle) {
+        if self.entries.read().await.is_some() {
+            return;
+        }
+        let mut map = HashMap::new();
+        if let Some(path) = Self::storage_path(app) {
+            if let Ok(raw) = std::fs::read_to_string(&path) {
+                if let Ok(list) = serde_json::from_str::<Vec<KnownHostEntry>>(&raw) {
+                    for item in list {
+                        map.insert(item.host_key.clone(), item);
+                    }
+                }
+            }
+        }
+        *self.entries.write().await = Some(map);
+    }
+
+    async fn save_to_disk(&self, app: &AppHandle) {
+        let Some(path) = Self::storage_path(app) else {
+            return;
+        };
+        if let Some(parent) = path.parent() {
+            let _ = std::fs::create_dir_all(parent);
+        }
+        let guard = self.entries.read().await;
+        if let Some(map) = guard.as_ref() {
+            let list: Vec<&KnownHostEntry> = map.values().collect();
+            if let Ok(json) = serde_json::to_string_pretty(&list) {
+                let _ = std::fs::write(&path, json);
+            }
+        }
+    }
+
+    async fn verify_or_prompt(
+        &self,
+        app: &AppHandle,
+        host: &str,
+        port: u16,
+        key_type: String,
+        fingerprint: String,
+    ) -> bool {
+        self.ensure_loaded(app).await;
+        let host_key = format!("{host}:{port}");
+        let previous = {
+            let guard = self.entries.read().await;
+            guard.as_ref().and_then(|m| m.get(&host_key).cloned())
+        };
+
+        if let Some(ref existing) = previous {
+            if existing.fingerprint == fingerprint {
+                return true;
+            }
+        }
+
+        let request_id = Uuid::new_v4().to_string();
+        let (tx, rx) = oneshot::channel::<String>();
+        self.pending.lock().await.insert(request_id.clone(), tx);
+
+        let _ = app.emit(
+            "ssh-host-key-verify",
+            HostKeyVerifyPayload {
+                request_id: request_id.clone(),
+                host: host.to_string(),
+                port,
+                key_type: key_type.clone(),
+                fingerprint: fingerprint.clone(),
+                changed: previous.is_some(),
+                previous_fingerprint: previous.map(|p| p.fingerprint),
+            },
+        );
+
+        let decision = match tokio::time::timeout(Duration::from_secs(120), rx).await {
+            Ok(Ok(d)) => d,
+            _ => {
+                self.pending.lock().await.remove(&request_id);
+                "reject".to_string()
+            }
+        };
+
+        if decision == "save" {
+            let now = SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .map(|d| d.as_secs())
+                .unwrap_or(0);
+            {
+                let mut guard = self.entries.write().await;
+                if let Some(map) = guard.as_mut() {
+                    map.insert(
+                        host_key.clone(),
+                        KnownHostEntry {
+                            host_key,
+                            key_type,
+                            fingerprint,
+                            trusted_at: now,
+                        },
+                    );
+                }
+            }
+            self.save_to_disk(app).await;
+            return true;
+        }
+
+        decision == "once"
+    }
+}
+
+struct ClientHandler {
+    app: AppHandle,
+    host: String,
+    port: u16,
+    known_hosts: Arc<KnownHostStore>,
+    reverse_targets: Arc<RwLock<HashMap<u32, String>>>,
+}
 
 impl client::Handler for ClientHandler {
     type Error = russh::Error;
 
     fn check_server_key(
         &mut self,
-        _server_public_key: &PublicKeyOrCertificate,
+        server_public_key: &PublicKeyOrCertificate,
     ) -> impl std::future::Future<Output = Result<bool, Self::Error>> + Send {
-        // TODO(Phase 2): Prompt & persist known_hosts fingerprints
-        async { Ok(true) }
+        let pub_key = server_public_key.public_key();
+        let key_type = pub_key.algorithm().as_str().to_string();
+        let fingerprint = pub_key.fingerprint(HashAlg::Sha256).to_string();
+        let app = self.app.clone();
+        let host = self.host.clone();
+        let port = self.port;
+        let known_hosts = self.known_hosts.clone();
+        async move {
+            Ok(known_hosts
+                .verify_or_prompt(&app, &host, port, key_type, fingerprint)
+                .await)
+        }
+    }
+
+    fn server_channel_open_forwarded_tcpip(
+        &mut self,
+        channel: russh::Channel<russh::client::Msg>,
+        _connected_address: &str,
+        connected_port: u32,
+        _originator_address: &str,
+        _originator_port: u32,
+        reply: russh::client::ChannelOpenHandle,
+        _session: &mut russh::client::Session,
+    ) -> impl std::future::Future<Output = Result<(), Self::Error>> + Send {
+        let targets = self.reverse_targets.clone();
+        async move {
+            reply.accept().await;
+            let local_target = {
+                let guard = targets.read().await;
+                guard.get(&connected_port).cloned()
+            };
+            if let Some(target_addr) = local_target {
+                tokio::spawn(async move {
+                    if let Ok(mut tcp) = tokio::net::TcpStream::connect(&target_addr).await {
+                        let mut ssh_stream = channel.into_stream();
+                        let _ = tokio::io::copy_bidirectional(&mut ssh_stream, &mut tcp).await;
+                    }
+                });
+            }
+            Ok(())
+        }
     }
 }
 
 pub struct SshSession {
     handle: Arc<Mutex<Handle<ClientHandler>>>,
+    _jump_handle: Option<Arc<Mutex<Handle<ClientHandler>>>>,
     pty_tx: mpsc::UnboundedSender<PtyCmd>,
     metrics_tracker: Mutex<MetricsTracker>,
     sftp: Mutex<Option<Arc<russh_sftp::client::SftpSession>>>,
+    reverse_targets: Arc<RwLock<HashMap<u32, String>>>,
+    local_forwards: Mutex<HashMap<u16, tokio::task::JoinHandle<()>>>,
 }
 
 #[derive(Default)]
 pub struct SshManager {
     sessions: RwLock<HashMap<String, Arc<SshSession>>>,
+    known_hosts: Arc<KnownHostStore>,
+    pending_auth_prompts: Arc<Mutex<HashMap<String, oneshot::Sender<Option<Vec<String>>>>>>,
 }
 
 impl SshManager {
@@ -129,6 +352,335 @@ impl SshSession {
     }
 }
 
+async fn try_auth_agent(
+    handle: &mut Handle<ClientHandler>,
+    username: &str,
+) -> Result<bool, String> {
+    #[cfg(any(target_os = "android", target_os = "ios"))]
+    {
+        let _ = (handle, username);
+        return Err("SSH Agent 仅在桌面端（Windows / macOS / Linux）可用".to_string());
+    }
+
+    #[cfg(not(any(target_os = "android", target_os = "ios")))]
+    {
+        use russh::keys::agent::client::AgentClient;
+
+        let best_hash = handle
+            .best_supported_rsa_hash()
+            .await
+            .map_err(|e| format!("Key hash negotiation error: {e}"))?
+            .flatten();
+
+        #[cfg(target_os = "windows")]
+        {
+            // 1. Windows OpenSSH Authentication Agent (Named Pipe)
+            if let Ok(mut agent) =
+                AgentClient::connect_named_pipe(r"\\.\pipe\openssh-ssh-agent").await
+            {
+                if let Ok(identities) = agent.request_identities().await {
+                    for key in identities {
+                        if let Ok(AuthResult::Success) = handle
+                            .authenticate_publickey_with(
+                                username,
+                                key.public_key().into_owned(),
+                                best_hash,
+                                &mut agent,
+                            )
+                            .await
+                        {
+                            return Ok(true);
+                        }
+                    }
+                }
+            }
+            // 2. Fallback: PuTTY Pageant
+            if let Ok(mut agent) = AgentClient::connect_pageant().await {
+                if let Ok(identities) = agent.request_identities().await {
+                    for key in identities {
+                        if let Ok(AuthResult::Success) = handle
+                            .authenticate_publickey_with(
+                                username,
+                                key.public_key().into_owned(),
+                                best_hash,
+                                &mut agent,
+                            )
+                            .await
+                        {
+                            return Ok(true);
+                        }
+                    }
+                }
+            }
+            return Ok(false);
+        }
+
+        #[cfg(not(target_os = "windows"))]
+        {
+            if let Ok(mut agent) = AgentClient::connect_env().await {
+                if let Ok(identities) = agent.request_identities().await {
+                    for key in identities {
+                        if let Ok(AuthResult::Success) = handle
+                            .authenticate_publickey_with(
+                                username,
+                                key.public_key().into_owned(),
+                                best_hash,
+                                &mut agent,
+                            )
+                            .await
+                        {
+                            return Ok(true);
+                        }
+                    }
+                }
+            }
+            return Ok(false);
+        }
+    }
+}
+
+async fn try_auth_local_default_keys(
+    handle: &mut Handle<ClientHandler>,
+    username: &str,
+) -> bool {
+    #[cfg(any(target_os = "android", target_os = "ios"))]
+    {
+        let _ = (handle, username);
+        return false;
+    }
+
+    #[cfg(not(any(target_os = "android", target_os = "ios")))]
+    {
+        let Ok(home) = std::env::var("USERPROFILE").or_else(|_| std::env::var("HOME")) else {
+            return false;
+        };
+        let ssh_dir = PathBuf::from(home).join(".ssh");
+        let best_hash = handle
+            .best_supported_rsa_hash()
+            .await
+            .ok()
+            .flatten()
+            .flatten();
+        for fname in ["id_ed25519", "id_ecdsa", "id_rsa"] {
+            let p = ssh_dir.join(fname);
+            if let Ok(raw) = std::fs::read_to_string(&p) {
+                if let Ok(key_pair) = decode_secret_key(&raw, None) {
+                    if let Ok(AuthResult::Success) = handle
+                        .authenticate_publickey(
+                            username.to_string(),
+                            PrivateKeyWithHashAlg::new(Arc::new(key_pair), best_hash),
+                        )
+                        .await
+                    {
+                        return true;
+                    }
+                }
+            }
+        }
+        false
+    }
+}
+
+async fn try_auth_keyboard_interactive(
+    app: &AppHandle,
+    pending_prompts: &Arc<Mutex<HashMap<String, oneshot::Sender<Option<Vec<String>>>>>>,
+    handle: &mut Handle<ClientHandler>,
+    host: &str,
+    username: &str,
+) -> Result<bool, String> {
+    let mut resp = handle
+        .authenticate_keyboard_interactive_start(username.to_string(), None)
+        .await
+        .map_err(|e| format!("Keyboard-interactive auth error: {e}"))?;
+
+    loop {
+        match resp {
+            KeyboardInteractiveAuthResponse::Success => return Ok(true),
+            KeyboardInteractiveAuthResponse::Failure { .. } => return Ok(false),
+            KeyboardInteractiveAuthResponse::InfoRequest {
+                name,
+                instructions,
+                prompts,
+            } => {
+                if prompts.is_empty() {
+                    resp = handle
+                        .authenticate_keyboard_interactive_respond(vec![])
+                        .await
+                        .map_err(|e| format!("Keyboard-interactive respond error: {e}"))?;
+                    continue;
+                }
+                let request_id = Uuid::new_v4().to_string();
+                let (tx, rx) = oneshot::channel::<Option<Vec<String>>>();
+                pending_prompts.lock().await.insert(request_id.clone(), tx);
+
+                let _ = app.emit(
+                    "ssh-auth-prompt",
+                    AuthPromptPayload {
+                        request_id: request_id.clone(),
+                        host: host.to_string(),
+                        username: username.to_string(),
+                        name,
+                        instructions,
+                        prompts: prompts
+                            .into_iter()
+                            .map(|p| AuthPromptItemPayload {
+                                prompt: p.prompt,
+                                echo: p.echo,
+                            })
+                            .collect(),
+                    },
+                );
+
+                let answers_opt = match tokio::time::timeout(Duration::from_secs(120), rx).await {
+                    Ok(Ok(ans)) => ans,
+                    _ => {
+                        pending_prompts.lock().await.remove(&request_id);
+                        return Err("交互式认证已超时或取消".to_string());
+                    }
+                };
+                let Some(answers) = answers_opt else {
+                    return Err("已取消交互式认证".to_string());
+                };
+                resp = handle
+                    .authenticate_keyboard_interactive_respond(answers)
+                    .await
+                    .map_err(|e| format!("Keyboard-interactive respond error: {e}"))?;
+            }
+        }
+    }
+}
+
+async fn authenticate_handle(
+    app: &AppHandle,
+    pending_prompts: &Arc<Mutex<HashMap<String, oneshot::Sender<Option<Vec<String>>>>>>,
+    handle: &mut Handle<ClientHandler>,
+    host: &str,
+    username: &str,
+    auth: AuthMethodInput,
+) -> Result<(), String> {
+    match auth {
+        AuthMethodInput::Auto { password } => {
+            if matches!(try_auth_agent(handle, username).await, Ok(true)) {
+                return Ok(());
+            }
+            if try_auth_local_default_keys(handle, username).await {
+                return Ok(());
+            }
+            if let Some(pw) = password {
+                if !pw.is_empty() {
+                    if let Ok(res) = handle.authenticate_password(username.to_string(), pw).await {
+                        match res {
+                            AuthResult::Success => return Ok(()),
+                            AuthResult::Failure {
+                                partial_success: true,
+                                ..
+                            } => {
+                                if try_auth_keyboard_interactive(
+                                    app,
+                                    pending_prompts,
+                                    handle,
+                                    host,
+                                    username,
+                                )
+                                .await?
+                                {
+                                    return Ok(());
+                                }
+                            }
+                            _ => {}
+                        }
+                    }
+                }
+            }
+            if try_auth_keyboard_interactive(app, pending_prompts, handle, host, username).await? {
+                return Ok(());
+            }
+            Err("自动认证失败（Agent / 本地默认密钥 / 密码 / 交互式认证均未通过）".to_string())
+        }
+        AuthMethodInput::Password { password } => {
+            let res = handle
+                .authenticate_password(username.to_string(), password)
+                .await
+                .map_err(|e| format!("Password auth error: {e}"))?;
+            match res {
+                AuthResult::Success => Ok(()),
+                AuthResult::Failure {
+                    partial_success: true,
+                    ..
+                } => {
+                    if try_auth_keyboard_interactive(app, pending_prompts, handle, host, username)
+                        .await?
+                    {
+                        Ok(())
+                    } else {
+                        Err("二次验证（2FA）失败".to_string())
+                    }
+                }
+                _ => {
+                    // Fallback to keyboard-interactive for PAM-only servers
+                    if try_auth_keyboard_interactive(app, pending_prompts, handle, host, username)
+                        .await
+                        .unwrap_or(false)
+                    {
+                        Ok(())
+                    } else {
+                        Err("Authentication failed".to_string())
+                    }
+                }
+            }
+        }
+        AuthMethodInput::PrivateKey {
+            private_key,
+            passphrase,
+        } => {
+            let key_pair = decode_secret_key(&private_key, passphrase.as_deref())
+                .map_err(|e| format!("Invalid private key: {e}"))?;
+            let best_hash = handle
+                .best_supported_rsa_hash()
+                .await
+                .map_err(|e| format!("Key hash negotiation error: {e}"))?
+                .flatten();
+            let res = handle
+                .authenticate_publickey(
+                    username.to_string(),
+                    PrivateKeyWithHashAlg::new(Arc::new(key_pair), best_hash),
+                )
+                .await
+                .map_err(|e| format!("Public key auth error: {e}"))?;
+            match res {
+                AuthResult::Success => Ok(()),
+                AuthResult::Failure {
+                    partial_success: true,
+                    ..
+                } => {
+                    if try_auth_keyboard_interactive(app, pending_prompts, handle, host, username)
+                        .await?
+                    {
+                        Ok(())
+                    } else {
+                        Err("私钥通过但二次验证（2FA）失败".to_string())
+                    }
+                }
+                _ => Err("Authentication failed".to_string()),
+            }
+        }
+        AuthMethodInput::Agent => {
+            if try_auth_agent(handle, username).await? {
+                Ok(())
+            } else {
+                Err("SSH Agent 认证失败（请确认本机 OpenSSH Agent / Pageant 已启动并加载了对应密钥）".to_string())
+            }
+        }
+        AuthMethodInput::KeyboardInteractive => {
+            if try_auth_keyboard_interactive(app, pending_prompts, handle, host, username).await? {
+                Ok(())
+            } else {
+                Err("交互式认证失败".to_string())
+            }
+        }
+    }
+}
+
 #[tauri::command]
 pub async fn ssh_connect(
     app: AppHandle,
@@ -146,47 +698,83 @@ pub async fn ssh_connect(
         ..Default::default()
     });
 
-    let addr = format!("{}:{}", config.host, config.port);
-    let mut handle = tokio::time::timeout(
-        Duration::from_secs(15),
-        client::connect(russh_cfg, addr, ClientHandler),
-    )
-    .await
-    .map_err(|_| "SSH connection timed out".to_string())?
-    .map_err(|e| format!("SSH connect failed: {e}"))?;
-
-    let auth_res = match config.auth {
-        AuthMethodInput::Password { password } => handle
-            .authenticate_password(config.username.clone(), password)
-            .await
-            .map_err(|e| format!("Password auth error: {e}"))?,
-        AuthMethodInput::PrivateKey {
-            private_key,
-            passphrase,
-        } => {
-            let key_pair = decode_secret_key(&private_key, passphrase.as_deref())
-                .map_err(|e| format!("Invalid private key: {e}"))?;
-            let best_hash = handle
-                .best_supported_rsa_hash()
-                .await
-                .map_err(|e| format!("Key hash negotiation error: {e}"))?
-                .flatten();
-            handle
-                .authenticate_publickey(
-                    config.username.clone(),
-                    PrivateKeyWithHashAlg::new(Arc::new(key_pair), best_hash),
-                )
-                .await
-                .map_err(|e| format!("Public key auth error: {e}"))?
-        }
-        AuthMethodInput::Agent => {
-            return Err("SSH Agent auth is not implemented yet".to_string());
-        }
+    let reverse_targets = Arc::new(RwLock::new(HashMap::new()));
+    let target_handler = ClientHandler {
+        app: app.clone(),
+        host: config.host.clone(),
+        port: config.port,
+        known_hosts: state.known_hosts.clone(),
+        reverse_targets: reverse_targets.clone(),
     };
 
-    if !matches!(auth_res, AuthResult::Success) {
-        return Err("Authentication failed".to_string());
-    }
+    let (mut handle, jump_handle_opt) = if let Some(jump) = config.jump_host {
+        let jump_addr = format!("{}:{}", jump.host, jump.port);
+        let jump_handler = ClientHandler {
+            app: app.clone(),
+            host: jump.host.clone(),
+            port: jump.port,
+            known_hosts: state.known_hosts.clone(),
+            reverse_targets: Arc::new(RwLock::new(HashMap::new())),
+        };
+        let mut jump_handle = tokio::time::timeout(
+            Duration::from_secs(130),
+            client::connect(russh_cfg.clone(), jump_addr, jump_handler),
+        )
+        .await
+        .map_err(|_| "Jump host SSH connection timed out".to_string())?
+        .map_err(|e| format!("Jump host connect failed: {e}"))?;
+
+        authenticate_handle(
+            &app,
+            &state.pending_auth_prompts,
+            &mut jump_handle,
+            &jump.host,
+            &jump.username,
+            jump.auth,
+        )
+        .await
+        .map_err(|e| format!("Jump host auth failed: {e}"))?;
+
+        let tunnel_channel = jump_handle
+            .channel_open_direct_tcpip(
+                config.host.clone(),
+                config.port as u32,
+                "127.0.0.1",
+                0,
+            )
+            .await
+            .map_err(|e| format!("Jump host tunnel channel failed: {e}"))?;
+
+        let target_handle = tokio::time::timeout(
+            Duration::from_secs(130),
+            client::connect_stream(russh_cfg, tunnel_channel.into_stream(), target_handler),
+        )
+        .await
+        .map_err(|_| "Target SSH connection via jump host timed out".to_string())?
+        .map_err(|e| format!("Target SSH connect via jump host failed: {e}"))?;
+
+        (target_handle, Some(Arc::new(Mutex::new(jump_handle))))
+    } else {
+        let addr = format!("{}:{}", config.host, config.port);
+        let target_handle = tokio::time::timeout(
+            Duration::from_secs(130),
+            client::connect(russh_cfg, addr, target_handler),
+        )
+        .await
+        .map_err(|_| "SSH connection timed out".to_string())?
+        .map_err(|e| format!("SSH connect failed: {e}"))?;
+        (target_handle, None)
+    };
+
+    authenticate_handle(
+        &app,
+        &state.pending_auth_prompts,
+        &mut handle,
+        &config.host,
+        &config.username,
+        config.auth,
+    )
+    .await?;
 
     let mut channel = handle
         .channel_open_session()
@@ -216,9 +804,12 @@ pub async fn ssh_connect(
 
     let session = Arc::new(SshSession {
         handle: handle_arc,
+        _jump_handle: jump_handle_opt,
         pty_tx,
         metrics_tracker: Mutex::new(MetricsTracker::default()),
         sftp: Mutex::new(None),
+        reverse_targets,
+        local_forwards: Mutex::new(HashMap::new()),
     });
 
     state
@@ -421,4 +1012,161 @@ pub async fn ssh_fetch_metrics(
     let res = run_exec_internal(&session, METRICS_PROBE_CMD, 5_000).await?;
     let mut tracker = session.metrics_tracker.lock().await;
     Ok(tracker.parse(&res.stdout))
+}
+
+#[tauri::command]
+pub async fn ssh_start_reverse_forward(
+    state: State<'_, SshManager>,
+    session_id: String,
+    remote_port: u32,
+    local_host: String,
+    local_port: u16,
+) -> Result<(), String> {
+    let session = state.get_session(&session_id).await?;
+    let target = format!("{local_host}:{local_port}");
+    session
+        .reverse_targets
+        .write()
+        .await
+        .insert(remote_port, target);
+
+    let handle = session.handle.lock().await;
+    handle
+        .tcpip_forward("127.0.0.1", remote_port)
+        .await
+        .map_err(|e| format!("SSH reverse tunnel (-R {remote_port}) failed: {e}"))?;
+    Ok(())
+}
+
+#[tauri::command]
+pub async fn ssh_stop_reverse_forward(
+    state: State<'_, SshManager>,
+    session_id: String,
+    remote_port: u32,
+) -> Result<(), String> {
+    let session = state.get_session(&session_id).await?;
+    session.reverse_targets.write().await.remove(&remote_port);
+    let handle = session.handle.lock().await;
+    handle
+        .cancel_tcpip_forward("127.0.0.1", remote_port)
+        .await
+        .map_err(|e| format!("Failed to cancel reverse tunnel: {e}"))?;
+    Ok(())
+}
+
+#[tauri::command]
+pub async fn ssh_start_local_forward(
+    state: State<'_, SshManager>,
+    session_id: String,
+    local_port: u16,
+    remote_host: String,
+    remote_port: u32,
+) -> Result<(), String> {
+    let session = state.get_session(&session_id).await?;
+    let listener = tokio::net::TcpListener::bind(("127.0.0.1", local_port))
+        .await
+        .map_err(|e| format!("Failed to bind local port 127.0.0.1:{local_port}: {e}"))?;
+
+    let handle_arc = session.handle.clone();
+    let task = tokio::spawn(async move {
+        loop {
+            let Ok((mut tcp, peer)) = listener.accept().await else {
+                break;
+            };
+            let h = handle_arc.clone();
+            let r_host = remote_host.clone();
+            tokio::spawn(async move {
+                let channel_res = {
+                    let guard = h.lock().await;
+                    guard
+                        .channel_open_direct_tcpip(
+                            r_host,
+                            remote_port,
+                            peer.ip().to_string(),
+                            peer.port() as u32,
+                        )
+                        .await
+                };
+                if let Ok(channel) = channel_res {
+                    let mut ssh_stream = channel.into_stream();
+                    let _ = tokio::io::copy_bidirectional(&mut tcp, &mut ssh_stream).await;
+                }
+            });
+        }
+    });
+
+    let mut map = session.local_forwards.lock().await;
+    if let Some(old) = map.insert(local_port, task) {
+        old.abort();
+    }
+    Ok(())
+}
+
+#[tauri::command]
+pub async fn ssh_stop_local_forward(
+    state: State<'_, SshManager>,
+    session_id: String,
+    local_port: u16,
+) -> Result<(), String> {
+    let session = state.get_session(&session_id).await?;
+    if let Some(task) = session.local_forwards.lock().await.remove(&local_port) {
+        task.abort();
+    }
+    Ok(())
+}
+
+#[tauri::command]
+pub async fn ssh_respond_auth_prompt(
+    state: State<'_, SshManager>,
+    request_id: String,
+    answers: Option<Vec<String>>,
+) -> Result<(), String> {
+    if let Some(tx) = state.pending_auth_prompts.lock().await.remove(&request_id) {
+        let _ = tx.send(answers);
+    }
+    Ok(())
+}
+
+#[tauri::command]
+pub async fn ssh_respond_host_key(
+    state: State<'_, SshManager>,
+    request_id: String,
+    decision: String,
+) -> Result<(), String> {
+    if let Some(tx) = state.known_hosts.pending.lock().await.remove(&request_id) {
+        let _ = tx.send(decision);
+    }
+    Ok(())
+}
+
+#[tauri::command]
+pub async fn ssh_list_known_hosts(
+    app: AppHandle,
+    state: State<'_, SshManager>,
+) -> Result<Vec<KnownHostEntry>, String> {
+    state.known_hosts.ensure_loaded(&app).await;
+    let guard = state.known_hosts.entries.read().await;
+    let mut list: Vec<KnownHostEntry> = guard
+        .as_ref()
+        .map(|m| m.values().cloned().collect())
+        .unwrap_or_default();
+    list.sort_by(|a, b| b.trusted_at.cmp(&a.trusted_at));
+    Ok(list)
+}
+
+#[tauri::command]
+pub async fn ssh_remove_known_host(
+    app: AppHandle,
+    state: State<'_, SshManager>,
+    host_key: String,
+) -> Result<(), String> {
+    state.known_hosts.ensure_loaded(&app).await;
+    {
+        let mut guard = state.known_hosts.entries.write().await;
+        if let Some(map) = guard.as_mut() {
+            map.remove(&host_key);
+        }
+    }
+    state.known_hosts.save_to_disk(&app).await;
+    Ok(())
 }

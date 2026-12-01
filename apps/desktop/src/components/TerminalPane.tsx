@@ -9,6 +9,12 @@ import type { ConnectionStatus, ISshTransport, PtySize } from '@issh/core';
 import { isTauriRuntime } from '../transport/runtime';
 import { TerminalSemanticHighlighter } from '../utils/terminalHighlighter';
 import { createMultilineWebLinkProvider } from '../utils/terminalLinks';
+import {
+  APP_PREFS_CHANGED_EVENT,
+  readAppPreferences,
+  type AppPreferences,
+} from '../utils/appPreferences';
+import { TerminalVideoRecorder } from '../utils/terminalVideoRecorder';
 
 const STRIP_ANSI_FOR_CTX =
   /\x1b\[[0-9;?]*[ -/]*[@-~]|\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)|\x1b[@-Z\\-_]/g;
@@ -38,12 +44,32 @@ function detectTouchEnvironment(): boolean {
   );
 }
 
+export type TerminalEncoding =
+  | 'utf-8'
+  | 'gb18030'
+  | 'gbk'
+  | 'gb2312'
+  | 'big5'
+  | 'shift_jis'
+  | 'euc-jp'
+  | 'euc-kr'
+  | 'iso-8859-1'
+  | 'iso-8859-15'
+  | 'windows-1252'
+  | 'koi8-r';
+
 export interface TerminalContextHandle {
   getRecentOutput: (maxLines?: number) => string;
   getSelection: () => string;
   copySelection: () => void;
   pasteFromClipboard: () => void;
   openSearch: () => void;
+  startRecording: () => void;
+  stopRecording: () => Promise<boolean>;
+  exportRecording: () => boolean;
+  saveOutputAsText: () => void;
+  setEncoding: (encoding: TerminalEncoding) => void;
+  getEncoding: () => TerminalEncoding;
 }
 
 interface TerminalPaneProps {
@@ -95,6 +121,12 @@ export function TerminalPane({
   const lastPointerTypeRef = useRef<string>('mouse');
   const lineBufferRef = useRef<string[]>([]);
   const ctxDecoderRef = useRef(new TextDecoder('utf-8', { fatal: false }));
+  const encodingRef = useRef<TerminalEncoding>('utf-8');
+  const ptyDecoderRef = useRef<TextDecoder | null>(null);
+  const utf8EncoderRef = useRef(new TextEncoder());
+  const themeRef = useRef<ITheme>(theme);
+  themeRef.current = theme;
+  const videoRecorderRef = useRef<TerminalVideoRecorder>(new TerminalVideoRecorder());
   const isTouchEnv = detectTouchEnvironment();
   sessionIdRef.current = sessionId;
 
@@ -123,7 +155,22 @@ export function TerminalPane({
     }, 20);
   };
 
+  const triggerDownload = (filename: string, content: string, mime: string) => {
+    const blob = new Blob([content], { type: mime });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement('a');
+    a.href = url;
+    a.download = filename;
+    a.click();
+    URL.revokeObjectURL(url);
+  };
+
   useEffect(() => {
+    const safeHost = hostLabel.replace(/[^a-zA-Z0-9._-]+/g, '_');
+    const stamp = () => {
+      const d = new Date();
+      return `${d.getFullYear()}${String(d.getMonth() + 1).padStart(2, '0')}${String(d.getDate()).padStart(2, '0')}-${String(d.getHours()).padStart(2, '0')}${String(d.getMinutes()).padStart(2, '0')}${String(d.getSeconds()).padStart(2, '0')}`;
+    };
     onRegisterContext?.({
       getRecentOutput: (maxLines = 150) => {
         const lines = lineBufferRef.current;
@@ -146,8 +193,41 @@ export function TerminalPane({
         });
       },
       openSearch: openSearchBar,
+      startRecording: () => {
+        const term = termRef.current;
+        if (!term) return;
+        videoRecorderRef.current.start(term, () => themeRef.current);
+      },
+      stopRecording: async () => {
+        return await videoRecorderRef.current.stop();
+      },
+      exportRecording: () => {
+        return videoRecorderRef.current.exportFile(`issh-rec-${safeHost}-${stamp()}`);
+      },
+      saveOutputAsText: () => {
+        const term = termRef.current;
+        if (!term) return;
+        const buf = term.buffer.active;
+        const out: string[] = [];
+        for (let r = 0; r < buf.length; r++) {
+          const line = buf.getLine(r);
+          if (line) out.push(line.translateToString(true));
+        }
+        // Trim trailing empty lines
+        while (out.length > 0 && out[out.length - 1] === '') out.pop();
+        triggerDownload(
+          `issh-output-${safeHost}-${stamp()}.txt`,
+          `${out.join('\n')}\n`,
+          'text/plain;charset=utf-8'
+        );
+      },
+      setEncoding: (enc: TerminalEncoding) => {
+        encodingRef.current = enc;
+        ptyDecoderRef.current = null;
+      },
+      getEncoding: () => encodingRef.current,
     });
-  }, [onRegisterContext, transport]);
+  }, [hostLabel, onRegisterContext, transport]);
 
   // Run buffer search whenever query changes while search bar is open
   useEffect(() => {
@@ -208,16 +288,44 @@ export function TerminalPane({
     const container = containerRef.current;
     if (!container) return;
 
+    const initialPrefs = readAppPreferences();
     const term = new Terminal({
-      cursorBlink: true,
-      cursorStyle: 'bar',
-      fontFamily: '"JetBrainsMono Nerd Font", "Cascadia Code", Consolas, monospace',
-      fontSize: loadTermFontSize(),
-      lineHeight: 1.35,
-      scrollback: 10000,
+      cursorBlink: initialPrefs.cursorBlink,
+      cursorStyle: initialPrefs.cursorStyle,
+      fontFamily: initialPrefs.terminalFontFamily,
+      fontSize: initialPrefs.terminalFontSize || loadTermFontSize(),
+      lineHeight: initialPrefs.terminalLineHeight,
+      scrollback: initialPrefs.scrollback,
       allowProposedApi: true,
       theme,
     });
+
+    let copyOnSelectEnabled = initialPrefs.copyOnSelect;
+    const selectionDisposable = term.onSelectionChange(() => {
+      if (!copyOnSelectEnabled) return;
+      const sel = term.getSelection();
+      if (sel) {
+        void navigator.clipboard.writeText(sel);
+      }
+    });
+
+    const onPrefsChanged = (ev: Event) => {
+      const next = (ev as CustomEvent<AppPreferences>).detail ?? readAppPreferences();
+      copyOnSelectEnabled = next.copyOnSelect;
+      term.options.cursorBlink = next.cursorBlink;
+      term.options.cursorStyle = next.cursorStyle;
+      term.options.fontFamily = next.terminalFontFamily;
+      term.options.fontSize = next.terminalFontSize;
+      term.options.lineHeight = next.terminalLineHeight;
+      term.options.scrollback = next.scrollback;
+      setTermFontSize(next.terminalFontSize);
+      try {
+        fitAddon.fit();
+      } catch {
+        // ignore if hidden
+      }
+    };
+    window.addEventListener(APP_PREFS_CHANGED_EVENT, onPrefsChanged);
 
     const fitAddon = new FitAddon();
     term.loadAddon(fitAddon);
@@ -553,6 +661,8 @@ export function TerminalPane({
 
     return () => {
       if (syncRafId !== null) window.cancelAnimationFrame(syncRafId);
+      window.removeEventListener(APP_PREFS_CHANGED_EVENT, onPrefsChanged);
+      selectionDisposable.dispose();
       container.removeEventListener('mouseup', onMouseUp);
       gestureTarget.removeEventListener('touchstart', onTouchStart);
       gestureTarget.removeEventListener('touchmove', onTouchMove);
@@ -579,11 +689,29 @@ export function TerminalPane({
     }
 
     const unsub = transport.onPtyData(sessionId, (chunk) => {
-      term.write(highlighterRef.current.process(chunk));
+      const enc = encodingRef.current;
+      let bytesForTerm: Uint8Array = chunk;
+      let decodedForRec: string | null = null;
+
+      if (enc !== 'utf-8') {
+        if (!ptyDecoderRef.current) {
+          try {
+            ptyDecoderRef.current = new TextDecoder(enc, { fatal: false });
+          } catch {
+            ptyDecoderRef.current = new TextDecoder('utf-8', { fatal: false });
+          }
+        }
+        const decodedStr = ptyDecoderRef.current.decode(chunk, { stream: true });
+        decodedForRec = decodedStr;
+        bytesForTerm = utf8EncoderRef.current.encode(decodedStr);
+      }
+
+      term.write(highlighterRef.current.process(bytesForTerm));
 
       // Append clean plain-text lines to 300-line ring buffer for AI context
-      const rawText = ctxDecoderRef.current
-        .decode(chunk, { stream: true })
+      const rawText = (
+        decodedForRec ?? ctxDecoderRef.current.decode(bytesForTerm, { stream: true })
+      )
         .replace(STRIP_ANSI_FOR_CTX, '')
         .replace(/\r/g, '');
       if (rawText) {
@@ -628,7 +756,7 @@ export function TerminalPane({
     const term = termRef.current;
     if (!active || !term) return;
     fitRef.current?.fit();
-    if (!disableAutoFocus) {
+    if (!disableAutoFocus && !isTouchEnv) {
       term.focus();
     }
     if (sessionId) {

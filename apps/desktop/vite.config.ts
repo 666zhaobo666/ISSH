@@ -12,6 +12,7 @@ export default defineConfig({
     __APP_VERSION__: JSON.stringify(tauriConf.version ?? '0.0.0'),
   },
   server: {
+    host: '0.0.0.0',
     port: 1420,
     strictPort: true,
   },

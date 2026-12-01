@@ -1,6 +1,7 @@
 import { useEffect, useMemo, useState, type ReactNode } from 'react';
 import { Check, Search, X } from 'lucide-react';
 import { pushBackHandler } from '../utils/backStack';
+import { isTouchDevice } from '../utils/touchEnv';
 
 export interface BadgePickerOption {
   value: string;
@@ -76,7 +77,7 @@ export function BadgePickerModal({
           <div className="relative">
             <Search className="absolute left-2.5 top-1/2 h-3.5 w-3.5 -translate-y-1/2 text-slate-500" />
             <input
-              autoFocus
+              autoFocus={!isTouchDevice()}
               value={query}
               onChange={(e) => setQuery(e.target.value)}
               placeholder={placeholder}

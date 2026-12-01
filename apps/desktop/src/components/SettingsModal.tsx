@@ -10,14 +10,19 @@ import {
   Columns2,
   Download,
   Eye,
+  FolderOpen,
   Info,
-  KeyRound,
+  Keyboard,
+  Link2,
   Palette,
   Plus,
   RefreshCw,
   Save,
+  Search,
+  Settings as SettingsIcon,
   ShieldCheck,
   Sparkles,
+  Terminal as TerminalIcon,
   Trash2,
   Upload,
   X,
@@ -40,7 +45,6 @@ import {
   importUserProfile,
   type IsshUserProfileBundle,
 } from '../ai/profileBundle';
-import { TERMINAL_THEMES } from '../themes/terminalThemes';
 import { ProviderIcon } from './ProviderIcons';
 import { AccountSyncPanel, type SyncStatusState } from './AccountSyncPanel';
 import type { CloudUser } from '../cloud/cloudClient';
@@ -55,15 +59,25 @@ import {
 import { isTauriRuntime } from '../transport/runtime';
 import { useDeviceLayout } from '../hooks/useDeviceLayout';
 import type { FeatureFlags } from '../utils/featureFlags';
-import { SshKeyManager } from './SshKeyManager';
+import {
+  readAppPreferences,
+  writeAppPreferences,
+  type AppPreferences,
+} from '../utils/appPreferences';
+import { useI18n } from '../i18n';
+import { SettingsGeneralPanels } from './SettingsGeneralPanels';
 
 export type SettingsTab =
+  | 'general'
+  | 'appearance'
+  | 'terminal'
+  | 'connection'
+  | 'files'
   | 'providers'
   | 'skills'
   | 'permissions'
-  | 'appearance'
-  | 'keys'
   | 'sync'
+  | 'shortcuts'
   | 'about';
 
 interface SettingsModalProps {
@@ -73,6 +87,8 @@ interface SettingsModalProps {
   uiMode: 'dark' | 'light';
   terminalThemeId: string;
   features?: FeatureFlags;
+  appPrefs?: AppPreferences;
+  onChangeAppPrefs?: (next: AppPreferences) => void;
   onChangeSettings: (next: AiSettingsState) => void;
   onChangeUiMode: (mode: 'dark' | 'light') => void;
   onChangeTerminalTheme: (id: string) => void;
@@ -99,11 +115,13 @@ const RISK_ORDER: CommandRiskLevel[] = [
 
 export function SettingsModal({
   open,
-  initialTab = 'providers',
+  initialTab = 'general',
   settings,
-  uiMode,
+  uiMode: _uiMode,
   terminalThemeId,
   features,
+  appPrefs: externalAppPrefs,
+  onChangeAppPrefs,
   onChangeSettings,
   onChangeUiMode,
   onChangeTerminalTheme,
@@ -119,6 +137,7 @@ export function SettingsModal({
   onUpdateChecked,
   onClose,
 }: SettingsModalProps) {
+  const { t } = useI18n();
   const { mode: deviceMode } = useDeviceLayout();
   const isPhone = deviceMode === 'phone';
   const isWeb = !isTauriRuntime();
@@ -128,6 +147,20 @@ export function SettingsModal({
     /Android/i.test(navigator.userAgent);
 
   const [tab, setTab] = useState<SettingsTab>(initialTab);
+  const [navSearch, setNavSearch] = useState('');
+  const [localAppPrefs, setLocalAppPrefs] = useState<AppPreferences>(readAppPreferences);
+  const effectiveAppPrefs = externalAppPrefs ?? localAppPrefs;
+  const handleAppPrefsChange = (next: AppPreferences) => {
+    setLocalAppPrefs(next);
+    if (onChangeAppPrefs) {
+      onChangeAppPrefs(next);
+    } else {
+      writeAppPreferences(next);
+      if (next.appearanceMode === 'dark' || next.appearanceMode === 'light') {
+        onChangeUiMode(next.appearanceMode);
+      }
+    }
+  };
   const [mobileDetailOpen, setMobileDetailOpen] = useState(false);
   const [selectedProviderId, setSelectedProviderId] = useState<string>(
     settings.activeModel.providerId || settings.providers[0]?.id || ''
@@ -181,7 +214,7 @@ export function SettingsModal({
   useEffect(() => {
     if (open) {
       setTab(initialTab);
-      setMobileDetailOpen(initialTab !== 'providers');
+      setMobileDetailOpen(initialTab !== 'general');
     }
   }, [open, initialTab]);
 
@@ -495,55 +528,68 @@ export function SettingsModal({
   };
 
   const navItems = [
-    { id: 'providers' as const, label: 'AI 服务商与模型', desc: '配置模型接口与 API Key', icon: Bot },
-    { id: 'skills' as const, label: '自定义 Skills', desc: '管理运维规范与 Prompt', icon: Sparkles },
-    { id: 'permissions' as const, label: '命令权限与安全', desc: '危险命令分级审批策略', icon: ShieldCheck },
-    { id: 'appearance' as const, label: '外观与终端', desc: '浅色/深色与终端配色', icon: Palette },
-    { id: 'keys' as const, label: 'SSH 密钥管理', desc: '生成、导入与选择受管密钥', icon: KeyRound },
-    { id: 'sync' as const, label: '账号与数据同步', desc: '云端同步与配置导入导出', icon: Cloud },
+    { id: 'general' as const, label: t('settings.tab.general'), desc: t('settings.tab.generalDesc'), icon: SettingsIcon, keywords: 'general 通用 语言 language jelly 果冻 动效' },
+    { id: 'appearance' as const, label: t('settings.tab.appearance'), desc: t('settings.tab.appearanceDesc'), icon: Palette, keywords: 'appearance 外观 主题 theme 浅色 深色 边角 字体 font 透明度' },
+    { id: 'terminal' as const, label: t('settings.tab.terminal'), desc: t('settings.tab.terminalDesc'), icon: TerminalIcon, keywords: 'terminal 终端 字号 行高 光标 cursor 连字 scrollback 复制 粘贴' },
+    { id: 'connection' as const, label: t('settings.tab.connection'), desc: t('settings.tab.connectionDesc'), icon: Link2, keywords: 'connection 连接 超时 timeout keepalive 保活 重连 reconnect' },
+    { id: 'files' as const, label: t('settings.tab.files'), desc: t('settings.tab.filesDesc'), icon: FolderOpen, keywords: 'files 文件 sftp 路径跟随 osc7 隐藏文件 面包屑' },
+    { id: 'providers' as const, label: t('settings.tab.providers'), desc: t('settings.tab.providersDesc'), icon: Bot, keywords: 'ai provider 模型 api key openai deepseek ollama' },
+    { id: 'skills' as const, label: t('settings.tab.skills'), desc: t('settings.tab.skillsDesc'), icon: Sparkles, keywords: 'skills prompt 技能 规范' },
+    { id: 'permissions' as const, label: t('settings.tab.permissions'), desc: t('settings.tab.permissionsDesc'), icon: ShieldCheck, keywords: 'permissions safety 安全 权限 审批 危险命令' },
+    { id: 'sync' as const, label: t('settings.tab.sync'), desc: t('settings.tab.syncDesc'), icon: Cloud, keywords: 'sync backup 备份 同步 导入 导出 云端 账号' },
+    { id: 'shortcuts' as const, label: t('settings.tab.shortcuts'), desc: t('settings.tab.shortcutsDesc'), icon: Keyboard, keywords: 'shortcuts 快捷键 键盘 keybinding' },
     {
       id: 'about' as const,
-      label: isWeb ? '关于 ISSH' : '关于与更新',
-      desc: isWeb ? `当前版本 v${APP_VERSION}` : `版本 v${APP_VERSION} 与更新检查`,
+      label: isWeb ? t('settings.tab.aboutWeb') : t('settings.tab.about'),
+      desc: isWeb ? `v${APP_VERSION}` : `v${APP_VERSION}`,
       icon: Info,
+      keywords: 'about 关于 版本 更新 update',
     },
   ];
 
-  const currentTabTitle =
-    tab === 'providers'
-      ? 'AI 服务商与模型'
-      : tab === 'skills'
-        ? '自定义 Skills'
-        : tab === 'permissions'
-          ? '命令权限与安全'
-          : tab === 'appearance'
-            ? '外观与终端偏好'
-            : tab === 'keys'
-              ? 'SSH 密钥管理'
-              : tab === 'sync'
-                ? '账号与数据同步'
-                : isWeb
-                  ? '关于 ISSH'
-                  : '关于 ISSH 与版本更新';
+  const trimmedQuery = navSearch.trim().toLowerCase();
+  const filteredNavItems = trimmedQuery
+    ? navItems.filter(
+        (item) =>
+          item.label.toLowerCase().includes(trimmedQuery) ||
+          item.desc.toLowerCase().includes(trimmedQuery) ||
+          item.keywords.toLowerCase().includes(trimmedQuery)
+      )
+    : navItems;
+
+  const activeNav = navItems.find((n) => n.id === tab);
+  const currentTabTitle = activeNav?.label ?? t('settings.title');
 
   return (
     <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/65 p-0 pt-[env(safe-area-inset-top)] backdrop-blur-sm md:p-4">
-      <div className="flex h-full w-screen flex-col overflow-hidden bg-[#0e1420] text-xs text-slate-200 shadow-2xl md:h-[84vh] md:w-[92vw] md:max-w-5xl md:flex-row md:rounded-2xl md:border md:border-white/15">
+      <div className="jelly-modal-enter flex h-full w-screen flex-col overflow-hidden bg-[var(--issh-workspace)] text-xs text-[var(--issh-text)] shadow-2xl md:h-[86vh] md:w-[92vw] md:max-w-5xl md:flex-row md:rounded-[var(--issh-radius-modal)] md:border md:border-[var(--issh-line)]">
         {/* Phone Level-1 Main Menu (Native Mobile Settings Drill-Down) */}
         {isPhone && !mobileDetailOpen ? (
-          <div className="flex h-full w-full flex-col bg-[#0b0f17]">
-            <header className="flex shrink-0 items-center justify-between border-b border-white/10 bg-[#0e1420] px-4 py-3.5">
-              <h2 className="text-base font-semibold text-white">设置</h2>
+          <div className="flex h-full w-full flex-col bg-[var(--issh-workspace)]">
+            <header className="flex shrink-0 items-center justify-between border-b border-[var(--issh-line)] bg-[var(--issh-shell)] px-4 py-3.5">
+              <h2 className="text-base font-semibold text-[var(--issh-text)]">{t('settings.title')}</h2>
               <button
                 type="button"
                 onClick={onClose}
-                className="flex h-9 w-9 items-center justify-center rounded-xl text-slate-400 active:bg-white/10"
+                className="jelly-press flex h-9 w-9 items-center justify-center rounded-xl text-[var(--issh-muted)] active:bg-white/10"
               >
                 <X className="h-5 w-5" />
               </button>
             </header>
+            <div className="shrink-0 border-b border-[var(--issh-line)] bg-[var(--issh-shell)] px-3.5 pb-3 pt-2">
+              <div className="relative">
+                <Search className="pointer-events-none absolute top-1/2 left-3 h-4 w-4 -translate-y-1/2 text-[var(--issh-faint)]" />
+                <input
+                  type="text"
+                  value={navSearch}
+                  onChange={(e) => setNavSearch(e.target.value)}
+                  placeholder={t('settings.searchPlaceholder')}
+                  className="h-10 w-full rounded-[var(--issh-radius-ctrl)] border border-[var(--issh-line)] bg-[var(--issh-workspace)] pr-3 pl-9 text-sm text-[var(--issh-text)] placeholder:text-[var(--issh-faint)] outline-none focus:border-emerald-500/60"
+                />
+              </div>
+            </div>
             <div className="min-h-0 flex-1 space-y-2 overflow-y-auto p-3.5">
-              {navItems.map((item) => {
+              {filteredNavItems.map((item) => {
                 const Icon = item.icon;
                 const showDot =
                   !isWeb &&
@@ -557,15 +603,15 @@ export function SettingsModal({
                       setTab(item.id);
                       setMobileDetailOpen(true);
                     }}
-                    className="flex w-full items-center justify-between gap-3 rounded-2xl border border-white/10 bg-[#0e1420] px-4 py-3.5 text-left transition active:scale-[0.99] active:bg-white/5"
+                    className="jelly-press flex w-full items-center justify-between gap-3 rounded-[var(--issh-radius-card)] border border-[var(--issh-line)] bg-[var(--issh-surface)] px-4 py-3.5 text-left transition active:bg-white/5"
                   >
                     <div className="flex min-w-0 items-center gap-3">
-                      <div className="flex h-10 w-10 shrink-0 items-center justify-center rounded-xl bg-sky-500/15 text-sky-400">
+                      <div className="flex h-10 w-10 shrink-0 items-center justify-center rounded-[var(--issh-radius-ctrl)] bg-[var(--issh-surface-soft)] text-[var(--issh-text)]">
                         <Icon className="h-5 w-5" />
                       </div>
                       <div className="min-w-0">
-                        <div className="text-sm font-medium text-white">{item.label}</div>
-                        <div className="mt-0.5 truncate text-[11px] text-slate-400">
+                        <div className="text-sm font-medium text-[var(--issh-text)]">{item.label}</div>
+                        <div className="mt-0.5 truncate text-[11px] text-[var(--issh-muted)]">
                           {item.desc}
                         </div>
                       </div>
@@ -574,7 +620,7 @@ export function SettingsModal({
                       {showDot && (
                         <span className="h-2.5 w-2.5 rounded-full bg-rose-500" />
                       )}
-                      <ChevronRight className="h-4 w-4 text-slate-500" />
+                      <ChevronRight className="h-4 w-4 text-[var(--issh-faint)]" />
                     </div>
                   </button>
                 );
@@ -583,39 +629,61 @@ export function SettingsModal({
           </div>
         ) : (
           <>
-            {/* Tablet / Desktop Left Sidebar Navigation */}
+            {/* Tablet / Desktop Left Sidebar Navigation (Motty-style with Search) */}
             {!isPhone && (
-              <nav className="flex w-48 shrink-0 flex-col border-r border-white/10 bg-[#0b0f17] p-3">
-                <div className="mb-4 px-2 text-sm font-semibold text-white">软件设置</div>
-                <div className="flex flex-col space-y-1">
-                  {navItems.map((item) => {
-                    const Icon = item.icon;
-                    const active = tab === item.id;
-                    const showDot =
-                      !isWeb &&
-                      item.id === 'about' &&
-                      Boolean(effectiveUpdateInfo?.hasUpdate);
-                    return (
-                      <button
-                        key={item.id}
-                        type="button"
-                        onClick={() => setTab(item.id)}
-                        className={`flex w-full items-center justify-between gap-2 rounded-lg px-2.5 py-2 text-left transition ${
-                          active
-                            ? 'bg-sky-500/20 font-medium text-sky-300'
-                            : 'text-slate-400 hover:bg-white/5 hover:text-slate-200'
-                        }`}
-                      >
-                        <span className="flex items-center gap-2">
-                          <Icon className="h-4 w-4 shrink-0" />
-                          <span>{item.label}</span>
-                        </span>
-                        {showDot && (
-                          <span className="h-2 w-2 rounded-full bg-rose-500" title="发现新版本" />
-                        )}
-                      </button>
-                    );
-                  })}
+              <nav className="flex w-52 shrink-0 flex-col border-r border-[var(--issh-line)] bg-[var(--issh-shell)] p-3">
+                <div className="mb-2.5 px-1.5 text-base font-bold tracking-tight text-[var(--issh-text)]">
+                  {t('settings.title')}
+                </div>
+                <div className="relative mb-3">
+                  <Search className="pointer-events-none absolute top-1/2 left-2.5 h-3.5 w-3.5 -translate-y-1/2 text-[var(--issh-faint)]" />
+                  <input
+                    type="text"
+                    value={navSearch}
+                    onChange={(e) => setNavSearch(e.target.value)}
+                    placeholder={t('settings.searchPlaceholder')}
+                    className="w-full rounded-[var(--issh-radius-ctrl)] border border-[var(--issh-line)] bg-[var(--issh-workspace)] py-1.5 pr-2.5 pl-8 text-xs text-[var(--issh-text)] placeholder:text-[var(--issh-faint)] outline-none transition focus:border-emerald-500/60"
+                  />
+                </div>
+                <div className="flex min-h-0 flex-1 flex-col space-y-0.5 overflow-y-auto pr-0.5">
+                  {filteredNavItems.length === 0 ? (
+                    <div className="px-2 py-4 text-center text-[11px] text-[var(--issh-faint)]">
+                      {t('settings.noResults')}
+                    </div>
+                  ) : (
+                    filteredNavItems.map((item) => {
+                      const Icon = item.icon;
+                      const active = tab === item.id;
+                      const showDot =
+                        !isWeb &&
+                        item.id === 'about' &&
+                        Boolean(effectiveUpdateInfo?.hasUpdate);
+                      return (
+                        <button
+                          key={item.id}
+                          type="button"
+                          onClick={() => setTab(item.id)}
+                          className={`jelly-press flex w-full items-center justify-between gap-2 rounded-[var(--issh-radius-ctrl)] px-2.5 py-2 text-left text-[13px] transition ${
+                            active
+                              ? 'bg-[var(--issh-surface-hot)] font-medium text-[var(--issh-text)] shadow-xs'
+                              : 'text-[var(--issh-muted)] hover:bg-[var(--issh-surface-soft)] hover:text-[var(--issh-text)]'
+                          }`}
+                        >
+                          <span className="flex min-w-0 items-center gap-2.5">
+                            <Icon
+                              className={`h-4 w-4 shrink-0 ${
+                                active ? 'jelly-icon-active text-emerald-400' : ''
+                              }`}
+                            />
+                            <span className="truncate">{item.label}</span>
+                          </span>
+                          {showDot && (
+                            <span className="h-2 w-2 shrink-0 rounded-full bg-rose-500" title="发现新版本" />
+                          )}
+                        </button>
+                      );
+                    })
+                  )}
                 </div>
               </nav>
             )}
@@ -1351,124 +1419,22 @@ export function SettingsModal({
               </div>
             )}
 
-            {/* TAB 4: APPEARANCE */}
-            {tab === 'appearance' && (
-              <div className="space-y-5">
-                <div>
-                  <div className="mb-2 font-semibold text-white">界面色调</div>
-                  <div className="flex gap-3">
-                    <button
-                      type="button"
-                      onClick={() => onChangeUiMode('dark')}
-                      className={`rounded-xl border px-4 py-2.5 transition ${
-                        uiMode === 'dark'
-                          ? 'border-sky-500 bg-sky-500/15 text-sky-300'
-                          : 'border-white/10 bg-white/5 text-slate-400'
-                      }`}
-                    >
-                      暗色模式 (Dark)
-                    </button>
-                    <button
-                      type="button"
-                      onClick={() => onChangeUiMode('light')}
-                      className={`rounded-xl border px-4 py-2.5 transition ${
-                        uiMode === 'light'
-                          ? 'border-sky-500 bg-sky-500/15 text-sky-300'
-                          : 'border-white/10 bg-white/5 text-slate-400'
-                      }`}
-                    >
-                      亮色模式 (Light)
-                    </button>
-                  </div>
-                </div>
-
-                <div>
-                  <div className="mb-2 font-semibold text-white">终端配色主题</div>
-                  <div className="grid grid-cols-2 gap-2.5 sm:grid-cols-3">
-                    {TERMINAL_THEMES.map((t) => {
-                      const active = terminalThemeId === t.id;
-                      return (
-                        <button
-                          key={t.id}
-                          type="button"
-                          onClick={() => onChangeTerminalTheme(t.id)}
-                          className={`flex items-center justify-between rounded-xl border px-3 py-2.5 text-left transition ${
-                            active
-                              ? 'border-sky-500 bg-sky-500/15 text-white'
-                              : 'border-white/10 bg-white/[0.02] text-slate-300 hover:bg-white/[0.05]'
-                          }`}
-                        >
-                          <span>{t.name}</span>
-                          <span
-                            className="h-4 w-4 rounded-full border border-white/20"
-                            style={{ backgroundColor: t.theme.background }}
-                          />
-                        </button>
-                      );
-                    })}
-                  </div>
-                </div>
-
-                {features && onChangeFeatures && (
-                  <div>
-                    <div className="mb-2 font-semibold text-white">工作台功能开关</div>
-                    <div className="space-y-2">
-                      {(
-                        [
-                          {
-                            key: 'commandInput',
-                            title: '智能命令输入框',
-                            desc: '在终端底部显示支持多行解析（含 \\ 续行）与语法高亮的命令输入框',
-                          },
-                          {
-                            key: 'metrics',
-                            title: '实时性能监控',
-                            desc: '连接后定时采集 CPU、内存、网络、磁盘与进程（关闭可节省服务器资源）',
-                          },
-                          {
-                            key: 'fileManager',
-                            title: 'SFTP 文件管理',
-                            desc: '显示远程文件目录浏览、上传下载与在线编辑面板',
-                          },
-                        ] as const
-                      ).map((item) => {
-                        const enabled = features[item.key];
-                        return (
-                          <label
-                            key={item.key}
-                            className="flex cursor-pointer items-center justify-between gap-3 rounded-xl border border-white/10 bg-white/[0.02] px-3.5 py-3 transition hover:border-white/20"
-                          >
-                            <div className="min-w-0">
-                              <div className="font-medium text-white">{item.title}</div>
-                              <div className="mt-0.5 text-[11px] text-slate-400">
-                                {item.desc}
-                              </div>
-                            </div>
-                            <input
-                              type="checkbox"
-                              checked={enabled}
-                              onChange={(e) =>
-                                onChangeFeatures({
-                                  ...features,
-                                  [item.key]: e.target.checked,
-                                })
-                              }
-                              className="h-4 w-4 shrink-0 accent-sky-500"
-                            />
-                          </label>
-                        );
-                      })}
-                    </div>
-                  </div>
-                )}
-              </div>
-            )}
-
-            {/* TAB 4.5: SSH KEYS */}
-            {tab === 'keys' && (
-              <div className="space-y-4">
-                <SshKeyManager />
-              </div>
+            {/* EXPANDED MOTTY-STYLE TABS: GENERAL / APPEARANCE / TERMINAL / CONNECTION / FILES / SHORTCUTS */}
+            {(tab === 'general' ||
+              tab === 'appearance' ||
+              tab === 'terminal' ||
+              tab === 'connection' ||
+              tab === 'files' ||
+              tab === 'shortcuts') && (
+              <SettingsGeneralPanels
+                tab={tab}
+                prefs={effectiveAppPrefs}
+                terminalThemeId={terminalThemeId}
+                features={features}
+                onChangePrefs={handleAppPrefsChange}
+                onChangeTerminalTheme={onChangeTerminalTheme}
+                onChangeFeatures={onChangeFeatures}
+              />
             )}
 
             {/* TAB 5: ACCOUNT & PROFILE EXPORT/IMPORT */}
