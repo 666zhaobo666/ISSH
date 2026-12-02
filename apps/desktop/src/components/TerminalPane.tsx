@@ -341,29 +341,28 @@ export function TerminalPane({
       createMultilineWebLinkProvider(term)
     );
 
-    // On touch devices (Android/iOS), keep xterm's native DOM renderer instead of WebGL canvas
-    // so long-pressing directly on live terminal text triggers the OS native selection/copy/paste popup.
-    if (!isTouchEnv) {
-      try {
-        const webglAddon = new WebglAddon();
-        webglAddon.onContextLoss(() => webglAddon.dispose());
-        term.loadAddon(webglAddon);
-      } catch {
-        // Fallback gracefully to canvas/DOM renderer if WebGL is unavailable
-      }
+    // Enable WebGL GPU renderer on all platforms (including Android/iOS touch devices) for
+    // 120Hz/144Hz silky rendering; native touch selection is handled by the transparent touchOverlay.
+    try {
+      const webglAddon = new WebglAddon();
+      webglAddon.onContextLoss(() => webglAddon.dispose());
+      term.loadAddon(webglAddon);
+    } catch {
+      // Fallback gracefully to canvas/DOM renderer if WebGL is unavailable
     }
 
     let syncRafId: number | null = null;
     let lastOverlaySig = '';
     let isTouching = false;
     let inertiaRafId: number | null = null;
+    let dragRafId: number | null = null;
     const measureCanvas = document.createElement('canvas');
     const measureCtx = measureCanvas.getContext('2d');
 
     const syncTouchOverlay = () => {
       if (!isTouchEnv) return;
       // Pause overlay DOM updates during active touch drags / inertia scrolling:
-      // 1) Prevents forced reflow jank during 60/120fps scrolling
+      // 1) Prevents forced reflow jank during 120/144fps scrolling
       // 2) Guarantees touchstart target nodes are never disturbed mid-gesture
       if (isTouching || inertiaRafId !== null) return;
       if (syncRafId !== null) return;
@@ -376,32 +375,36 @@ export function TerminalPane({
         // Never overwrite DOM while user has an active native selection / dragging handles
         if ((window.getSelection()?.toString() ?? '').length > 0) return;
 
-        // Measure xterm's exact rendered rows geometry & typography for 1:1 subpixel alignment
+        // Measure xterm's exact rendered grid geometry (works for both WebGL canvas & DOM renderer)
+        const screenEl = container.querySelector<HTMLElement>('.xterm-screen');
         const rowsEl = container.querySelector<HTMLElement>('.xterm-rows');
-        const firstRowEl = rowsEl?.firstElementChild as HTMLElement | null;
-        const rowsRect = rowsEl?.getBoundingClientRect();
+        const gridEl = screenEl && screenEl.getBoundingClientRect().width > 0 ? screenEl : rowsEl;
+        const gridRect = gridEl?.getBoundingClientRect();
         const paneRect = pane.getBoundingClientRect();
+        const fontSizePx = term.options.fontSize ?? DEFAULT_TERM_FONT_SIZE;
+        const fontFamily =
+          term.options.fontFamily ||
+          '"JetBrainsMono Nerd Font", "Cascadia Code", Consolas, monospace';
         const rowH =
-          firstRowEl && firstRowEl.getBoundingClientRect().height > 0
-            ? firstRowEl.getBoundingClientRect().height
-            : Math.round((term.options.fontSize ?? DEFAULT_TERM_FONT_SIZE) * 1.35);
+          gridRect && gridRect.height > 0 && term.rows > 0
+            ? gridRect.height / term.rows
+            : Math.round(fontSizePx * 1.35);
 
-        if (rowsEl && rowsRect && rowsRect.width > 0 && paneRect.width > 0) {
-          const cs = window.getComputedStyle(rowsEl);
-          overlay.style.left = `${rowsRect.left - paneRect.left}px`;
-          overlay.style.top = `${rowsRect.top - paneRect.top}px`;
-          overlay.style.width = `${rowsRect.width}px`;
-          overlay.style.height = `${rowsRect.height}px`;
-          overlay.style.fontFamily = cs.fontFamily;
-          overlay.style.fontSize = cs.fontSize;
-          overlay.style.fontWeight = cs.fontWeight;
+        if (gridRect && gridRect.width > 0 && paneRect.width > 0) {
+          overlay.style.left = `${gridRect.left - paneRect.left}px`;
+          overlay.style.top = `${gridRect.top - paneRect.top}px`;
+          overlay.style.width = `${gridRect.width}px`;
+          overlay.style.height = `${gridRect.height}px`;
+          overlay.style.fontFamily = fontFamily;
+          overlay.style.fontSize = `${fontSizePx}px`;
+          overlay.style.fontWeight = '400';
           overlay.style.lineHeight = `${rowH}px`;
 
           // Compensate any sub-pixel difference between xterm cell width and browser monospace advance
           if (measureCtx && term.cols > 0) {
-            measureCtx.font = `${cs.fontWeight} ${cs.fontSize} ${cs.fontFamily}`;
+            measureCtx.font = `400 ${fontSizePx}px ${fontFamily}`;
             const measuredCellW = measureCtx.measureText('M'.repeat(40)).width / 40;
-            const xtermCellW = rowsRect.width / term.cols;
+            const xtermCellW = gridRect.width / term.cols;
             const diff = xtermCellW - measuredCellW;
             overlay.style.letterSpacing =
               Math.abs(diff) > 0.02 && Math.abs(diff) < 8 ? `${diff.toFixed(3)}px` : '0px';
@@ -522,15 +525,39 @@ export function TerminalPane({
     let velocityY = 0; // px/ms
     let accumX = 0;
     let accumY = 0;
+    let pendingDragY = 0;
     let totalMoved = 0;
     let wasInertialOnStart = false;
     let cachedRowH = Math.max(14, Math.round((term.options.fontSize ?? DEFAULT_TERM_FONT_SIZE) * 1.35));
+    let cachedScreenEl: HTMLElement | null = null;
     let velocitySamples: Array<{ t: number; y: number }> = [];
     let lastTapAt = 0;
     let lastTapX = 0;
     let lastTapY = 0;
     let pinchStartDist = 0;
     let pinchBaseFontSize = term.options.fontSize ?? DEFAULT_TERM_FONT_SIZE;
+
+    const resetSubpixelTransform = () => {
+      accumY = 0;
+      pendingDragY = 0;
+      if (dragRafId !== null) {
+        window.cancelAnimationFrame(dragRafId);
+        dragRafId = null;
+      }
+      if (cachedScreenEl) {
+        cachedScreenEl.style.transform = '';
+        cachedScreenEl.style.willChange = '';
+      }
+    };
+
+    const applySubpixelTransform = (offsetPx: number) => {
+      if (!cachedScreenEl) return;
+      if (Math.abs(offsetPx) < 0.05) {
+        cachedScreenEl.style.transform = '';
+      } else {
+        cachedScreenEl.style.transform = `translate3d(0, ${offsetPx.toFixed(2)}px, 0)`;
+      }
+    };
 
     const stopInertia = () => {
       if (inertiaRafId !== null) {
@@ -541,43 +568,84 @@ export function TerminalPane({
     };
 
     const measureRowHeight = (): number => {
+      const screenEl = container.querySelector<HTMLElement>('.xterm-screen');
+      const screenH = screenEl?.getBoundingClientRect().height ?? 0;
+      if (screenH > 0 && term.rows > 0) {
+        const h = screenH / term.rows;
+        if (h > 8 && h < 64) return h;
+      }
       const firstRowEl = container.querySelector<HTMLElement>('.xterm-rows > div');
       const h = firstRowEl?.getBoundingClientRect().height ?? 0;
       if (h > 8 && h < 64) return h;
       return Math.max(14, Math.round((term.options.fontSize ?? DEFAULT_TERM_FONT_SIZE) * 1.35));
     };
 
-    const scrollByPixels = (deltaPx: number) => {
+    const scrollByPixels = (deltaPx: number): boolean => {
+      if (deltaPx === 0) return false;
       accumY += deltaPx;
       const rowH = cachedRowH;
-      const lines = Math.trunc(accumY / rowH);
-      if (lines === 0) return;
-      accumY -= lines * rowH;
-      if (term.buffer.active.type === 'alternate') {
-        const sid = sessionIdRef.current;
-        if (sid) {
-          // Natural scroll in alternate screen (vim/less/htop): drag down -> up arrow, drag up -> down arrow
-          const seq = lines > 0 ? '\x1b[A' : '\x1b[B';
-          void transport.writePty(sid, seq.repeat(Math.abs(lines)));
+      const buf = term.buffer.active;
+
+      if (buf.type === 'alternate') {
+        const lines = Math.trunc(accumY / rowH);
+        if (lines !== 0) {
+          accumY -= lines * rowH;
+          const sid = sessionIdRef.current;
+          if (sid) {
+            // Natural scroll in alternate screen (vim/less/htop): drag down -> up arrow, drag up -> down arrow
+            const seq = lines > 0 ? '\x1b[A' : '\x1b[B';
+            void transport.writePty(sid, seq.repeat(Math.abs(lines)));
+          }
         }
-      } else {
+        return false;
+      }
+
+      const lines = Math.trunc(accumY / rowH);
+      if (lines !== 0) {
+        accumY -= lines * rowH;
         // Natural touch scroll: drag down (positive) pulls older lines down (-lines); drag up pushes newer lines up
         term.scrollLines(-lines);
+      }
+
+      // Clamp sub-pixel offset at top/bottom scrollback boundaries
+      const atTop = buf.viewportY <= 0 && accumY > 0;
+      const atBottom = buf.viewportY >= buf.baseY && accumY < 0;
+      if (atTop || atBottom) {
+        accumY = 0;
+        applySubpixelTransform(0);
+        return true; // hit boundary
+      }
+
+      // GPU-accelerated sub-pixel offset between integer rows for silky 120Hz/144Hz motion
+      applySubpixelTransform(accumY);
+      return false;
+    };
+
+    const flushPendingDrag = () => {
+      dragRafId = null;
+      if (pendingDragY !== 0) {
+        const dy = pendingDragY;
+        pendingDragY = 0;
+        scrollByPixels(dy);
       }
     };
 
     const startInertia = (initialVelocityY: number) => {
       stopInertia();
-      velocityY = Math.max(-7.5, Math.min(7.5, initialVelocityY));
+      velocityY = Math.max(-8.0, Math.min(8.0, initialVelocityY));
+      if (cachedScreenEl) {
+        cachedScreenEl.style.willChange = 'transform';
+      }
       let prevTime = performance.now();
       const stepFrame = (now: number) => {
         const dt = Math.min(32, Math.max(1, now - prevTime));
         prevTime = now;
-        scrollByPixels(velocityY * dt);
-        velocityY *= Math.pow(0.95, dt / 16);
-        if (Math.abs(velocityY) < 0.035) {
+        const hitBoundary = scrollByPixels(velocityY * dt);
+        velocityY *= Math.pow(0.955, dt / 16);
+        if (hitBoundary || Math.abs(velocityY) < 0.035) {
           inertiaRafId = null;
           velocityY = 0;
+          resetSubpixelTransform();
           syncTouchOverlay();
           return;
         }
@@ -601,6 +669,7 @@ export function TerminalPane({
         return;
       }
       isTouching = true;
+      cachedScreenEl = container.querySelector<HTMLElement>('.xterm-screen');
       cachedRowH = measureRowHeight();
       if (e.touches.length === 1) {
         const now = performance.now();
@@ -611,9 +680,10 @@ export function TerminalPane({
         velocityY = 0;
         velocitySamples = [{ t: now, y: lastY }];
         accumX = 0;
-        accumY = 0;
+        pendingDragY = 0;
         totalMoved = 0;
       } else if (e.touches.length === 2) {
+        resetSubpixelTransform();
         touchMode = 'history';
         singleAxis = 'none';
         lastY = (e.touches[0].clientY + e.touches[1].clientY) / 2;
@@ -714,16 +784,25 @@ export function TerminalPane({
               if (document.activeElement === touchOverlayRef.current) {
                 touchOverlayRef.current?.blur();
               }
+              if (cachedScreenEl) {
+                cachedScreenEl.style.willChange = 'transform';
+              }
               const initial = accumY;
               accumY = 0;
-              scrollByPixels(initial);
+              pendingDragY += initial;
+              if (dragRafId === null) {
+                dragRafId = window.requestAnimationFrame(flushPendingDrag);
+              }
             }
           }
           return;
         }
 
         if (singleAxis === 'v') {
-          scrollByPixels(dy);
+          pendingDragY += dy;
+          if (dragRafId === null) {
+            dragRafId = window.requestAnimationFrame(flushPendingDrag);
+          }
           return;
         }
 
@@ -751,6 +830,15 @@ export function TerminalPane({
         return;
       }
       if (touchMode === 'single' && singleAxis === 'v') {
+        if (dragRafId !== null) {
+          window.cancelAnimationFrame(dragRafId);
+          dragRafId = null;
+        }
+        if (pendingDragY !== 0) {
+          const dy = pendingDragY;
+          pendingDragY = 0;
+          scrollByPixels(dy);
+        }
         const now = performance.now();
         const first = velocitySamples[0];
         const last = velocitySamples[velocitySamples.length - 1];
@@ -761,6 +849,7 @@ export function TerminalPane({
         if (Math.abs(releaseVel) > 0.12) {
           startInertia(releaseVel);
         } else {
+          resetSubpixelTransform();
           syncTouchOverlay();
         }
       } else if (
@@ -800,6 +889,7 @@ export function TerminalPane({
     const onTouchCancel = () => {
       isTouching = false;
       stopInertia();
+      resetSubpixelTransform();
       touchMode = 'none';
       singleAxis = 'none';
       velocitySamples = [];
@@ -817,6 +907,7 @@ export function TerminalPane({
 
     return () => {
       stopInertia();
+      resetSubpixelTransform();
       if (syncRafId !== null) window.cancelAnimationFrame(syncRafId);
       window.removeEventListener(APP_PREFS_CHANGED_EVENT, onPrefsChanged);
       selectionDisposable.dispose();
