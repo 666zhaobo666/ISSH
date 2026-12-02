@@ -7,6 +7,12 @@ import {
   writeFeatureFlags,
   type FeatureFlags,
 } from '../utils/featureFlags';
+import { listOpsNotes, saveOpsNotes, type OpsNote } from '../utils/opsNotes';
+import {
+  PORT_FORWARDS_STORAGE_KEY,
+  PORT_FORWARDS_UPDATED_EVENT,
+  type SavedPortForwardRule,
+} from '../components/PortForwardPane';
 
 /**
  * Account-ready unified user profile bundle (Schema v1).
@@ -32,6 +38,8 @@ export interface IsshUserProfileBundle {
     terminalThemeId: string;
   };
   features?: FeatureFlags;
+  opsNotes?: OpsNote[];
+  portForwards?: SavedPortForwardRule[];
 }
 
 const HOSTS_KEY = 'issh.hosts.v1';
@@ -86,6 +94,16 @@ export function exportUserProfile(includeSecrets: boolean): IsshUserProfileBundl
     return keys.map((k) => ({ ...k, privateKey: '', passphrase: undefined }));
   })();
 
+  const opsNotes = listOpsNotes();
+  const portForwards: SavedPortForwardRule[] = (() => {
+    try {
+      const raw = localStorage.getItem(PORT_FORWARDS_STORAGE_KEY);
+      return raw ? (JSON.parse(raw) as SavedPortForwardRule[]) : [];
+    } catch {
+      return [];
+    }
+  })();
+
   return {
     schemaVersion: 1,
     exportedAt: Date.now(),
@@ -95,6 +113,8 @@ export function exportUserProfile(includeSecrets: boolean): IsshUserProfileBundl
     aiSettings: sanitizedAi,
     appearance: { uiMode, terminalThemeId },
     features: readFeatureFlags(),
+    opsNotes,
+    portForwards,
   };
 }
 
@@ -131,6 +151,19 @@ export function importUserProfile(rawJson: string): IsshUserProfileBundle {
       },
       { notifySync: false }
     );
+  }
+
+  if (Array.isArray(parsed.opsNotes)) {
+    saveOpsNotes(parsed.opsNotes as OpsNote[], { notifySync: false });
+  }
+  if (Array.isArray(parsed.portForwards)) {
+    localStorage.setItem(
+      PORT_FORWARDS_STORAGE_KEY,
+      JSON.stringify(parsed.portForwards)
+    );
+    if (typeof window !== 'undefined') {
+      window.dispatchEvent(new CustomEvent(PORT_FORWARDS_UPDATED_EVENT));
+    }
   }
 
   return exportUserProfile(true);

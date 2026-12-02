@@ -61,6 +61,7 @@ import { PortForwardPane } from '../components/PortForwardPane';
 import { KnownHostsPane } from '../components/KnownHostsPane';
 import { SessionLogsPane } from '../components/SessionLogsPane';
 import { NotesPane } from '../components/NotesPane';
+import { RdpPane } from '../components/RdpPane';
 import {
   TerminalKeybar,
   applyTerminalModifiers,
@@ -805,26 +806,44 @@ export function MobileShell({
                   </div>
                 )}
                 {tabs.length > 0 ? (
-                  tabs.map((tab) => (
-                    <TerminalPane
-                      key={tab.tabId}
-                      sessionId={tab.sessionId}
-                      status={tab.status}
-                      error={tab.error}
-                      hostLabel={`${tab.host.username}@${tab.host.host}:${tab.host.port}`}
-                      active={tab.tabId === activeSessionTabId && activeTab === 'terminal'}
-                      disableAutoFocus={true}
-                      theme={terminalTheme}
-                      transport={transport}
-                      onReady={onReadyPty}
-                      onRegisterContext={(handle) => {
-                        localTermHandlesRef.current.set(tab.tabId, handle);
-                        onRegisterTermContext(tab.tabId, handle);
-                      }}
-                      onReconnect={() => onReconnectTab(tab)}
-                      transformInput={transformTerminalInput}
-                    />
-                  ))
+                  tabs.map((tab) =>
+                    tab.host.protocol === 'rdp' ? (
+                      <div
+                        key={tab.tabId}
+                        className={
+                          tab.tabId === activeSessionTabId && activeTab === 'terminal'
+                            ? 'h-full w-full'
+                            : 'hidden'
+                        }
+                      >
+                        <RdpPane
+                          host={tab.host}
+                          active={tab.tabId === activeSessionTabId && activeTab === 'terminal'}
+                          isMobile={true}
+                          onCloseTab={() => onCloseSessionTab(tab.tabId)}
+                        />
+                      </div>
+                    ) : (
+                      <TerminalPane
+                        key={tab.tabId}
+                        sessionId={tab.sessionId}
+                        status={tab.status}
+                        error={tab.error}
+                        hostLabel={`${tab.host.username}@${tab.host.host}:${tab.host.port}`}
+                        active={tab.tabId === activeSessionTabId && activeTab === 'terminal'}
+                        disableAutoFocus={true}
+                        theme={terminalTheme}
+                        transport={transport}
+                        onReady={onReadyPty}
+                        onRegisterContext={(handle) => {
+                          localTermHandlesRef.current.set(tab.tabId, handle);
+                          onRegisterTermContext(tab.tabId, handle);
+                        }}
+                        onReconnect={() => onReconnectTab(tab)}
+                        transformInput={transformTerminalInput}
+                      />
+                    )
+                  )
                 ) : (
                   <div className="flex h-full flex-col items-center justify-center gap-4 p-6 text-center text-slate-400">
                     <div className="flex h-16 w-16 items-center justify-center rounded-2xl bg-white/5 text-sky-400">
@@ -841,7 +860,7 @@ export function MobileShell({
                   </div>
                 )}
               </div>
-              {features.commandInput && (
+              {features.commandInput && currentSessionTab?.host.protocol !== 'rdp' && (
                 <TerminalCommandInput
                   disabled={currentSessionTab?.status !== 'connected'}
                   isMobile={true}
@@ -853,6 +872,7 @@ export function MobileShell({
                   }}
                 />
               )}
+              {currentSessionTab?.host.protocol !== 'rdp' && (
               <TerminalKeybar
                 disabled={currentSessionTab?.status !== 'connected'}
                 ctrlMode={ctrlMode}
@@ -871,6 +891,7 @@ export function MobileShell({
                 }}
                 onOpenCommands={() => setCommandsOpen(true)}
               />
+              )}
             </div>
 
             {activeTab === 'files' && (

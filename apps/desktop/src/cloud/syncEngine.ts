@@ -300,6 +300,11 @@ export function mergeUserProfiles(
     cloud.aiSettings?.skills ?? []
   );
   const mergedKeys = mergeById(local.sshKeys ?? [], cloud.sshKeys ?? []);
+  const mergedNotes = mergeById(local.opsNotes ?? [], cloud.opsNotes ?? []);
+  const mergedPortForwards = mergeById(
+    local.portForwards ?? [],
+    cloud.portForwards ?? []
+  );
 
   return {
     schemaVersion: 1,
@@ -315,6 +320,8 @@ export function mergeUserProfiles(
     },
     appearance: local.appearance ?? cloud.appearance,
     features: local.features ?? cloud.features,
+    opsNotes: mergedNotes,
+    portForwards: mergedPortForwards,
   };
 }
 

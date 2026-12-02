@@ -1,4 +1,12 @@
-export type HostProtocol = 'ssh' | 'telnet' | 'serial';
+export type HostProtocol = 'ssh' | 'rdp' | 'telnet' | 'serial';
+
+export interface RdpConfig {
+  domain?: string;
+  /** Preferred resolution preset ('auto' | '1920x1080' | '1600x900' | '1280x720' | '1024x768') */
+  resolution?: string;
+  /** Enable clipboard & drag-and-drop file transfer (default true) */
+  clipboard?: boolean;
+}
 
 export interface SerialConfig {
   portName: string;
@@ -29,6 +37,8 @@ export interface HostConfig {
   auth: AuthMethod;
   /** Serial port parameters when protocol === 'serial' */
   serial?: SerialConfig;
+  /** RDP parameters when protocol === 'rdp' */
+  rdp?: RdpConfig;
   /** Optional jump host ID */
   jumpHostId?: string;
   /** Enable OSC 7 shell hook injection for accurate directory tracking */

@@ -55,6 +55,8 @@ export function ConnectModal({
   const [osType, setOsType] = useState('');
   const [countryCode, setCountryCode] = useState('');
   const [jumpHostId, setJumpHostId] = useState('');
+  const [rdpDomain, setRdpDomain] = useState('');
+  const [rdpResolution, setRdpResolution] = useState('auto');
   const [serialPortName, setSerialPortName] = useState('COM1');
   const [serialBaudRate, setSerialBaudRate] = useState(115200);
   const [serialDataBits, setSerialDataBits] = useState<5 | 6 | 7 | 8>(8);
@@ -182,6 +184,8 @@ export function ConnectModal({
       setHost(editingHost.host);
       setPort(String(editingHost.port));
       setUsername(editingHost.username);
+      setRdpDomain(editingHost.rdp?.domain ?? '');
+      setRdpResolution(editingHost.rdp?.resolution ?? 'auto');
       if (editingHost.serial) {
         setSerialPortName(editingHost.serial.portName);
         setSerialBaudRate(editingHost.serial.baudRate);
@@ -315,9 +319,29 @@ export function ConnectModal({
       osType: osType || undefined,
       countryCode: countryCode || undefined,
       host: host.trim(),
-      port: Number(port) || (protocol === 'telnet' ? 23 : 22),
-      username: protocol === 'telnet' ? username.trim() || 'telnet' : username.trim(),
-      auth: protocol === 'telnet' ? { type: 'password', password: '' } : auth,
+      port:
+        Number(port) ||
+        (protocol === 'telnet' ? 23 : protocol === 'rdp' ? 3389 : 22),
+      username:
+        protocol === 'telnet'
+          ? username.trim() || 'telnet'
+          : protocol === 'rdp'
+            ? username.trim() || 'Administrator'
+            : username.trim(),
+      auth:
+        protocol === 'telnet'
+          ? { type: 'password', password: '' }
+          : protocol === 'rdp'
+            ? { type: 'password', password }
+            : auth,
+      rdp:
+        protocol === 'rdp'
+          ? {
+              domain: rdpDomain.trim() || undefined,
+              resolution: rdpResolution || 'auto',
+              clipboard: true,
+            }
+          : undefined,
       jumpHostId: protocol === 'ssh' ? jumpHostId || undefined : undefined,
       enableOsc7Hook: protocol === 'ssh',
       createdAt: editingHost?.createdAt ?? now,
@@ -435,13 +459,23 @@ export function ConnectModal({
             value={protocol}
             onChange={(next) => {
               setProtocol(next);
-              if (next === 'telnet' && port === '22') setPort('23');
-              if (next === 'ssh' && port === '23') setPort('22');
+              const defaultPorts = ['22', '23', '3389'];
+              if (defaultPorts.includes(port)) {
+                if (next === 'telnet') setPort('23');
+                else if (next === 'rdp') setPort('3389');
+                else if (next === 'ssh') setPort('22');
+              }
+              if (next === 'rdp' && username === 'root') {
+                setUsername('Administrator');
+              } else if (next === 'ssh' && username === 'Administrator') {
+                setUsername('root');
+              }
             }}
             options={[
               { value: 'ssh', label: 'SSH' },
+              { value: 'rdp', label: 'RDP' },
               { value: 'telnet', label: 'Telnet' },
-              { value: 'serial', label: '串口 (Serial)' },
+              { value: 'serial', label: '串口' },
             ]}
           />
         </div>
@@ -685,6 +719,60 @@ export function ConnectModal({
                   />
                 </div>
               </div>
+
+              {protocol === 'rdp' && (
+                <div className="space-y-2.5 rounded-xl border border-white/10 bg-white/[0.03] p-3">
+                  <div className="grid grid-cols-2 gap-2.5">
+                    <div>
+                      <label className="mb-1 block text-slate-400">用户名</label>
+                      <input
+                        required
+                        value={username}
+                        onChange={(e) => setUsername(e.target.value)}
+                        placeholder="Administrator"
+                        className="w-full rounded-lg border border-white/10 bg-white/5 px-3 py-2 text-slate-200 outline-none focus:border-emerald-500/60"
+                      />
+                    </div>
+                    <div>
+                      <label className="mb-1 block text-slate-400">密码</label>
+                      <input
+                        type="password"
+                        value={password}
+                        onChange={(e) => setPassword(e.target.value)}
+                        placeholder="登录密码"
+                        className="w-full rounded-lg border border-white/10 bg-white/5 px-3 py-2 text-slate-200 outline-none focus:border-emerald-500/60"
+                      />
+                    </div>
+                  </div>
+                  <div className="grid grid-cols-2 gap-2.5">
+                    <div>
+                      <label className="mb-1 block text-slate-400">域（可选）</label>
+                      <input
+                        value={rdpDomain}
+                        onChange={(e) => setRdpDomain(e.target.value)}
+                        placeholder="WORKGROUP"
+                        className="w-full rounded-lg border border-white/10 bg-white/5 px-3 py-2 text-slate-200 outline-none focus:border-emerald-500/60"
+                      />
+                    </div>
+                    <div>
+                      <label className="mb-1 block text-slate-400">分辨率</label>
+                      <CustomSelect
+                        align="left"
+                        className="w-full py-2"
+                        value={rdpResolution}
+                        onChange={setRdpResolution}
+                        options={[
+                          { value: 'auto', label: '自适应窗口' },
+                          { value: '1920x1080', label: '1920 × 1080' },
+                          { value: '1600x900', label: '1600 × 900' },
+                          { value: '1280x720', label: '1280 × 720' },
+                          { value: '1024x768', label: '1024 × 768' },
+                        ]}
+                      />
+                    </div>
+                  </div>
+                </div>
+              )}
 
               {protocol === 'ssh' && (
                 <>

@@ -515,11 +515,7 @@ export function NotesPane({ hosts, connected, onSendCommand }: NotesPaneProps) {
                     <textarea
                       value={activeNote.content}
                       onChange={(e) => handlePatch({ content: e.target.value })}
-                      placeholder={
-                        isEn
-                          ? 'Write Markdown notes here... (# Heading, **bold**, ```bash commands```)'
-                          : '在此输入 Markdown 运维笔记...\n支持 # 标题、**加粗**、`行内代码` 以及 ```bash 代码块（预览模式支持一键执行）'
-                      }
+                      placeholder={isEn ? 'Markdown notes...' : '输入 Markdown 笔记...'}
                       className="h-full min-h-0 flex-1 resize-none bg-[var(--issh-workspace)] p-4 font-mono text-xs leading-relaxed text-[var(--issh-text)] outline-none placeholder:text-[var(--issh-faint)]"
                     />
                   )}

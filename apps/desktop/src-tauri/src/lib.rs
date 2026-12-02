@@ -1,6 +1,7 @@
 mod local_pty;
 mod metrics;
 mod protocols;
+mod rdp;
 mod sftp;
 mod ssh;
 
@@ -169,6 +170,7 @@ pub fn run() {
     let builder = tauri::Builder::default()
         .plugin(tauri_plugin_process::init())
         .manage(SshManager::default())
+        .manage(rdp::RdpManager::default())
         .manage(LocalPtyManager::default())
         .manage(ProtocolManager::default());
 
@@ -221,6 +223,14 @@ pub fn run() {
             protocols::serial_connect,
             protocols::serial_write,
             protocols::serial_close,
+            rdp::rdp_connect,
+            rdp::rdp_disconnect,
+            rdp::rdp_send_mouse,
+            rdp::rdp_send_key,
+            rdp::rdp_send_unicode,
+            rdp::rdp_send_combo,
+            rdp::rdp_set_clipboard_text,
+            rdp::rdp_upload_files,
             sftp::sftp_realpath,
             sftp::sftp_list,
             sftp::sftp_read,

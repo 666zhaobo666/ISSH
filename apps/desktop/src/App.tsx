@@ -61,6 +61,7 @@ import { PortForwardPane } from './components/PortForwardPane';
 import { KnownHostsPane } from './components/KnownHostsPane';
 import { SessionLogsPane } from './components/SessionLogsPane';
 import { NotesPane } from './components/NotesPane';
+import { RdpPane } from './components/RdpPane';
 import {
   listLocalShells,
   spawnLocalShell,
@@ -1142,7 +1143,9 @@ export function App() {
     setMobileTab('terminal');
     setMetrics(null);
 
-    void connectHostToTab(tabId, host);
+    if (host.protocol !== 'rdp') {
+      void connectHostToTab(tabId, host);
+    }
     return tabId;
   };
   connectRef.current = async (host: HostConfig) => {
@@ -2303,8 +2306,8 @@ export function App() {
           </aside>
         )}
 
-        {/* Left: Real-time System Metrics (hidden in Hosts/Keychain/Snippets view, fullscreen, or when disabled) */}
-        {!terminalFullscreen && features.metrics && (activeView === 'terminal' || activeView === 'process') && tabs.length > 0 && showMetrics && (
+        {/* Left: Real-time System Metrics (hidden in Hosts/Keychain/Snippets/RDP view, fullscreen, or when disabled) */}
+        {!terminalFullscreen && features.metrics && (activeView === 'terminal' || activeView === 'process') && tabs.length > 0 && activeTab?.host.protocol !== 'rdp' && showMetrics && (
           <>
             <MetricsSidebar
               metrics={metrics}
@@ -2474,8 +2477,9 @@ export function App() {
             activeView !== 'terminal' || tabs.length === 0 ? 'hidden' : 'flex'
           }`}
         >
-          {/* Terminal Pane */}
+          {/* Terminal / RDP Pane */}
           <section className="flex min-h-0 flex-1 flex-col bg-[#090d14]">
+            {activeTab?.host.protocol !== 'rdp' && (
             <div className="flex items-center justify-between border-b border-white/5 px-3 py-1.5 text-xs text-slate-400">
               <div className="flex min-w-0 items-center gap-2">
                 <TerminalIcon className="h-3.5 w-3.5 shrink-0 text-emerald-400" />
@@ -2551,6 +2555,7 @@ export function App() {
                 )}
               </div>
             </div>
+            )}
 
             <div className="flex min-h-0 flex-1 overflow-hidden">
               {(() => {
@@ -2655,25 +2660,43 @@ export function App() {
                               </div>
                             )}
                             <div className="min-h-0 flex-1">
-                              <TerminalPane
-                                sessionId={tab.sessionId}
-                                status={tab.status}
-                                error={tab.error}
-                                hostLabel={
-                                  tab.localShell
-                                    ? tab.localShell.name
-                                    : `${tab.host.username}@${tab.host.host}:${tab.host.port}`
-                                }
-                                active={isVisible}
-                                disableAutoFocus={features.commandInput || (inSplitMode && !isFocused)}
-                                theme={currentTheme.theme}
-                                transport={appTransport}
-                                onReady={setPtySize}
-                                onRegisterContext={(handle) => {
-                                  termContextMapRef.current.set(tab.tabId, handle);
-                                }}
-                                onReconnect={() => handleReconnect(tab)}
-                              />
+                              {tab.host.protocol === 'rdp' ? (
+                                <RdpPane
+                                  host={tab.host}
+                                  active={isVisible && activeView === 'terminal'}
+                                  isMobile={false}
+                                  onStatusChange={(st, err) => {
+                                    setTabs((prev) =>
+                                      prev.map((item) =>
+                                        item.tabId === tab.tabId
+                                          ? { ...item, status: st, error: err }
+                                          : item
+                                      )
+                                    );
+                                  }}
+                                  onCloseTab={() => void handleCloseTab(tab)}
+                                />
+                              ) : (
+                                <TerminalPane
+                                  sessionId={tab.sessionId}
+                                  status={tab.status}
+                                  error={tab.error}
+                                  hostLabel={
+                                    tab.localShell
+                                      ? tab.localShell.name
+                                      : `${tab.host.username}@${tab.host.host}:${tab.host.port}`
+                                  }
+                                  active={isVisible}
+                                  disableAutoFocus={features.commandInput || (inSplitMode && !isFocused)}
+                                  theme={currentTheme.theme}
+                                  transport={appTransport}
+                                  onReady={setPtySize}
+                                  onRegisterContext={(handle) => {
+                                    termContextMapRef.current.set(tab.tabId, handle);
+                                  }}
+                                  onReconnect={() => handleReconnect(tab)}
+                                />
+                              )}
                             </div>
                           </div>
                         );
@@ -2694,7 +2717,7 @@ export function App() {
                 );
               })()}
 
-              {activeTab && (
+              {activeTab && activeTab.host.protocol !== 'rdp' && (
                 <TerminalRightRail
                   sessionId={activeTab.sessionId}
                   isLocalSession={
@@ -2801,7 +2824,7 @@ export function App() {
                 />
               )}
             </div>
-            {features.commandInput && (
+            {features.commandInput && activeTab?.host.protocol !== 'rdp' && (
               <TerminalCommandInput
                 disabled={activeTab?.status !== 'connected'}
                 isMobile={false}
@@ -2838,8 +2861,8 @@ export function App() {
             )}
           </section>
 
-          {/* Horizontal Resize Handle + File Manager / Commands (hidden when bottom bar toggled off or fullscreen) */}
-          {showBottomPane && !terminalFullscreen && (
+          {/* Horizontal Resize Handle + File Manager / Commands (hidden when bottom bar toggled off, fullscreen, or RDP) */}
+          {showBottomPane && !terminalFullscreen && activeTab?.host.protocol !== 'rdp' && (
           <>
           <div
             role="separator"

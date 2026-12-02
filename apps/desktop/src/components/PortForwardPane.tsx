@@ -1,4 +1,4 @@
-import { useMemo, useState } from 'react';
+import { useEffect, useMemo, useState } from 'react';
 import {
   ArrowLeftRight,
   Play,
@@ -11,6 +11,7 @@ import {
 import type { HostConfig } from '@issh/core';
 import { CustomSelect } from './CustomSelect';
 import { useI18n } from '../i18n';
+import { PROFILE_LOCAL_CHANGED_EVENT } from '../cloud/syncEngine';
 import { isTauriRuntime } from '../transport/runtime';
 import {
   startSshLocalForward,
@@ -29,13 +30,15 @@ export interface SavedPortForwardRule {
   bindPort: number;
   targetHost: string;
   targetPort: number;
+  updatedAt?: number;
 }
 
-const STORAGE_KEY = 'issh.port_forwards.v1';
+export const PORT_FORWARDS_STORAGE_KEY = 'issh.port_forwards.v1';
+export const PORT_FORWARDS_UPDATED_EVENT = 'issh-port-forwards-updated';
 
 function loadRules(): SavedPortForwardRule[] {
   try {
-    const raw = localStorage.getItem(STORAGE_KEY);
+    const raw = localStorage.getItem(PORT_FORWARDS_STORAGE_KEY);
     return raw ? (JSON.parse(raw) as SavedPortForwardRule[]) : [];
   } catch {
     return [];
@@ -80,10 +83,17 @@ export function PortForwardPane({
     return m;
   }, [hosts]);
 
+  useEffect(() => {
+    const reload = () => setRules(loadRules());
+    window.addEventListener(PORT_FORWARDS_UPDATED_EVENT, reload);
+    return () => window.removeEventListener(PORT_FORWARDS_UPDATED_EVENT, reload);
+  }, []);
+
   const persist = (next: SavedPortForwardRule[]) => {
     setRules(next);
     try {
-      localStorage.setItem(STORAGE_KEY, JSON.stringify(next));
+      localStorage.setItem(PORT_FORWARDS_STORAGE_KEY, JSON.stringify(next));
+      window.dispatchEvent(new CustomEvent(PROFILE_LOCAL_CHANGED_EVENT));
     } catch {
       // ignore
     }
@@ -129,6 +139,7 @@ export function PortForwardPane({
       bindPort: bp,
       targetHost: direction === 'socks5' ? '' : targetHost.trim() || '127.0.0.1',
       targetPort: tp,
+      updatedAt: Date.now(),
     };
     persist([rule, ...rules]);
     setModalOpen(false);

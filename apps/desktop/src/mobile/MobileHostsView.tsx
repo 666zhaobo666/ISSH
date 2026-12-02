@@ -2,6 +2,8 @@ import { useEffect, useMemo, useState } from 'react';
 import {
   Copy,
   Edit3,
+  Eye,
+  EyeOff,
   MoreVertical,
   Play,
   Plus,
@@ -14,6 +16,7 @@ import {
 import type { HostConfig } from '@issh/core';
 import { useDialog } from '../components/DialogProvider';
 import { HostBadgeIcon } from '../components/HostBadges';
+import { parseQuickSshTarget } from '../components/HostsManagerPane';
 import { pushBackHandler } from '../utils/backStack';
 import { useI18n } from '../i18n';
 
@@ -43,6 +46,25 @@ export function MobileHostsView({
   const [query, setQuery] = useState('');
   const [selectedGroup, setSelectedGroup] = useState<string>('ALL');
   const [sheetHost, setSheetHost] = useState<HostConfig | null>(null);
+  const [maskIp, setMaskIp] = useState<boolean>(() => {
+    try {
+      return localStorage.getItem('issh.hosts_mask_ip.v1') === '1';
+    } catch {
+      return false;
+    }
+  });
+  const quickTarget = useMemo(() => parseQuickSshTarget(query), [query]);
+  const toggleMaskIp = () => {
+    setMaskIp((prev) => {
+      const next = !prev;
+      try {
+        localStorage.setItem('issh.hosts_mask_ip.v1', next ? '1' : '0');
+      } catch {
+        // ignore
+      }
+      return next;
+    });
+  };
 
   useEffect(() => {
     if (!sheetHost) return;
@@ -91,7 +113,13 @@ export function MobileHostsView({
             <input
               value={query}
               onChange={(e) => setQuery(e.target.value)}
-              placeholder={t('hosts.searchPlaceholder')}
+              onKeyDown={(e) => {
+                if (e.key === 'Enter' && quickTarget) {
+                  e.preventDefault();
+                  onConnect(quickTarget);
+                }
+              }}
+              placeholder="搜索主机或 ssh user@host"
               className="h-11 w-full rounded-xl border border-white/10 bg-[#090d14] pl-10 pr-10 text-sm text-slate-100 outline-none focus:border-emerald-500/60"
             />
             {query && (
@@ -104,6 +132,28 @@ export function MobileHostsView({
               </button>
             )}
           </div>
+          {quickTarget && (
+            <button
+              type="button"
+              onClick={() => onConnect(quickTarget)}
+              className="jelly-press flex h-11 shrink-0 items-center gap-1 rounded-xl bg-emerald-500 px-3 text-xs font-medium text-white active:scale-95"
+            >
+              <Play className="h-3.5 w-3.5" />
+              <span>连接</span>
+            </button>
+          )}
+          <button
+            type="button"
+            onClick={toggleMaskIp}
+            className={`jelly-press flex h-11 w-11 shrink-0 items-center justify-center rounded-xl border transition ${
+              maskIp
+                ? 'border-amber-500/40 bg-amber-500/18 text-amber-300'
+                : 'border-white/10 bg-white/5 text-slate-300'
+            }`}
+            aria-label={maskIp ? '显示 IP' : '隐藏 IP'}
+          >
+            {maskIp ? <EyeOff className="h-4 w-4" /> : <Eye className="h-4 w-4" />}
+          </button>
           {onImportHosts && (
             <button
               type="button"
@@ -182,7 +232,7 @@ export function MobileHostsView({
                       {h.name}
                     </div>
                     <div className="mt-0.5 truncate font-mono text-xs text-slate-400">
-                      {h.username}@{h.host}:{h.port}
+                      {h.username}@{maskIp ? '•••.•••.•••.•••' : h.host}:{h.port}
                     </div>
                     {h.tags && h.tags.length > 0 && (
                       <div className="mt-1.5 flex flex-wrap gap-1">

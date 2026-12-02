@@ -1,3 +1,5 @@
+import { PROFILE_LOCAL_CHANGED_EVENT } from '../cloud/syncEngine';
+
 export interface OpsNote {
   id: string;
   title: string;
@@ -30,7 +32,10 @@ function sortNotes(list: OpsNote[]): OpsNote[] {
   });
 }
 
-export function saveOpsNotes(list: OpsNote[]): OpsNote[] {
+export function saveOpsNotes(
+  list: OpsNote[],
+  options?: { notifySync?: boolean }
+): OpsNote[] {
   const sorted = sortNotes(list);
   try {
     localStorage.setItem(STORAGE_KEY, JSON.stringify(sorted));
@@ -39,6 +44,9 @@ export function saveOpsNotes(list: OpsNote[]): OpsNote[] {
   }
   if (typeof window !== 'undefined') {
     window.dispatchEvent(new CustomEvent(OPS_NOTES_UPDATED_EVENT));
+    if (options?.notifySync !== false) {
+      window.dispatchEvent(new CustomEvent(PROFILE_LOCAL_CHANGED_EVENT));
+    }
   }
   return sorted;
 }
