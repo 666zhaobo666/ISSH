@@ -657,6 +657,8 @@ export function TerminalPane({
       }
 
       if (touchMode === 'single' && e.touches.length === 1) {
+        // Prevent WebView from hijacking the drag on the very first touchmove frame
+        if (e.cancelable) e.preventDefault();
         const now = performance.now();
         const curX = e.touches[0].clientX;
         const curY = e.touches[0].clientY;
@@ -671,26 +673,26 @@ export function TerminalPane({
         if (singleAxis === 'none') {
           accumX += dx;
           accumY += dy;
-          if (totalMoved >= 6) {
-            if (Math.abs(accumY) >= Math.abs(accumX) * 0.9) {
+          if (totalMoved >= 5) {
+            if (Math.abs(accumX) > Math.abs(accumY) * 1.6) {
+              singleAxis = 'h';
+              accumY = 0;
+            } else {
               singleAxis = 'v';
               accumX = 0;
-              e.preventDefault();
+              if (document.activeElement === touchOverlayRef.current) {
+                touchOverlayRef.current?.blur();
+              }
               const initial = accumY;
               accumY = 0;
               velocityY = dy / dt;
               scrollByPixels(initial);
-            } else if (Math.abs(accumX) > Math.abs(accumY) * 1.35) {
-              singleAxis = 'h';
-              accumY = 0;
-              e.preventDefault();
             }
           }
           return;
         }
 
         if (singleAxis === 'v') {
-          e.preventDefault();
           const instVel = dy / dt;
           velocityY = velocityY * 0.4 + instVel * 0.6;
           scrollByPixels(dy);
@@ -698,7 +700,6 @@ export function TerminalPane({
         }
 
         if (singleAxis === 'h') {
-          e.preventDefault();
           if (!sid) return;
           accumX += dx;
           const hStep = 28;
@@ -757,10 +758,10 @@ export function TerminalPane({
     };
 
     const gestureTarget = paneRef.current ?? container;
-    gestureTarget.addEventListener('touchstart', onTouchStart, { passive: true });
-    gestureTarget.addEventListener('touchmove', onTouchMove, { passive: false });
-    gestureTarget.addEventListener('touchend', onTouchEnd, { passive: true });
-    gestureTarget.addEventListener('touchcancel', onTouchCancel, { passive: true });
+    gestureTarget.addEventListener('touchstart', onTouchStart, { passive: true, capture: true });
+    gestureTarget.addEventListener('touchmove', onTouchMove, { passive: false, capture: true });
+    gestureTarget.addEventListener('touchend', onTouchEnd, { passive: true, capture: true });
+    gestureTarget.addEventListener('touchcancel', onTouchCancel, { passive: true, capture: true });
 
     termRef.current = term;
     fitRef.current = fitAddon;
@@ -771,10 +772,10 @@ export function TerminalPane({
       window.removeEventListener(APP_PREFS_CHANGED_EVENT, onPrefsChanged);
       selectionDisposable.dispose();
       container.removeEventListener('mouseup', onMouseUp);
-      gestureTarget.removeEventListener('touchstart', onTouchStart);
-      gestureTarget.removeEventListener('touchmove', onTouchMove);
-      gestureTarget.removeEventListener('touchend', onTouchEnd);
-      gestureTarget.removeEventListener('touchcancel', onTouchCancel);
+      gestureTarget.removeEventListener('touchstart', onTouchStart, true);
+      gestureTarget.removeEventListener('touchmove', onTouchMove, true);
+      gestureTarget.removeEventListener('touchend', onTouchEnd, true);
+      gestureTarget.removeEventListener('touchcancel', onTouchCancel, true);
       observer.disconnect();
       writeParsedDisposable.dispose();
       scrollDisposable.dispose();

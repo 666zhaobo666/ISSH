@@ -187,11 +187,11 @@ export function PortForwardPane({
     <div className="flex h-full min-h-0 flex-col bg-[var(--issh-workspace)] p-4 sm:p-6 text-xs text-[var(--issh-text)]">
       {/* Header */}
       <div className="mb-4 flex flex-wrap items-center justify-between gap-3">
-        <div className="flex items-center gap-2.5">
-          <div className="flex h-8 w-8 items-center justify-center rounded-lg bg-emerald-500/15 text-emerald-400">
+        <div className="flex min-w-0 items-center gap-2.5">
+          <div className="flex h-8 w-8 shrink-0 items-center justify-center rounded-lg bg-emerald-500/15 text-emerald-400">
             <ArrowLeftRight className="h-4 w-4" />
           </div>
-          <div>
+          <div className="min-w-0">
             <h1 className="text-base font-semibold text-[var(--issh-text)]">
               {isEn ? 'Port Forwarding' : '端口转发'}
             </h1>
@@ -206,7 +206,7 @@ export function PortForwardPane({
         <button
           type="button"
           onClick={openModal}
-          className="jelly-press flex items-center gap-1.5 rounded-lg bg-emerald-500 px-3.5 py-1.5 font-medium text-white transition hover:bg-emerald-400"
+          className="jelly-press flex shrink-0 items-center gap-1.5 rounded-lg bg-emerald-500 px-3.5 py-1.5 font-medium text-white shadow-sm transition hover:bg-emerald-400"
         >
           <Plus className="h-3.5 w-3.5" />
           <span>{isEn ? 'New Forward' : '新建转发'}</span>
@@ -214,9 +214,9 @@ export function PortForwardPane({
       </div>
 
       {errorMsg && (
-        <div className="mb-3 flex items-center justify-between rounded-lg border border-rose-500/35 bg-rose-500/10 px-3 py-2 text-rose-300">
+        <div className="mb-3 flex items-center justify-between rounded-lg border border-rose-500/35 bg-rose-500/10 px-3 py-2 text-rose-400">
           <span>{errorMsg}</span>
-          <button type="button" onClick={() => setErrorMsg(null)} className="ml-2 text-rose-400 hover:text-white">
+          <button type="button" onClick={() => setErrorMsg(null)} className="ml-2 text-rose-400 hover:opacity-80">
             <X className="h-3.5 w-3.5" />
           </button>
         </div>
@@ -225,15 +225,15 @@ export function PortForwardPane({
       {/* List */}
       <div className="min-h-0 flex-1 overflow-y-auto">
         {rules.length === 0 ? (
-          <div className="flex h-full min-h-[260px] flex-col items-center justify-center gap-3 rounded-xl border border-dashed border-white/10 bg-[#0d121c]/60 p-6 text-center">
-            <div className="flex h-11 w-11 items-center justify-center rounded-xl bg-white/5 text-slate-400">
+          <div className="flex h-full min-h-[240px] flex-col items-center justify-center gap-3 rounded-xl border border-dashed border-[var(--issh-line)] bg-[var(--issh-surface)] p-6 text-center">
+            <div className="flex h-11 w-11 items-center justify-center rounded-xl bg-[var(--issh-surface-soft)] text-[var(--issh-muted)]">
               <ArrowLeftRight className="h-5 w-5" />
             </div>
             <div>
-              <div className="text-sm font-medium text-slate-200">
+              <div className="text-sm font-semibold text-[var(--issh-text)]">
                 {isEn ? 'No Port Forwards Yet' : '尚未添加端口转发'}
               </div>
-              <p className="mt-1 text-xs text-slate-400">
+              <p className="mt-1 text-xs text-[var(--issh-muted)]">
                 {isEn
                   ? 'Add local (-L) or remote (-R) forwarding rules through your saved SSH hosts.'
                   : '通过已保存的 SSH 主机添加本地转发 (-L) 或远程转发 (-R) 规则。'}
@@ -242,14 +242,14 @@ export function PortForwardPane({
             <button
               type="button"
               onClick={openModal}
-              className="jelly-press mt-1 flex items-center gap-1.5 rounded-lg border border-white/15 bg-white/10 px-3.5 py-1.5 font-medium text-white hover:bg-white/15"
+              className="jelly-press mt-1 flex items-center gap-1.5 rounded-lg border border-[var(--issh-line)] bg-[var(--issh-surface-soft)] px-3.5 py-1.5 font-medium text-[var(--issh-text)] hover:bg-[var(--issh-surface-hot)]"
             >
               <Plus className="h-3.5 w-3.5" />
               <span>{isEn ? 'New Forward' : '新建转发'}</span>
             </button>
           </div>
         ) : (
-          <div className="grid auto-rows-max content-start grid-cols-1 gap-2.5 lg:grid-cols-2">
+          <div className="grid auto-rows-max content-start grid-cols-1 gap-3 lg:grid-cols-2">
             {rules.map((rule) => {
               const host = hostMap.get(rule.hostId);
               const sessionId = connectedSessionByHostId[rule.hostId];
@@ -259,33 +259,33 @@ export function PortForwardPane({
               return (
                 <div
                   key={rule.id}
-                  className="flex flex-col justify-between gap-3 rounded-xl border border-white/10 bg-[#0d121c] p-3.5 transition hover:border-emerald-500/35"
+                  className="flex flex-col justify-between gap-3 rounded-xl border border-[var(--issh-line)] bg-[var(--issh-surface)] p-3.5 shadow-sm transition hover:border-emerald-500/45"
                 >
                   <div className="flex items-start justify-between gap-2">
-                    <div className="min-w-0">
+                    <div className="min-w-0 flex-1">
                       <div className="flex items-center gap-2">
                         <span
-                          className={`rounded px-1.5 py-0.5 font-mono text-[10px] font-semibold ${
+                          className={`shrink-0 rounded px-1.5 py-0.5 font-mono text-[10px] font-semibold ${
                             rule.direction === 'local'
-                              ? 'bg-sky-500/20 text-sky-300'
-                              : 'bg-violet-500/20 text-violet-300'
+                              ? 'bg-sky-500/15 text-sky-400'
+                              : 'bg-violet-500/15 text-violet-400'
                           }`}
                         >
                           {rule.direction === 'local' ? '-L 本地' : '-R 远程'}
                         </span>
-                        <span className="truncate font-medium text-slate-100">{rule.name}</span>
+                        <span className="truncate font-semibold text-[var(--issh-text)]">{rule.name}</span>
                       </div>
-                      <div className="mt-1.5 font-mono text-[11px] text-slate-400">
+                      <div className="mt-1.5 truncate font-mono text-[11px] text-[var(--issh-muted)]">
                         127.0.0.1:{rule.bindPort} → {rule.targetHost}:{rule.targetPort}
                       </div>
-                      <div className="mt-1 flex items-center gap-1.5 text-[11px] text-slate-400">
-                        <Server className="h-3 w-3 text-slate-500" />
+                      <div className="mt-1 flex items-center gap-1.5 text-[11px] text-[var(--issh-muted)]">
+                        <Server className="h-3 w-3 shrink-0 text-[var(--issh-faint)]" />
                         <span className="truncate">
                           {host ? `${host.name} (${host.host})` : isEn ? 'Deleted Host' : '主机已删除'}
                         </span>
                         <span
-                          className={`ml-1 inline-block h-1.5 w-1.5 rounded-full ${
-                            sessionId ? 'bg-emerald-400' : 'bg-slate-600'
+                          className={`ml-1 inline-block h-1.5 w-1.5 shrink-0 rounded-full ${
+                            sessionId ? 'bg-emerald-400' : 'bg-slate-500/50'
                           }`}
                         />
                       </div>
@@ -294,19 +294,19 @@ export function PortForwardPane({
                     <span
                       className={`shrink-0 rounded-full px-2 py-0.5 text-[10px] font-medium ${
                         isRunning
-                          ? 'bg-emerald-500/20 text-emerald-300'
-                          : 'bg-white/5 text-slate-400'
+                          ? 'bg-emerald-500/15 text-emerald-400'
+                          : 'bg-[var(--issh-surface-soft)] text-[var(--issh-muted)]'
                       }`}
                     >
                       {isRunning ? (isEn ? 'Running' : '运行中') : isEn ? 'Stopped' : '已停止'}
                     </span>
                   </div>
 
-                  <div className="flex items-center justify-end gap-2 border-t border-white/5 pt-2.5">
+                  <div className="flex items-center justify-end gap-2 border-t border-[var(--issh-line-subtle)] pt-2.5">
                     <button
                       type="button"
                       onClick={() => void handleDeleteRule(rule)}
-                      className="jelly-press flex items-center gap-1 rounded-md border border-white/10 px-2.5 py-1 text-[11px] text-rose-400 hover:bg-rose-500/15"
+                      className="jelly-press flex items-center gap-1 rounded-md border border-[var(--issh-line)] bg-[var(--issh-surface-soft)] px-2.5 py-1.5 text-[11px] font-medium text-rose-400 hover:bg-rose-500/15"
                     >
                       <Trash2 className="h-3 w-3" />
                       <span>{isEn ? 'Delete' : '删除'}</span>
@@ -316,7 +316,7 @@ export function PortForwardPane({
                       <button
                         type="button"
                         onClick={() => onConnectHost(host)}
-                        className="jelly-press flex items-center gap-1 rounded-md border border-sky-500/35 bg-sky-500/15 px-3 py-1 text-[11px] font-medium text-sky-300 hover:bg-sky-500/25"
+                        className="jelly-press flex items-center gap-1 rounded-md border border-sky-500/35 bg-sky-500/15 px-3 py-1.5 text-[11px] font-medium text-sky-400 hover:bg-sky-500/25"
                       >
                         <Play className="h-3 w-3" />
                         <span>{isEn ? 'Connect Host' : '先连接主机'}</span>
@@ -326,10 +326,10 @@ export function PortForwardPane({
                         type="button"
                         disabled={isBusy || !sessionId}
                         onClick={() => void handleToggleRule(rule)}
-                        className={`jelly-press flex items-center gap-1 rounded-md px-3 py-1 text-[11px] font-medium transition disabled:opacity-40 ${
+                        className={`jelly-press flex items-center gap-1 rounded-md px-3 py-1.5 text-[11px] font-medium transition disabled:opacity-40 ${
                           isRunning
-                            ? 'bg-rose-500/20 text-rose-300 hover:bg-rose-500 hover:text-white'
-                            : 'bg-emerald-500/20 text-emerald-300 hover:bg-emerald-500 hover:text-white'
+                            ? 'bg-rose-500 text-white hover:bg-rose-400'
+                            : 'bg-emerald-500 text-white hover:bg-emerald-400'
                         }`}
                       >
                         {isRunning ? (
@@ -354,7 +354,7 @@ export function PortForwardPane({
       </div>
 
       {/* Footer count */}
-      <div className="mt-3 border-t border-white/10 pt-2 text-[11px] text-slate-500">
+      <div className="mt-3 border-t border-[var(--issh-line)] pt-2 text-[11px] text-[var(--issh-muted)]">
         {isEn ? `${rules.length} forwarding rule(s)` : `${rules.length} 个转发规则`}
       </div>
 
@@ -362,20 +362,20 @@ export function PortForwardPane({
       {modalOpen && (
         <div
           onClick={() => setModalOpen(false)}
-          className="fixed inset-0 z-50 flex items-center justify-center bg-black/65 p-4 backdrop-blur-sm"
+          className="fixed inset-0 z-50 flex items-center justify-center bg-black/55 p-4 backdrop-blur-sm"
         >
           <div
             onClick={(e) => e.stopPropagation()}
-            className="jelly-modal-enter w-full max-w-md rounded-2xl border border-white/15 bg-[#121826] p-5 shadow-2xl"
+            className="jelly-modal-enter max-h-[90vh] w-full max-w-md overflow-y-auto rounded-2xl border border-[var(--issh-line)] bg-[var(--issh-surface)] p-5 text-[var(--issh-text)] shadow-2xl"
           >
             <div className="mb-4 flex items-center justify-between">
-              <h2 className="text-sm font-semibold text-white">
+              <h2 className="text-sm font-semibold text-[var(--issh-text)]">
                 {isEn ? 'New Port Forward' : '新建端口转发'}
               </h2>
               <button
                 type="button"
                 onClick={() => setModalOpen(false)}
-                className="rounded-md p-1 text-slate-400 hover:bg-white/10 hover:text-white"
+                className="rounded-md p-1 text-[var(--issh-muted)] hover:bg-[var(--issh-surface-soft)] hover:text-[var(--issh-text)]"
               >
                 <X className="h-4 w-4" />
               </button>
@@ -383,20 +383,20 @@ export function PortForwardPane({
 
             <div className="space-y-3.5">
               <div>
-                <label className="mb-1 block text-xs text-slate-300">
+                <label className="mb-1 block text-xs font-medium text-[var(--issh-text)]">
                   {isEn ? 'Rule Name (optional)' : '规则名称（可选）'}
                 </label>
                 <input
                   value={name}
                   onChange={(e) => setName(e.target.value)}
                   placeholder={isEn ? 'e.g. MySQL Tunnel' : '如：访问内网 MySQL'}
-                  className="w-full rounded-lg border border-white/10 bg-[#090d14] px-3 py-1.5 text-xs text-slate-100 outline-none focus:border-emerald-500"
+                  className="w-full rounded-lg border border-[var(--issh-line)] bg-[var(--issh-surface-soft)] px-3 py-2 text-xs text-[var(--issh-text)] outline-none placeholder:text-[var(--issh-faint)] focus:border-emerald-500"
                 />
               </div>
 
-              <div className="grid grid-cols-2 gap-3">
+              <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
                 <div>
-                  <label className="mb-1 block text-xs text-slate-300">
+                  <label className="mb-1 block text-xs font-medium text-[var(--issh-text)]">
                     {isEn ? 'SSH Host' : 'SSH 主机'}
                   </label>
                   <CustomSelect
@@ -409,7 +409,7 @@ export function PortForwardPane({
                   />
                 </div>
                 <div>
-                  <label className="mb-1 block text-xs text-slate-300">
+                  <label className="mb-1 block text-xs font-medium text-[var(--issh-text)]">
                     {isEn ? 'Direction' : '转发类型'}
                   </label>
                   <CustomSelect
@@ -423,38 +423,38 @@ export function PortForwardPane({
                 </div>
               </div>
 
-              <div className="grid grid-cols-3 gap-2.5">
+              <div className="grid grid-cols-1 gap-2.5 sm:grid-cols-3">
                 <div>
-                  <label className="mb-1 block text-xs text-slate-300">
+                  <label className="mb-1 block text-xs font-medium text-[var(--issh-text)]">
                     {isEn ? 'Listen Port' : '监听端口'}
                   </label>
                   <input
                     value={bindPort}
                     onChange={(e) => setBindPort(e.target.value)}
                     placeholder="8080"
-                    className="w-full rounded-lg border border-white/10 bg-[#090d14] px-2.5 py-1.5 font-mono text-xs text-slate-100 outline-none focus:border-emerald-500"
+                    className="w-full rounded-lg border border-[var(--issh-line)] bg-[var(--issh-surface-soft)] px-2.5 py-2 font-mono text-xs text-[var(--issh-text)] outline-none placeholder:text-[var(--issh-faint)] focus:border-emerald-500"
                   />
                 </div>
                 <div>
-                  <label className="mb-1 block text-xs text-slate-300">
+                  <label className="mb-1 block text-xs font-medium text-[var(--issh-text)]">
                     {isEn ? 'Target Host' : '目标地址'}
                   </label>
                   <input
                     value={targetHost}
                     onChange={(e) => setTargetHost(e.target.value)}
                     placeholder="127.0.0.1"
-                    className="w-full rounded-lg border border-white/10 bg-[#090d14] px-2.5 py-1.5 font-mono text-xs text-slate-100 outline-none focus:border-emerald-500"
+                    className="w-full rounded-lg border border-[var(--issh-line)] bg-[var(--issh-surface-soft)] px-2.5 py-2 font-mono text-xs text-[var(--issh-text)] outline-none placeholder:text-[var(--issh-faint)] focus:border-emerald-500"
                   />
                 </div>
                 <div>
-                  <label className="mb-1 block text-xs text-slate-300">
+                  <label className="mb-1 block text-xs font-medium text-[var(--issh-text)]">
                     {isEn ? 'Target Port' : '目标端口'}
                   </label>
                   <input
                     value={targetPort}
                     onChange={(e) => setTargetPort(e.target.value)}
                     placeholder="80"
-                    className="w-full rounded-lg border border-white/10 bg-[#090d14] px-2.5 py-1.5 font-mono text-xs text-slate-100 outline-none focus:border-emerald-500"
+                    className="w-full rounded-lg border border-[var(--issh-line)] bg-[var(--issh-surface-soft)] px-2.5 py-2 font-mono text-xs text-[var(--issh-text)] outline-none placeholder:text-[var(--issh-faint)] focus:border-emerald-500"
                   />
                 </div>
               </div>
@@ -463,7 +463,7 @@ export function PortForwardPane({
                 <button
                   type="button"
                   onClick={() => setModalOpen(false)}
-                  className="rounded-lg border border-white/10 bg-white/5 px-3.5 py-1.5 text-slate-300 hover:bg-white/10"
+                  className="rounded-lg border border-[var(--issh-line)] bg-[var(--issh-surface-soft)] px-3.5 py-1.5 font-medium text-[var(--issh-text)] hover:bg-[var(--issh-surface-hot)]"
                 >
                   {isEn ? 'Cancel' : '取消'}
                 </button>

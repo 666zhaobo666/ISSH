@@ -164,6 +164,15 @@ html:not(.light) .bg-\[\#141c2b\] {
 }
 
 /* Native touch selection directly inside live xterm.js DOM renderer (no fullscreen copy overlay) */
+.issh-touch-terminal,
+.issh-touch-terminal .xterm,
+.issh-touch-terminal .xterm-viewport,
+.issh-touch-terminal .xterm-screen,
+.issh-touch-terminal .issh-touch-overlay {
+  touch-action: none !important;
+  overscroll-behavior: none !important;
+}
+
 .issh-touch-terminal .xterm,
 .issh-touch-terminal .xterm-screen,
 .issh-touch-terminal .xterm-rows,
@@ -246,7 +255,9 @@ html.light .bg-\[\#0a0e17\] {
 html.light .bg-\[\#0e1420\],
 html.light .bg-\[\#0e1420\]\/95,
 html.light .bg-\[\#0c111b\],
-html.light .bg-\[\#0d121c\] {
+html.light .bg-\[\#0d121c\],
+html.light .bg-\[\#0d121c\]\/60,
+html.light .bg-\[\#121826\] {
   background-color: #ffffff !important;
 }
 
@@ -330,6 +341,7 @@ html.light .text-sky-400 {
   color: #0284c7 !important;
 }
 
+html.light .text-emerald-200,
 html.light .text-emerald-300,
 html.light .text-emerald-400 {
   color: #059669 !important;
@@ -363,12 +375,18 @@ html.light .text-cyan-300 {
 
 /* Keep solid primary button text white in light mode */
 html.light .bg-sky-500,
-html.light .bg-rose-500 {
+html.light .bg-rose-500,
+html.light .bg-emerald-500 {
   color: #ffffff !important;
 }
 html.light .bg-sky-500 *,
-html.light .bg-rose-500 * {
+html.light .bg-rose-500 *,
+html.light .bg-emerald-500 * {
   color: #ffffff !important;
+}
+
+html.light .divide-white\/5 > :not([hidden]) ~ :not([hidden]) {
+  border-color: #e2e8f0 !important;
 }
 
 /* Light mode: markdown 后代选择器（.ai-markdown [&_...]）硬编码了深色文字色，
