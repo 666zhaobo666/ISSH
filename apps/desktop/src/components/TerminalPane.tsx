@@ -84,6 +84,8 @@ interface TerminalPaneProps {
   onReady?: (size: PtySize) => void;
   onRegisterContext?: (handle: TerminalContextHandle) => void;
   onReconnect?: () => void;
+  /** Optional input transformer (e.g. mobile sticky/held Ctrl & Alt modifiers). */
+  transformInput?: (data: string) => string;
 }
 
 export function TerminalPane({
@@ -98,6 +100,7 @@ export function TerminalPane({
   onReady,
   onRegisterContext,
   onReconnect,
+  transformInput,
 }: TerminalPaneProps) {
   const paneRef = useRef<HTMLDivElement>(null);
   const containerRef = useRef<HTMLDivElement>(null);
@@ -126,6 +129,8 @@ export function TerminalPane({
   const utf8EncoderRef = useRef(new TextEncoder());
   const themeRef = useRef<ITheme>(theme);
   themeRef.current = theme;
+  const transformInputRef = useRef(transformInput);
+  transformInputRef.current = transformInput;
   const videoRecorderRef = useRef<TerminalVideoRecorder>(new TerminalVideoRecorder());
   const isTouchEnv = detectTouchEnvironment();
   sessionIdRef.current = sessionId;
@@ -457,7 +462,10 @@ export function TerminalPane({
     const dataDisposable = term.onData((data) => {
       const sid = sessionIdRef.current;
       if (sid) {
-        void transport.writePty(sid, data);
+        const payload = transformInputRef.current ? transformInputRef.current(data) : data;
+        if (payload) {
+          void transport.writePty(sid, payload);
+        }
       }
     });
 
@@ -482,14 +490,17 @@ export function TerminalPane({
     container.addEventListener('mouseup', onMouseUp);
 
     // Termius-style mobile/tablet touch gestures (disabled while native text selection is active):
+    // - 1-finger vertical swipe: Smooth continuous scroll with momentum inertia
     // - 1-finger horizontal swipe: Left/Right arrow cursor control
-    // - 1-finger vertical swipe: Scroll terminal buffer (up/down)
     // - 2-finger pinch: Zoom terminal font size (9px ~ 22px, persisted)
     // - 2-finger vertical swipe: Up/Down arrow command history switching
     // - Double-tap: Tab autocomplete & focus
     let touchMode: 'none' | 'single' | 'history' | 'pinch' = 'none';
+    let singleAxis: 'none' | 'v' | 'h' = 'none';
     let lastX = 0;
     let lastY = 0;
+    let lastMoveTime = 0;
+    let velocityY = 0; // px/ms
     let accumX = 0;
     let accumY = 0;
     let totalMoved = 0;
@@ -498,6 +509,61 @@ export function TerminalPane({
     let lastTapY = 0;
     let pinchStartDist = 0;
     let pinchBaseFontSize = term.options.fontSize ?? DEFAULT_TERM_FONT_SIZE;
+    let inertiaRafId: number | null = null;
+
+    const stopInertia = () => {
+      if (inertiaRafId !== null) {
+        window.cancelAnimationFrame(inertiaRafId);
+        inertiaRafId = null;
+      }
+      velocityY = 0;
+    };
+
+    const getRowHeight = (): number => {
+      const firstRowEl = container.querySelector<HTMLElement>('.xterm-rows > div');
+      const h = firstRowEl?.getBoundingClientRect().height ?? 0;
+      if (h > 8 && h < 64) return h;
+      return Math.max(14, Math.round((term.options.fontSize ?? DEFAULT_TERM_FONT_SIZE) * 1.35));
+    };
+
+    const scrollByPixels = (deltaPx: number) => {
+      accumY += deltaPx;
+      const rowH = getRowHeight();
+      const lines = Math.trunc(accumY / rowH);
+      if (lines === 0) return;
+      accumY -= lines * rowH;
+      if (term.buffer.active.type === 'alternate') {
+        const sid = sessionIdRef.current;
+        if (sid) {
+          // Natural scroll in alternate screen (vim/less/htop): drag down -> up arrow, drag up -> down arrow
+          const seq = lines > 0 ? '\x1b[A' : '\x1b[B';
+          void transport.writePty(sid, seq.repeat(Math.abs(lines)));
+        }
+      } else {
+        // Natural touch scroll: drag down (positive) pulls older lines down (-lines); drag up pushes newer lines up
+        term.scrollLines(-lines);
+      }
+    };
+
+    const startInertia = (initialVelocityY: number) => {
+      stopInertia();
+      velocityY = Math.max(-4.5, Math.min(4.5, initialVelocityY));
+      let prevTime = performance.now();
+      const stepFrame = (now: number) => {
+        const dt = Math.min(32, Math.max(1, now - prevTime));
+        prevTime = now;
+        scrollByPixels(velocityY * dt);
+        velocityY *= Math.pow(0.92, dt / 16);
+        if (Math.abs(velocityY) < 0.04) {
+          inertiaRafId = null;
+          velocityY = 0;
+          syncTouchOverlay();
+          return;
+        }
+        inertiaRafId = window.requestAnimationFrame(stepFrame);
+      };
+      inertiaRafId = window.requestAnimationFrame(stepFrame);
+    };
 
     const getTouchDist = (t0: Touch, t1: Touch) =>
       Math.hypot(t1.clientX - t0.clientX, t1.clientY - t0.clientY);
@@ -505,25 +571,32 @@ export function TerminalPane({
     const hasNativeSelection = () => (window.getSelection()?.toString() ?? '').length > 0;
 
     const onTouchStart = (e: TouchEvent) => {
+      stopInertia();
       if (hasNativeSelection()) {
         touchMode = 'none';
+        singleAxis = 'none';
         return;
       }
       if (e.touches.length === 1) {
         touchMode = 'single';
+        singleAxis = 'none';
         lastX = e.touches[0].clientX;
         lastY = e.touches[0].clientY;
+        lastMoveTime = performance.now();
+        velocityY = 0;
         accumX = 0;
         accumY = 0;
         totalMoved = 0;
       } else if (e.touches.length === 2) {
         touchMode = 'history';
+        singleAxis = 'none';
         lastY = (e.touches[0].clientY + e.touches[1].clientY) / 2;
         accumY = 0;
         pinchStartDist = getTouchDist(e.touches[0], e.touches[1]);
         pinchBaseFontSize = term.options.fontSize ?? DEFAULT_TERM_FONT_SIZE;
       } else {
         touchMode = 'none';
+        singleAxis = 'none';
       }
     };
 
@@ -584,40 +657,57 @@ export function TerminalPane({
       }
 
       if (touchMode === 'single' && e.touches.length === 1) {
+        const now = performance.now();
         const curX = e.touches[0].clientX;
         const curY = e.touches[0].clientY;
         const dx = curX - lastX;
         const dy = curY - lastY;
+        const dt = Math.max(1, now - lastMoveTime);
         lastX = curX;
         lastY = curY;
+        lastMoveTime = now;
         totalMoved += Math.abs(dx) + Math.abs(dy);
-        accumX += dx;
-        accumY += dy;
 
-        // 1-finger vertical swipe: scroll terminal buffer (up/down)
-        const vStep = 20;
-        if (Math.abs(accumY) >= vStep && Math.abs(accumY) > Math.abs(accumX) * 1.2) {
-          e.preventDefault();
-          const lines = Math.trunc(accumY / vStep);
-          // swipe up (negative accumY) -> scroll up to older content; swipe down -> newer
-          term.scrollLines(-lines);
-          syncTouchOverlay();
-          accumY -= lines * vStep;
-          accumX = 0;
+        if (singleAxis === 'none') {
+          accumX += dx;
+          accumY += dy;
+          if (totalMoved >= 6) {
+            if (Math.abs(accumY) >= Math.abs(accumX) * 0.9) {
+              singleAxis = 'v';
+              accumX = 0;
+              e.preventDefault();
+              const initial = accumY;
+              accumY = 0;
+              velocityY = dy / dt;
+              scrollByPixels(initial);
+            } else if (Math.abs(accumX) > Math.abs(accumY) * 1.35) {
+              singleAxis = 'h';
+              accumY = 0;
+              e.preventDefault();
+            }
+          }
           return;
         }
 
-        if (!sid) return;
-        const hStep = 28;
-
-        // 1-finger horizontal swipe: Left/Right arrow cursor control
-        if (Math.abs(accumX) >= hStep && Math.abs(accumX) > Math.abs(accumY) * 1.2) {
+        if (singleAxis === 'v') {
           e.preventDefault();
-          const steps = Math.trunc(accumX / hStep);
-          const seq = steps > 0 ? '\x1b[C' : '\x1b[D';
-          void transport.writePty(sid, seq.repeat(Math.abs(steps)));
-          accumX -= steps * hStep;
-          accumY = 0;
+          const instVel = dy / dt;
+          velocityY = velocityY * 0.4 + instVel * 0.6;
+          scrollByPixels(dy);
+          return;
+        }
+
+        if (singleAxis === 'h') {
+          e.preventDefault();
+          if (!sid) return;
+          accumX += dx;
+          const hStep = 28;
+          if (Math.abs(accumX) >= hStep) {
+            const steps = Math.trunc(accumX / hStep);
+            const seq = steps > 0 ? '\x1b[C' : '\x1b[D';
+            void transport.writePty(sid, seq.repeat(Math.abs(steps)));
+            accumX -= steps * hStep;
+          }
         }
       }
     };
@@ -625,9 +715,17 @@ export function TerminalPane({
     const onTouchEnd = (e: TouchEvent) => {
       if (hasNativeSelection()) {
         touchMode = 'none';
+        singleAxis = 'none';
         return;
       }
-      if (touchMode === 'single' && totalMoved < 16 && e.changedTouches.length === 1) {
+      if (touchMode === 'single' && singleAxis === 'v') {
+        const idleMs = performance.now() - lastMoveTime;
+        if (idleMs < 90 && Math.abs(velocityY) > 0.14) {
+          startInertia(velocityY);
+        } else {
+          syncTouchOverlay();
+        }
+      } else if (touchMode === 'single' && totalMoved < 16 && e.changedTouches.length === 1) {
         const now = Date.now();
         const tx = e.changedTouches[0].clientX;
         const ty = e.changedTouches[0].clientY;
@@ -648,18 +746,27 @@ export function TerminalPane({
       }
       if (e.touches.length === 0) {
         touchMode = 'none';
+        singleAxis = 'none';
       }
+    };
+
+    const onTouchCancel = () => {
+      stopInertia();
+      touchMode = 'none';
+      singleAxis = 'none';
     };
 
     const gestureTarget = paneRef.current ?? container;
     gestureTarget.addEventListener('touchstart', onTouchStart, { passive: true });
     gestureTarget.addEventListener('touchmove', onTouchMove, { passive: false });
     gestureTarget.addEventListener('touchend', onTouchEnd, { passive: true });
+    gestureTarget.addEventListener('touchcancel', onTouchCancel, { passive: true });
 
     termRef.current = term;
     fitRef.current = fitAddon;
 
     return () => {
+      stopInertia();
       if (syncRafId !== null) window.cancelAnimationFrame(syncRafId);
       window.removeEventListener(APP_PREFS_CHANGED_EVENT, onPrefsChanged);
       selectionDisposable.dispose();
@@ -667,6 +774,7 @@ export function TerminalPane({
       gestureTarget.removeEventListener('touchstart', onTouchStart);
       gestureTarget.removeEventListener('touchmove', onTouchMove);
       gestureTarget.removeEventListener('touchend', onTouchEnd);
+      gestureTarget.removeEventListener('touchcancel', onTouchCancel);
       observer.disconnect();
       writeParsedDisposable.dispose();
       scrollDisposable.dispose();
@@ -815,7 +923,8 @@ export function TerminalPane({
       }}
       style={{
         backgroundColor: theme.background ?? '#090d14',
-        touchAction: isTouchEnv ? 'auto' : 'none',
+        touchAction: 'none',
+        overscrollBehavior: 'none',
       }}
       className={`relative h-full w-full overflow-hidden px-2 py-1.5 ${
         isTouchEnv ? 'issh-touch-terminal' : ''
@@ -876,6 +985,7 @@ export function TerminalPane({
             WebkitTextSizeAdjust: 'none',
             textSizeAdjust: 'none',
             whiteSpace: 'pre',
+            touchAction: 'none',
           }}
           className="issh-touch-overlay absolute z-10 overflow-hidden outline-none"
         />

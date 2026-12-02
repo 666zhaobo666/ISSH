@@ -333,18 +333,28 @@ export function TerminalCommandInput({
     }
   }, [isMobile, disabled, collapsed, focusKey]);
 
+  const keepInputFocusedOnMobile = () => {
+    if (!isMobile) return;
+    textareaRef.current?.focus({ preventScroll: true });
+    window.requestAnimationFrame(() => {
+      textareaRef.current?.focus({ preventScroll: true });
+    });
+  };
+
   const handleSend = () => {
     if (disabled) return;
     // Empty input sends a plain Enter (\r), matching native terminal Enter behavior
     if (!value.trim()) {
       onExecute('\r');
       setValue('');
+      keepInputFocusedOnMobile();
       return;
     }
     const payload = prepareCommandForPty(value);
     if (!payload) {
       onExecute('\r');
       setValue('');
+      keepInputFocusedOnMobile();
       return;
     }
     onExecute(payload);
@@ -356,6 +366,7 @@ export function TerminalCommandInput({
     }
     setHistIdx(-1);
     setValue('');
+    keepInputFocusedOnMobile();
   };
 
   const handleKeyDown = (e: React.KeyboardEvent<HTMLTextAreaElement>) => {
@@ -535,7 +546,12 @@ export function TerminalCommandInput({
           </div>
           <button
             type="button"
-            onClick={() => setValue('')}
+            onMouseDown={(e) => e.preventDefault()}
+            onPointerDown={(e) => e.preventDefault()}
+            onClick={() => {
+              setValue('');
+              keepInputFocusedOnMobile();
+            }}
             className="flex items-center gap-0.5 rounded px-1.5 py-0.5 text-slate-400 hover:bg-white/10 hover:text-white"
           >
             <X className="h-3 w-3" /> 清空
@@ -611,7 +627,12 @@ export function TerminalCommandInput({
         {value && lineCount === 1 && (
           <button
             type="button"
-            onClick={() => setValue('')}
+            onMouseDown={(e) => e.preventDefault()}
+            onPointerDown={(e) => e.preventDefault()}
+            onClick={() => {
+              setValue('');
+              keepInputFocusedOnMobile();
+            }}
             title="清空"
             className="flex h-9 w-8 shrink-0 items-center justify-center rounded-lg text-slate-400 hover:bg-white/10 hover:text-white"
           >
@@ -619,10 +640,12 @@ export function TerminalCommandInput({
           </button>
         )}
 
-        {/* Send button (empty input also allowed -> sends Enter \r) */}
+        {/* Send button (empty input also allowed -> sends Enter \r; keeps virtual keyboard open on mobile) */}
         <button
           type="button"
           disabled={disabled}
+          onMouseDown={(e) => e.preventDefault()}
+          onPointerDown={(e) => e.preventDefault()}
           onClick={handleSend}
           title={isMobile ? '发送（空内容发送回车）' : '发送命令 / 空内容回车 (Enter)'}
           className="flex h-8 shrink-0 items-center justify-center gap-1 rounded-lg bg-sky-500 px-2.5 text-xs font-medium text-white transition hover:bg-sky-400 active:scale-95 disabled:opacity-40"
