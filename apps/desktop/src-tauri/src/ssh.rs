@@ -1115,6 +1115,148 @@ pub async fn ssh_stop_local_forward(
     Ok(())
 }
 
+/// Start a real RFC 1928 SOCKS5 dynamic proxy (`ssh -D 127.0.0.1:<local_port>`) over an active SSH session.
+#[tauri::command]
+pub async fn ssh_start_socks5_proxy(
+    state: State<'_, SshManager>,
+    session_id: String,
+    local_port: u16,
+) -> Result<(), String> {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    let session = state.get_session(&session_id).await?;
+    let listener = tokio::net::TcpListener::bind(("127.0.0.1", local_port))
+        .await
+        .map_err(|e| format!("无法监听本地端口 127.0.0.1:{local_port} ({e})"))?;
+
+    let handle_arc = session.handle.clone();
+    let task = tokio::spawn(async move {
+        while let Ok((mut tcp, peer)) = listener.accept().await {
+            let h = handle_arc.clone();
+            tokio::spawn(async move {
+                // 1. Greeting: VER(1) + NMETHODS(1) + METHODS(NMETHODS)
+                let mut head = [0u8; 2];
+                if tcp.read_exact(&mut head).await.is_err() || head[0] != 0x05 {
+                    return;
+                }
+                let nmethods = head[1] as usize;
+                let mut methods = vec![0u8; nmethods];
+                if nmethods > 0 && tcp.read_exact(&mut methods).await.is_err() {
+                    return;
+                }
+                // Reply: VER=0x05, METHOD=0x00 (No Authentication Required)
+                if tcp.write_all(&[0x05, 0x00]).await.is_err() {
+                    return;
+                }
+
+                // 2. Request: VER(1) + CMD(1) + RSV(1) + ATYP(1)
+                let mut req = [0u8; 4];
+                if tcp.read_exact(&mut req).await.is_err() || req[0] != 0x05 {
+                    return;
+                }
+                if req[1] != 0x01 {
+                    // Only CONNECT (0x01) supported
+                    let _ = tcp
+                        .write_all(&[0x05, 0x07, 0x00, 0x01, 0, 0, 0, 0, 0, 0])
+                        .await;
+                    return;
+                }
+
+                let dst_host = match req[3] {
+                    0x01 => {
+                        let mut ip = [0u8; 4];
+                        if tcp.read_exact(&mut ip).await.is_err() {
+                            return;
+                        }
+                        std::net::Ipv4Addr::from(ip).to_string()
+                    }
+                    0x03 => {
+                        let mut len_buf = [0u8; 1];
+                        if tcp.read_exact(&mut len_buf).await.is_err() {
+                            return;
+                        }
+                        let mut domain = vec![0u8; len_buf[0] as usize];
+                        if tcp.read_exact(&mut domain).await.is_err() {
+                            return;
+                        }
+                        String::from_utf8_lossy(&domain).into_owned()
+                    }
+                    0x04 => {
+                        let mut ip = [0u8; 16];
+                        if tcp.read_exact(&mut ip).await.is_err() {
+                            return;
+                        }
+                        std::net::Ipv6Addr::from(ip).to_string()
+                    }
+                    _ => {
+                        let _ = tcp
+                            .write_all(&[0x05, 0x08, 0x00, 0x01, 0, 0, 0, 0, 0, 0])
+                            .await;
+                        return;
+                    }
+                };
+
+                let mut port_buf = [0u8; 2];
+                if tcp.read_exact(&mut port_buf).await.is_err() {
+                    return;
+                }
+                let dst_port = u16::from_be_bytes(port_buf) as u32;
+
+                // 3. Open SSH direct-tcpip channel to target
+                let channel_res = {
+                    let guard = h.lock().await;
+                    guard
+                        .channel_open_direct_tcpip(
+                            dst_host,
+                            dst_port,
+                            peer.ip().to_string(),
+                            peer.port() as u32,
+                        )
+                        .await
+                };
+
+                match channel_res {
+                    Ok(channel) => {
+                        if tcp
+                            .write_all(&[0x05, 0x00, 0x00, 0x01, 0, 0, 0, 0, 0, 0])
+                            .await
+                            .is_err()
+                        {
+                            return;
+                        }
+                        let mut ssh_stream = channel.into_stream();
+                        let _ = tokio::io::copy_bidirectional(&mut tcp, &mut ssh_stream).await;
+                    }
+                    Err(_) => {
+                        let _ = tcp
+                            .write_all(&[0x05, 0x05, 0x00, 0x01, 0, 0, 0, 0, 0, 0])
+                            .await;
+                    }
+                }
+            });
+        }
+    });
+
+    let mut map = session.local_forwards.lock().await;
+    if let Some(old) = map.insert(local_port, task) {
+        old.abort();
+    }
+    Ok(())
+}
+
+#[tauri::command]
+pub async fn ssh_stop_socks5_proxy(
+    state: State<'_, SshManager>,
+    session_id: String,
+    local_port: u16,
+) -> Result<(), String> {
+    let session = state.get_session(&session_id).await?;
+    if let Some(task) = session.local_forwards.lock().await.remove(&local_port) {
+        task.abort();
+    }
+    Ok(())
+}
+
 #[tauri::command]
 pub async fn ssh_respond_auth_prompt(
     state: State<'_, SshManager>,

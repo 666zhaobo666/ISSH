@@ -15,6 +15,7 @@ import {
   type AppPreferences,
 } from '../utils/appPreferences';
 import { TerminalVideoRecorder } from '../utils/terminalVideoRecorder';
+import { appendSessionLogChunk } from '../utils/sessionLogs';
 
 const STRIP_ANSI_FOR_CTX =
   /\x1b\[[0-9;?]*[ -/]*[@-~]|\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)|\x1b[@-Z\\-_]/g;
@@ -989,6 +990,11 @@ export function TerminalPane({
         .replace(STRIP_ANSI_FOR_CTX, '')
         .replace(/\r/g, '');
       if (rawText) {
+        appendSessionLogChunk(
+          sessionId,
+          { hostName: hostLabel, address: hostLabel },
+          rawText
+        );
         const buf = lineBufferRef.current;
         const parts = rawText.split('\n');
         if (buf.length > 0 && parts.length > 0) {

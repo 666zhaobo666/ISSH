@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
 	"os"
 	"path"
@@ -145,21 +146,60 @@ func (s *sshSession) close() {
 }
 
 type Gateway struct {
-	srv            *api.Server
-	mu             sync.RWMutex
-	sessions       map[string]*sshSession
-	promptsMu      sync.Mutex
-	pendingPrompts map[string]chan []string
+	srv             *api.Server
+	mu              sync.RWMutex
+	sessions        map[string]*sshSession
+	promptsMu       sync.Mutex
+	pendingPrompts  map[string]chan []string
+	hostKeysMu      sync.Mutex
+	pendingHostKeys map[string]chan bool
 }
 
 func NewGateway(srv *api.Server) *Gateway {
 	g := &Gateway{
-		srv:            srv,
-		sessions:       map[string]*sshSession{},
-		pendingPrompts: map[string]chan []string{},
+		srv:             srv,
+		sessions:        map[string]*sshSession{},
+		pendingPrompts:  map[string]chan []string{},
+		pendingHostKeys: map[string]chan bool{},
 	}
 	go g.reaperLoop()
 	return g
+}
+
+func (g *Gateway) makeHostKeyCallback(host string, port int, send func(wsMessage)) ssh.HostKeyCallback {
+	return func(hostname string, remote net.Addr, key ssh.PublicKey) error {
+		reqID := fmt.Sprintf("hk-%d", time.Now().UnixNano())
+		ch := make(chan bool, 1)
+		g.hostKeysMu.Lock()
+		g.pendingHostKeys[reqID] = ch
+		g.hostKeysMu.Unlock()
+		defer func() {
+			g.hostKeysMu.Lock()
+			delete(g.pendingHostKeys, reqID)
+			g.hostKeysMu.Unlock()
+		}()
+
+		send(wsMessage{
+			Type: "host_key_verify",
+			Data: map[string]any{
+				"requestId":   reqID,
+				"host":        host,
+				"port":        port,
+				"keyType":     key.Type(),
+				"fingerprint": ssh.FingerprintSHA256(key),
+			},
+		})
+
+		select {
+		case trusted := <-ch:
+			if !trusted {
+				return errors.New("主机密钥未获信任，连接已取消")
+			}
+			return nil
+		case <-time.After(65 * time.Second):
+			return errors.New("等待主机密钥指纹确认超时")
+		}
+	}
 }
 
 func (g *Gateway) makeKeyboardInteractive(host, username string, send func(wsMessage)) ssh.AuthMethod {
@@ -374,6 +414,25 @@ func (g *Gateway) dispatch(
 		}
 		return map[string]bool{"ok": true}, nil
 
+	case "host_key_response":
+		var p struct {
+			RequestID string `json:"requestId"`
+			Trusted   bool   `json:"trusted"`
+		}
+		if err := json.Unmarshal(req.Payload, &p); err != nil {
+			return nil, err
+		}
+		g.hostKeysMu.Lock()
+		ch, ok := g.pendingHostKeys[p.RequestID]
+		if ok {
+			delete(g.pendingHostKeys, p.RequestID)
+		}
+		g.hostKeysMu.Unlock()
+		if ok {
+			ch <- p.Trusted
+		}
+		return map[string]bool{"ok": true}, nil
+
 	case "attach":
 		sess, err := g.getUserSession(userID, req.SessionID)
 		if err != nil {
@@ -414,8 +473,9 @@ func (g *Gateway) dispatch(
 				PrivateKey string `json:"privateKey"`
 				Passphrase string `json:"passphrase"`
 			} `json:"auth"`
-			Cols int `json:"cols"`
-			Rows int `json:"rows"`
+			Cols             int  `json:"cols"`
+			Rows             int  `json:"rows"`
+			KnownHostsVerify bool `json:"knownHostsVerify"`
 		}
 		if err := json.Unmarshal(req.Payload, &p); err != nil {
 			return nil, err
@@ -458,16 +518,38 @@ func (g *Gateway) dispatch(
 			authMethods = append(authMethods, ssh.Password(p.Auth.Password), kbAuth)
 		}
 
+		hostKeyCb := ssh.InsecureIgnoreHostKey()
+		if p.KnownHostsVerify {
+			hostKeyCb = g.makeHostKeyCallback(p.Host, p.Port, send)
+		}
 		clientCfg := &ssh.ClientConfig{
 			User:            p.Username,
 			Auth:            authMethods,
-			HostKeyCallback: ssh.InsecureIgnoreHostKey(),
+			HostKeyCallback: hostKeyCb,
 			Timeout:         12 * time.Second,
 		}
 		addr := fmt.Sprintf("%s:%d", p.Host, p.Port)
-		client, err := ssh.Dial("tcp", addr, clientCfg)
-		if err != nil {
-			return nil, fmt.Errorf("SSH 连接失败: %w", err)
+		var client *ssh.Client
+		if p.KnownHostsVerify {
+			// Dial TCP with 12s timeout so unreachable hosts fail fast,
+			// while interactive host-key / 2FA verification gets full user response window.
+			rawConn, dialErr := net.DialTimeout("tcp", addr, 12*time.Second)
+			if dialErr != nil {
+				return nil, fmt.Errorf("SSH 连接失败: %w", dialErr)
+			}
+			clientCfg.Timeout = 0
+			c, chans, reqs, sshErr := ssh.NewClientConn(rawConn, addr, clientCfg)
+			if sshErr != nil {
+				_ = rawConn.Close()
+				return nil, fmt.Errorf("SSH 连接失败: %w", sshErr)
+			}
+			client = ssh.NewClient(c, chans, reqs)
+		} else {
+			var dialErr error
+			client, dialErr = ssh.Dial("tcp", addr, clientCfg)
+			if dialErr != nil {
+				return nil, fmt.Errorf("SSH 连接失败: %w", dialErr)
+			}
 		}
 
 		ptySess, err := client.NewSession()
@@ -562,8 +644,9 @@ func (g *Gateway) dispatch(
 			return nil, err
 		}
 		var p struct {
-			Cols int `json:"cols"`
-			Rows int `json:"rows"`
+			Cols             int  `json:"cols"`
+			Rows             int  `json:"rows"`
+			KnownHostsVerify bool `json:"knownHostsVerify"`
 		}
 		_ = json.Unmarshal(req.Payload, &p)
 		return map[string]bool{"ok": true}, sess.ptySession.WindowChange(p.Rows, p.Cols)

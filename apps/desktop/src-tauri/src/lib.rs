@@ -202,6 +202,8 @@ pub fn run() {
             ssh::ssh_stop_reverse_forward,
             ssh::ssh_start_local_forward,
             ssh::ssh_stop_local_forward,
+            ssh::ssh_start_socks5_proxy,
+            ssh::ssh_stop_socks5_proxy,
             ssh::ssh_respond_host_key,
             ssh::ssh_respond_auth_prompt,
             ssh::ssh_list_known_hosts,

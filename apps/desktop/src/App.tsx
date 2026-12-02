@@ -15,12 +15,14 @@ import {
   Languages,
   LayoutGrid,
   Moon,
+  NotebookPen,
   Palette,
   PanelLeft,
   PanelLeftClose,
   PanelLeftOpen,
   Plus,
   RefreshCw,
+  ScrollText,
   Server,
   Settings,
   Sun,
@@ -57,6 +59,8 @@ import { SshKeyManager } from './components/SshKeyManager';
 import { JumpRoutesPane } from './components/JumpRoutesPane';
 import { PortForwardPane } from './components/PortForwardPane';
 import { KnownHostsPane } from './components/KnownHostsPane';
+import { SessionLogsPane } from './components/SessionLogsPane';
+import { NotesPane } from './components/NotesPane';
 import {
   listLocalShells,
   spawnLocalShell,
@@ -236,7 +240,16 @@ export function App() {
   const [bottomTab, setBottomTab] = useState<'files' | 'commands'>('files');
   const [processTabIds, setProcessTabIds] = useState<string[]>([]);
   const [activeView, setActiveView] = useState<
-    'hosts' | 'keychain' | 'jumpRoutes' | 'portForward' | 'knownHosts' | 'snippets' | 'terminal' | 'process'
+    | 'hosts'
+    | 'sessionLogs'
+    | 'keychain'
+    | 'jumpRoutes'
+    | 'portForward'
+    | 'knownHosts'
+    | 'snippets'
+    | 'notes'
+    | 'terminal'
+    | 'process'
   >('hosts');
   const handleSetJumpHost = (targetHostId: string, jumpHostId: string | undefined) => {
     setHosts((prev) => {
@@ -2102,6 +2115,29 @@ export function App() {
                 </div>
               )}
 
+              {/* 会话日志 */}
+              <button
+                type="button"
+                onClick={() => setActiveView('sessionLogs')}
+                title={locale === 'en' ? 'Session Logs' : '会话日志'}
+                className={`jelly-press flex w-full items-center rounded-lg py-2 text-xs font-medium transition ${
+                  navCollapsed ? 'justify-center px-0' : 'gap-2.5 px-2.5'
+                } ${
+                  activeView === 'sessionLogs'
+                    ? 'bg-emerald-500/18 text-emerald-300 ring-1 ring-emerald-500/35'
+                    : 'text-slate-300 hover:bg-white/6 hover:text-white'
+                }`}
+              >
+                <ScrollText
+                  className={`h-4 w-4 shrink-0 ${
+                    activeView === 'sessionLogs' ? 'jelly-icon-active text-emerald-400' : 'text-slate-400'
+                  }`}
+                />
+                {!navCollapsed && (
+                  <span className="truncate">{locale === 'en' ? 'Session Logs' : '会话日志'}</span>
+                )}
+              </button>
+
               {/* 密钥链 */}
               <button
                 type="button"
@@ -2214,6 +2250,29 @@ export function App() {
                 />
                 {!navCollapsed && (
                   <span className="truncate">{locale === 'en' ? 'Snippets' : '快捷命令'}</span>
+                )}
+              </button>
+
+              {/* 笔记 */}
+              <button
+                type="button"
+                onClick={() => setActiveView('notes')}
+                title={locale === 'en' ? 'Ops Notes' : '笔记'}
+                className={`jelly-press flex w-full items-center rounded-lg py-2 text-xs font-medium transition ${
+                  navCollapsed ? 'justify-center px-0' : 'gap-2.5 px-2.5'
+                } ${
+                  activeView === 'notes'
+                    ? 'bg-emerald-500/18 text-emerald-300 ring-1 ring-emerald-500/35'
+                    : 'text-slate-300 hover:bg-white/6 hover:text-white'
+                }`}
+              >
+                <NotebookPen
+                  className={`h-4 w-4 shrink-0 ${
+                    activeView === 'notes' ? 'jelly-icon-active text-emerald-400' : 'text-slate-400'
+                  }`}
+                />
+                {!navCollapsed && (
+                  <span className="truncate">{locale === 'en' ? 'Notes' : '笔记'}</span>
                 )}
               </button>
             </nav>
@@ -2345,9 +2404,28 @@ export function App() {
             />
           </main>
         )}
+        {activeView === 'sessionLogs' && (
+          <main className="flex min-h-0 min-w-0 flex-1 flex-col">
+            <SessionLogsPane />
+          </main>
+        )}
         {activeView === 'knownHosts' && (
           <main className="flex min-h-0 min-w-0 flex-1 flex-col">
             <KnownHostsPane />
+          </main>
+        )}
+        {activeView === 'notes' && (
+          <main className="flex min-h-0 min-w-0 flex-1 flex-col">
+            <NotesPane
+              hosts={hosts}
+              connected={activeTab?.status === 'connected'}
+              onSendCommand={(cmd, exec) => {
+                handleSendCommand(cmd, exec);
+                if (activeTab?.status === 'connected') {
+                  setActiveView('terminal');
+                }
+              }}
+            />
           </main>
         )}
         {activeView === 'snippets' && (

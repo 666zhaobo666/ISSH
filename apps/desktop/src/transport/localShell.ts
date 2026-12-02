@@ -82,3 +82,23 @@ export async function stopSshLocalForward(
     localPort,
   });
 }
+
+export async function startSshSocks5Proxy(
+  sessionId: string,
+  localPort: number
+): Promise<void> {
+  await invoke('ssh_start_socks5_proxy', {
+    sessionId,
+    localPort,
+  });
+}
+
+export async function stopSshSocks5Proxy(
+  sessionId: string,
+  localPort: number
+): Promise<void> {
+  await invoke('ssh_stop_socks5_proxy', {
+    sessionId,
+    localPort,
+  });
+}

@@ -2,6 +2,11 @@ import { useCallback, useEffect, useMemo, useState } from 'react';
 import { invoke } from '@tauri-apps/api/core';
 import { BookOpen, Check, Copy, RefreshCw, Search, ShieldCheck, Trash2 } from 'lucide-react';
 import { isTauriRuntime } from '../transport/runtime';
+import {
+  listWebKnownHosts,
+  removeWebKnownHost,
+  WEB_KNOWN_HOSTS_UPDATED_EVENT,
+} from '../utils/webKnownHosts';
 import { useI18n } from '../i18n';
 
 interface KnownHostEntry {
@@ -22,7 +27,8 @@ export function KnownHostsPane() {
 
   const loadKnownHosts = useCallback(async () => {
     if (!isTauriRuntime()) {
-      setEntries([]);
+      setEntries(listWebKnownHosts());
+      setSelectedKeys(new Set());
       return;
     }
     setLoading(true);
@@ -39,6 +45,14 @@ export function KnownHostsPane() {
 
   useEffect(() => {
     void loadKnownHosts();
+    if (isTauriRuntime()) return;
+    const onUpdated = () => {
+      setEntries(listWebKnownHosts());
+    };
+    window.addEventListener(WEB_KNOWN_HOSTS_UPDATED_EVENT, onUpdated);
+    return () => {
+      window.removeEventListener(WEB_KNOWN_HOSTS_UPDATED_EVENT, onUpdated);
+    };
   }, [loadKnownHosts]);
 
   const filtered = useMemo(() => {
@@ -62,18 +76,27 @@ export function KnownHostsPane() {
   };
 
   const handleDeleteSelected = async () => {
-    if (!isTauriRuntime() || selectedKeys.size === 0) return;
+    if (selectedKeys.size === 0) return;
     const keys = Array.from(selectedKeys);
-    for (const hostKey of keys) {
-      await invoke('ssh_remove_known_host', { hostKey }).catch(() => {});
+    if (isTauriRuntime()) {
+      for (const hostKey of keys) {
+        await invoke('ssh_remove_known_host', { hostKey }).catch(() => {});
+      }
+    } else {
+      for (const hostKey of keys) {
+        removeWebKnownHost(hostKey);
+      }
     }
     setEntries((prev) => prev.filter((item) => !selectedKeys.has(item.hostKey)));
     setSelectedKeys(new Set());
   };
 
   const handleDeleteOne = async (hostKey: string) => {
-    if (!isTauriRuntime()) return;
-    await invoke('ssh_remove_known_host', { hostKey }).catch(() => {});
+    if (isTauriRuntime()) {
+      await invoke('ssh_remove_known_host', { hostKey }).catch(() => {});
+    } else {
+      removeWebKnownHost(hostKey);
+    }
     setEntries((prev) => prev.filter((item) => item.hostKey !== hostKey));
     setSelectedKeys((prev) => {
       const next = new Set(prev);
@@ -142,16 +165,7 @@ export function KnownHostsPane() {
 
       {/* Table (Desktop) / Clean Cards (Mobile) */}
       <div className="min-h-0 flex-1 overflow-y-auto">
-        {!isTauriRuntime() ? (
-          <div className="flex h-full min-h-[200px] flex-col items-center justify-center gap-2 rounded-xl border border-dashed border-[var(--issh-line)] bg-[var(--issh-surface)] p-6 text-center text-[var(--issh-muted)]">
-            <ShieldCheck className="h-7 w-7 opacity-45" />
-            <p>
-              {isEn
-                ? 'Known Hosts verification runs in the native Desktop / Android app.'
-                : '主机密钥指纹库（known_hosts）在桌面客户端与安卓原生 App 中自动维护。'}
-            </p>
-          </div>
-        ) : filtered.length === 0 ? (
+        {filtered.length === 0 ? (
           <div className="flex h-full min-h-[200px] flex-col items-center justify-center gap-2 rounded-xl border border-dashed border-[var(--issh-line)] bg-[var(--issh-surface)] p-6 text-center text-[var(--issh-muted)]">
             <ShieldCheck className="h-7 w-7 opacity-45" />
             <p>

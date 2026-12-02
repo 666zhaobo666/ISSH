@@ -11,13 +11,17 @@ import type {
 } from '@issh/core';
 import { getCloudServerUrl, getCloudToken } from '../cloud/cloudClient';
 import {
+  getWebKnownHost,
+  trustWebKnownHost,
+} from '../utils/webKnownHosts';
+import {
   closeWebSerialSession,
   openWebSerialSession,
   writeWebSerialSession,
 } from './webSerial';
 
 interface WsResponseMsg {
-  type: 'response' | 'pty_data' | 'status' | 'auth_prompt';
+  type: 'response' | 'pty_data' | 'status' | 'auth_prompt' | 'host_key_verify';
   reqId?: string;
   sessionId?: string;
   ok?: boolean;
@@ -130,6 +134,29 @@ export class WebSocketSshTransport implements ISshTransport {
         answers: detail.answers,
       }).catch(() => {});
     });
+    window.addEventListener('issh-ws-host-key-reply', (ev: Event) => {
+      const detail = (
+        ev as CustomEvent<{
+          requestId: string;
+          decision: 'reject' | 'once' | 'save';
+          hostKey: string;
+          keyType: string;
+          fingerprint: string;
+        }>
+      ).detail;
+      if (!detail || !this.ws || this.ws.readyState !== WebSocket.OPEN) return;
+      if (detail.decision === 'save') {
+        trustWebKnownHost({
+          hostKey: detail.hostKey,
+          keyType: detail.keyType,
+          fingerprint: detail.fingerprint,
+        });
+      }
+      void this.sendRawRpc(this.ws, 'host_key_response', {
+        requestId: detail.requestId,
+        trusted: detail.decision !== 'reject',
+      }).catch(() => {});
+    });
   }
 
   private ensureSocket(): Promise<WebSocket> {
@@ -169,11 +196,43 @@ export class WebSocketSshTransport implements ISshTransport {
         try {
           const msg = JSON.parse(String(ev.data)) as WsResponseMsg;
           if (msg.type === 'auth_prompt' && msg.data && typeof window !== 'undefined') {
-          window.dispatchEvent(
-            new CustomEvent('issh-ws-auth-prompt', { detail: msg.data })
-          );
-          return;
-        }
+            window.dispatchEvent(
+              new CustomEvent('issh-ws-auth-prompt', { detail: msg.data })
+            );
+            return;
+          }
+          if (msg.type === 'host_key_verify' && msg.data && typeof window !== 'undefined') {
+            const payload = msg.data as {
+              requestId: string;
+              host: string;
+              port: number;
+              keyType: string;
+              fingerprint: string;
+            };
+            const hostKey = `${payload.host}:${payload.port}`;
+            const existing = getWebKnownHost(hostKey);
+            if (existing && existing.fingerprint === payload.fingerprint) {
+              void this.sendRawRpc(ws, 'host_key_response', {
+                requestId: payload.requestId,
+                trusted: true,
+              }).catch(() => {});
+              return;
+            }
+            window.dispatchEvent(
+              new CustomEvent('issh-ws-host-key-verify', {
+                detail: {
+                  requestId: payload.requestId,
+                  host: payload.host,
+                  port: payload.port,
+                  keyType: payload.keyType,
+                  fingerprint: payload.fingerprint,
+                  changed: Boolean(existing),
+                  previousFingerprint: existing?.fingerprint ?? null,
+                },
+              })
+            );
+            return;
+          }
         if (msg.type === 'response' && msg.reqId) {
             const p = this.pending.get(msg.reqId);
             if (p) {
@@ -293,6 +352,7 @@ export class WebSocketSshTransport implements ISshTransport {
       auth: config.auth,
       cols: initialSize.cols,
       rows: initialSize.rows,
+      knownHostsVerify: true,
     });
     this.activeSessions.add(res.sessionId);
     return res.sessionId;

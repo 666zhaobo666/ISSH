@@ -21,19 +21,30 @@ export function HostKeyTrustModal() {
   const [queue, setQueue] = useState<HostKeyVerifyRequest[]>([]);
 
   useEffect(() => {
-    if (!isTauriRuntime()) return;
-    let active = true;
-    let unlisten: (() => void) | null = null;
-    void listen<HostKeyVerifyRequest>('ssh-host-key-verify', (event) => {
-      if (!active) return;
-      setQueue((prev) => [...prev, event.payload]);
-    }).then((fn) => {
-      if (active) unlisten = fn;
-      else fn();
-    });
+    if (isTauriRuntime()) {
+      let active = true;
+      let unlisten: (() => void) | null = null;
+      void listen<HostKeyVerifyRequest>('ssh-host-key-verify', (event) => {
+        if (!active) return;
+        setQueue((prev) => [...prev, event.payload]);
+      }).then((fn) => {
+        if (active) unlisten = fn;
+        else fn();
+      });
+      return () => {
+        active = false;
+        unlisten?.();
+      };
+    }
+
+    const onWebVerify = (ev: Event) => {
+      const detail = (ev as CustomEvent<HostKeyVerifyRequest>).detail;
+      if (!detail) return;
+      setQueue((prev) => [...prev, detail]);
+    };
+    window.addEventListener('issh-ws-host-key-verify', onWebVerify);
     return () => {
-      active = false;
-      unlisten?.();
+      window.removeEventListener('issh-ws-host-key-verify', onWebVerify);
     };
   }, []);
 
@@ -41,12 +52,26 @@ export function HostKeyTrustModal() {
   if (!current) return null;
 
   const respond = async (decision: 'reject' | 'once' | 'save') => {
-    const reqId = current.requestId;
+    const req = current;
     setQueue((prev) => prev.slice(1));
-    try {
-      await invoke('ssh_respond_host_key', { requestId: reqId, decision });
-    } catch {
-      // ignore
+    if (isTauriRuntime()) {
+      try {
+        await invoke('ssh_respond_host_key', { requestId: req.requestId, decision });
+      } catch {
+        // ignore
+      }
+    } else {
+      window.dispatchEvent(
+        new CustomEvent('issh-ws-host-key-reply', {
+          detail: {
+            requestId: req.requestId,
+            decision,
+            hostKey: `${req.host}:${req.port}`,
+            keyType: req.keyType,
+            fingerprint: req.fingerprint,
+          },
+        })
+      );
     }
   };
 

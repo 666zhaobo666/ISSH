@@ -3,6 +3,11 @@ import { invoke } from '@tauri-apps/api/core';
 import { RotateCcw, ShieldCheck, Trash2 } from 'lucide-react';
 import { TERMINAL_THEMES } from '../themes/terminalThemes';
 import { isTauriRuntime } from '../transport/runtime';
+import {
+  listWebKnownHosts,
+  removeWebKnownHost,
+  WEB_KNOWN_HOSTS_UPDATED_EVENT,
+} from '../utils/webKnownHosts';
 import { useI18n, type Locale } from '../i18n';
 import type { FeatureFlags } from '../utils/featureFlags';
 import {
@@ -50,12 +55,19 @@ export function SettingsGeneralPanels({
   >([]);
 
   useEffect(() => {
-    if (tab !== 'connection' || !isTauriRuntime()) return;
-    void invoke<Array<{ hostKey: string; keyType: string; fingerprint: string; trustedAt: number }>>(
-      'ssh_list_known_hosts'
-    )
-      .then(setKnownHosts)
-      .catch(() => {});
+    if (tab !== 'connection') return;
+    if (isTauriRuntime()) {
+      void invoke<Array<{ hostKey: string; keyType: string; fingerprint: string; trustedAt: number }>>(
+        'ssh_list_known_hosts'
+      )
+        .then(setKnownHosts)
+        .catch(() => {});
+      return;
+    }
+    setKnownHosts(listWebKnownHosts());
+    const onUpdated = () => setKnownHosts(listWebKnownHosts());
+    window.addEventListener(WEB_KNOWN_HOSTS_UPDATED_EVENT, onUpdated);
+    return () => window.removeEventListener(WEB_KNOWN_HOSTS_UPDATED_EVENT, onUpdated);
   }, [tab]);
 
   const patch = (partial: Partial<AppPreferences>) => {
@@ -475,53 +487,56 @@ export function SettingsGeneralPanels({
           </SettingRow>
         </SettingCard>
 
-        {isTauriRuntime() && (
-          <SettingCard
-            title={locale === 'en' ? 'Known Hosts (Trusted Fingerprints)' : '已知主机指纹 (Known Hosts)'}
-          >
-            {knownHosts.length === 0 ? (
-              <div className="px-4 py-5 text-center text-xs text-[var(--issh-faint)]">
-                {locale === 'en'
-                  ? 'No trusted host fingerprints saved yet.'
-                  : '暂无已保存的受信任主机指纹（首次连接确认后会自动记录）。'}
-              </div>
-            ) : (
-              knownHosts.map((kh) => (
-                <div
-                  key={kh.hostKey}
-                  className="flex items-center justify-between gap-3 px-4 py-3"
-                >
-                  <div className="min-w-0 flex-1">
-                    <div className="flex items-center gap-2">
-                      <ShieldCheck className="h-3.5 w-3.5 shrink-0 text-emerald-400" />
-                      <span className="font-mono text-xs font-medium text-[var(--issh-text)]">
-                        {kh.hostKey}
-                      </span>
-                      <span className="rounded bg-[var(--issh-workspace)] px-1.5 py-0.5 font-mono text-[10px] text-[var(--issh-muted)]">
-                        {kh.keyType}
-                      </span>
-                    </div>
-                    <div className="mt-1 truncate font-mono text-[10.5px] text-[var(--issh-muted)]">
-                      {kh.fingerprint}
-                    </div>
+        <SettingCard
+          title={locale === 'en' ? 'Known Hosts (Trusted Fingerprints)' : '已知主机指纹 (Known Hosts)'}
+        >
+          {knownHosts.length === 0 ? (
+            <div className="px-4 py-5 text-center text-xs text-[var(--issh-faint)]">
+              {locale === 'en'
+                ? 'No trusted host fingerprints saved yet.'
+                : '暂无已保存的受信任主机指纹（首次连接确认后会自动记录）。'}
+            </div>
+          ) : (
+            knownHosts.map((kh) => (
+              <div
+                key={kh.hostKey}
+                className="flex items-center justify-between gap-3 px-4 py-3"
+              >
+                <div className="min-w-0 flex-1">
+                  <div className="flex items-center gap-2">
+                    <ShieldCheck className="h-3.5 w-3.5 shrink-0 text-emerald-400" />
+                    <span className="font-mono text-xs font-medium text-[var(--issh-text)]">
+                      {kh.hostKey}
+                    </span>
+                    <span className="rounded bg-[var(--issh-workspace)] px-1.5 py-0.5 font-mono text-[10px] text-[var(--issh-muted)]">
+                      {kh.keyType}
+                    </span>
                   </div>
-                  <button
-                    type="button"
-                    onClick={() => {
+                  <div className="mt-1 truncate font-mono text-[10.5px] text-[var(--issh-muted)]">
+                    {kh.fingerprint}
+                  </div>
+                </div>
+                <button
+                  type="button"
+                  onClick={() => {
+                    if (isTauriRuntime()) {
                       void invoke('ssh_remove_known_host', { hostKey: kh.hostKey }).then(() => {
                         setKnownHosts((prev) => prev.filter((item) => item.hostKey !== kh.hostKey));
                       });
-                    }}
-                    className="jelly-press shrink-0 rounded-md p-1.5 text-rose-400 hover:bg-rose-500/15"
-                    title={locale === 'en' ? 'Remove trusted fingerprint' : '移除信任指纹'}
-                  >
-                    <Trash2 className="h-3.5 w-3.5" />
-                  </button>
-                </div>
-              ))
-            )}
-          </SettingCard>
-        )}
+                    } else {
+                      removeWebKnownHost(kh.hostKey);
+                      setKnownHosts((prev) => prev.filter((item) => item.hostKey !== kh.hostKey));
+                    }
+                  }}
+                  className="jelly-press shrink-0 rounded-md p-1.5 text-rose-400 hover:bg-rose-500/15"
+                  title={locale === 'en' ? 'Remove trusted fingerprint' : '移除信任指纹'}
+                >
+                  <Trash2 className="h-3.5 w-3.5" />
+                </button>
+              </div>
+            ))
+          )}
+        </SettingCard>
       </div>
     );
   }

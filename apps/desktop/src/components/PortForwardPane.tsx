@@ -15,15 +15,17 @@ import { isTauriRuntime } from '../transport/runtime';
 import {
   startSshLocalForward,
   startSshReverseForward,
+  startSshSocks5Proxy,
   stopSshLocalForward,
   stopSshReverseForward,
+  stopSshSocks5Proxy,
 } from '../transport/localShell';
 
 export interface SavedPortForwardRule {
   id: string;
   name: string;
   hostId: string;
-  direction: 'local' | 'remote';
+  direction: 'local' | 'remote' | 'socks5';
   bindPort: number;
   targetHost: string;
   targetPort: number;
@@ -62,7 +64,7 @@ export function PortForwardPane({
   const [modalOpen, setModalOpen] = useState(false);
   const [name, setName] = useState('');
   const [hostId, setHostId] = useState('');
-  const [direction, setDirection] = useState<'local' | 'remote'>('local');
+  const [direction, setDirection] = useState<'local' | 'remote' | 'socks5'>('local');
   const [bindPort, setBindPort] = useState('8080');
   const [targetHost, setTargetHost] = useState('127.0.0.1');
   const [targetPort, setTargetPort] = useState('80');
@@ -100,20 +102,32 @@ export function PortForwardPane({
 
   const handleAddRule = () => {
     const bp = Number(bindPort);
-    const tp = Number(targetPort);
-    if (!hostId || !Number.isInteger(bp) || bp < 1 || bp > 65535 || !Number.isInteger(tp) || tp < 1 || tp > 65535) {
-      setErrorMsg(isEn ? 'Please select a host and enter valid port numbers (1-65535).' : '请选择主机并填写有效端口号（1-65535）。');
+    const tp = direction === 'socks5' ? 0 : Number(targetPort);
+    if (
+      !hostId ||
+      !Number.isInteger(bp) ||
+      bp < 1 ||
+      bp > 65535 ||
+      (direction !== 'socks5' && (!Number.isInteger(tp) || tp < 1 || tp > 65535))
+    ) {
+      setErrorMsg(
+        isEn
+          ? 'Please select a host and enter valid port numbers (1-65535).'
+          : '请选择主机并填写有效端口号（1-65535）。'
+      );
       return;
     }
     const rule: SavedPortForwardRule = {
       id: `pf-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
       name:
         name.trim() ||
-        `${direction === 'local' ? 'Local' : 'Remote'} :${bp} → ${targetHost.trim() || '127.0.0.1'}:${tp}`,
+        (direction === 'socks5'
+          ? `SOCKS5 :${bp}`
+          : `${direction === 'local' ? 'Local' : 'Remote'} :${bp} → ${targetHost.trim() || '127.0.0.1'}:${tp}`),
       hostId,
       direction,
       bindPort: bp,
-      targetHost: targetHost.trim() || '127.0.0.1',
+      targetHost: direction === 'socks5' ? '' : targetHost.trim() || '127.0.0.1',
       targetPort: tp,
     };
     persist([rule, ...rules]);
@@ -146,6 +160,8 @@ export function PortForwardPane({
       if (isRunning) {
         if (rule.direction === 'local') {
           await stopSshLocalForward(sessionId, rule.bindPort);
+        } else if (rule.direction === 'socks5') {
+          await stopSshSocks5Proxy(sessionId, rule.bindPort);
         } else {
           await stopSshReverseForward(sessionId, rule.bindPort);
         }
@@ -153,6 +169,8 @@ export function PortForwardPane({
       } else {
         if (rule.direction === 'local') {
           await startSshLocalForward(sessionId, rule.bindPort, rule.targetHost, rule.targetPort);
+        } else if (rule.direction === 'socks5') {
+          await startSshSocks5Proxy(sessionId, rule.bindPort);
         } else {
           await startSshReverseForward(sessionId, rule.bindPort, rule.targetHost, rule.targetPort);
         }
@@ -171,7 +189,9 @@ export function PortForwardPane({
       if (sessionId) {
         await (rule.direction === 'local'
           ? stopSshLocalForward(sessionId, rule.bindPort)
-          : stopSshReverseForward(sessionId, rule.bindPort)
+          : rule.direction === 'socks5'
+            ? stopSshSocks5Proxy(sessionId, rule.bindPort)
+            : stopSshReverseForward(sessionId, rule.bindPort)
         ).catch(() => {});
       }
     }
@@ -197,8 +217,8 @@ export function PortForwardPane({
             </h1>
             <p className="text-[11.5px] text-[var(--issh-muted)]">
               {isEn
-                ? 'Create local (-L) or remote (-R) SSH tunnels. Listeners only start when manually activated.'
-                : '通过 SSH 建立本地 (-L) 或远程 (-R) 端口转发。只有手动启动后才会监听。'}
+                ? 'Create local (-L), remote (-R), or SOCKS5 dynamic (-D) SSH tunnels. Listeners only start when manually activated.'
+                : '通过 SSH 建立本地 (-L)、远程 (-R) 或 SOCKS5 动态代理 (-D) 隧道。只有手动启动后才会监听。'}
             </p>
           </div>
         </div>
@@ -268,15 +288,23 @@ export function PortForwardPane({
                           className={`shrink-0 rounded px-1.5 py-0.5 font-mono text-[10px] font-semibold ${
                             rule.direction === 'local'
                               ? 'bg-sky-500/15 text-sky-400'
-                              : 'bg-violet-500/15 text-violet-400'
+                              : rule.direction === 'socks5'
+                                ? 'bg-amber-500/15 text-amber-400'
+                                : 'bg-violet-500/15 text-violet-400'
                           }`}
                         >
-                          {rule.direction === 'local' ? '-L 本地' : '-R 远程'}
+                          {rule.direction === 'local'
+                            ? '-L 本地'
+                            : rule.direction === 'socks5'
+                              ? '-D SOCKS5'
+                              : '-R 远程'}
                         </span>
                         <span className="truncate font-semibold text-[var(--issh-text)]">{rule.name}</span>
                       </div>
                       <div className="mt-1.5 truncate font-mono text-[11px] text-[var(--issh-muted)]">
-                        127.0.0.1:{rule.bindPort} → {rule.targetHost}:{rule.targetPort}
+                        {rule.direction === 'socks5'
+                          ? `socks5://127.0.0.1:${rule.bindPort}`
+                          : `127.0.0.1:${rule.bindPort} → ${rule.targetHost}:${rule.targetPort}`}
                       </div>
                       <div className="mt-1 flex items-center gap-1.5 text-[11px] text-[var(--issh-muted)]">
                         <Server className="h-3 w-3 shrink-0 text-[var(--issh-faint)]" />
@@ -414,49 +442,66 @@ export function PortForwardPane({
                   </label>
                   <CustomSelect
                     value={direction}
-                    onChange={(v) => setDirection(v as 'local' | 'remote')}
+                    onChange={(v) => {
+                      const next = v as 'local' | 'remote' | 'socks5';
+                      setDirection(next);
+                      if (next === 'socks5' && bindPort === '8080') {
+                        setBindPort('1080');
+                      }
+                    }}
                     options={[
                       { value: 'local', label: isEn ? 'Local (-L)' : '本地转发 (-L)' },
                       { value: 'remote', label: isEn ? 'Remote (-R)' : '远程转发 (-R)' },
+                      { value: 'socks5', label: isEn ? 'SOCKS5 Proxy (-D)' : 'SOCKS5 动态代理 (-D)' },
                     ]}
                   />
                 </div>
               </div>
 
-              <div className="grid grid-cols-1 gap-2.5 sm:grid-cols-3">
+              <div className={`grid grid-cols-1 gap-2.5 ${direction === 'socks5' ? '' : 'sm:grid-cols-3'}`}>
                 <div>
                   <label className="mb-1 block text-xs font-medium text-[var(--issh-text)]">
-                    {isEn ? 'Listen Port' : '监听端口'}
+                    {direction === 'socks5'
+                      ? isEn
+                        ? 'Local SOCKS5 Listen Port (127.0.0.1)'
+                        : '本地 SOCKS5 监听端口 (127.0.0.1)'
+                      : isEn
+                        ? 'Listen Port'
+                        : '监听端口'}
                   </label>
                   <input
                     value={bindPort}
                     onChange={(e) => setBindPort(e.target.value)}
-                    placeholder="8080"
+                    placeholder={direction === 'socks5' ? '1080' : '8080'}
                     className="w-full rounded-lg border border-[var(--issh-line)] bg-[var(--issh-surface-soft)] px-2.5 py-2 font-mono text-xs text-[var(--issh-text)] outline-none placeholder:text-[var(--issh-faint)] focus:border-emerald-500"
                   />
                 </div>
-                <div>
-                  <label className="mb-1 block text-xs font-medium text-[var(--issh-text)]">
-                    {isEn ? 'Target Host' : '目标地址'}
-                  </label>
-                  <input
-                    value={targetHost}
-                    onChange={(e) => setTargetHost(e.target.value)}
-                    placeholder="127.0.0.1"
-                    className="w-full rounded-lg border border-[var(--issh-line)] bg-[var(--issh-surface-soft)] px-2.5 py-2 font-mono text-xs text-[var(--issh-text)] outline-none placeholder:text-[var(--issh-faint)] focus:border-emerald-500"
-                  />
-                </div>
-                <div>
-                  <label className="mb-1 block text-xs font-medium text-[var(--issh-text)]">
-                    {isEn ? 'Target Port' : '目标端口'}
-                  </label>
-                  <input
-                    value={targetPort}
-                    onChange={(e) => setTargetPort(e.target.value)}
-                    placeholder="80"
-                    className="w-full rounded-lg border border-[var(--issh-line)] bg-[var(--issh-surface-soft)] px-2.5 py-2 font-mono text-xs text-[var(--issh-text)] outline-none placeholder:text-[var(--issh-faint)] focus:border-emerald-500"
-                  />
-                </div>
+                {direction !== 'socks5' && (
+                  <>
+                    <div>
+                      <label className="mb-1 block text-xs font-medium text-[var(--issh-text)]">
+                        {isEn ? 'Target Host' : '目标地址'}
+                      </label>
+                      <input
+                        value={targetHost}
+                        onChange={(e) => setTargetHost(e.target.value)}
+                        placeholder="127.0.0.1"
+                        className="w-full rounded-lg border border-[var(--issh-line)] bg-[var(--issh-surface-soft)] px-2.5 py-2 font-mono text-xs text-[var(--issh-text)] outline-none placeholder:text-[var(--issh-faint)] focus:border-emerald-500"
+                      />
+                    </div>
+                    <div>
+                      <label className="mb-1 block text-xs font-medium text-[var(--issh-text)]">
+                        {isEn ? 'Target Port' : '目标端口'}
+                      </label>
+                      <input
+                        value={targetPort}
+                        onChange={(e) => setTargetPort(e.target.value)}
+                        placeholder="80"
+                        className="w-full rounded-lg border border-[var(--issh-line)] bg-[var(--issh-surface-soft)] px-2.5 py-2 font-mono text-xs text-[var(--issh-text)] outline-none placeholder:text-[var(--issh-faint)] focus:border-emerald-500"
+                      />
+                    </div>
+                  </>
+                )}
               </div>
 
               <div className="flex justify-end gap-2 pt-2">

@@ -15,11 +15,13 @@ import {
   Maximize2,
   Minimize2,
   Moon,
+  NotebookPen,
   PanelLeftClose,
   PanelLeftOpen,
   Play,
   Plus,
   RefreshCw,
+  ScrollText,
   Search,
   Server,
   Settings,
@@ -57,6 +59,8 @@ import { SshKeyManager } from '../components/SshKeyManager';
 import { JumpRoutesPane } from '../components/JumpRoutesPane';
 import { PortForwardPane } from '../components/PortForwardPane';
 import { KnownHostsPane } from '../components/KnownHostsPane';
+import { SessionLogsPane } from '../components/SessionLogsPane';
+import { NotesPane } from '../components/NotesPane';
 import {
   TerminalKeybar,
   applyTerminalModifiers,
@@ -78,11 +82,13 @@ export type MobileNavTab =
   | 'terminal'
   | 'files'
   | 'metrics'
+  | 'sessionLogs'
   | 'keychain'
   | 'jumpRoutes'
   | 'portForward'
   | 'knownHosts'
   | 'snippets'
+  | 'notes'
   | 'ai';
 
 export interface MobileSessionTab {
@@ -158,6 +164,15 @@ const NAV_ITEMS: Array<{
     icon: Activity,
   },
   {
+    id: 'sessionLogs',
+    zhLabel: '会话日志',
+    enLabel: 'Session Logs',
+    zhDesc: '自动记录终端输出，支持检索与导出',
+    enDesc: 'Search & export terminal logs',
+    inToolbox: true,
+    icon: ScrollText,
+  },
+  {
     id: 'keychain',
     zhLabel: '密钥链',
     enLabel: 'Keychain',
@@ -179,8 +194,8 @@ const NAV_ITEMS: Array<{
     id: 'portForward',
     zhLabel: '端口转发',
     enLabel: 'Port Forward',
-    zhDesc: '本地 (-L) 与远程 (-R) 隧道',
-    enDesc: 'Local & remote SSH tunnels',
+    zhDesc: '本地 (-L) / 远程 (-R) / SOCKS5 (-D)',
+    enDesc: 'Local, remote & SOCKS5 tunnels',
     inToolbox: true,
     icon: ArrowLeftRight,
   },
@@ -192,6 +207,15 @@ const NAV_ITEMS: Array<{
     enDesc: 'Trusted SSH fingerprints',
     inToolbox: true,
     icon: BookOpen,
+  },
+  {
+    id: 'notes',
+    zhLabel: '运维笔记',
+    enLabel: 'Notes',
+    zhDesc: 'Markdown 笔记与服务器排障手册',
+    enDesc: 'Markdown runbooks & notes',
+    inToolbox: true,
+    icon: NotebookPen,
   },
   {
     id: 'snippets',
@@ -891,7 +915,22 @@ export function MobileShell({
               />
             )}
 
+            {activeTab === 'sessionLogs' && <SessionLogsPane />}
+
             {activeTab === 'knownHosts' && <KnownHostsPane />}
+
+            {activeTab === 'notes' && (
+              <NotesPane
+                hosts={hosts}
+                connected={currentSessionTab?.status === 'connected'}
+                onSendCommand={(cmd, exec) => {
+                  onSendCommand(cmd, exec);
+                  if (currentSessionTab?.status === 'connected') {
+                    onChangeTab('terminal');
+                  }
+                }}
+              />
+            )}
 
             {activeTab === 'snippets' && (
               <div className="flex h-full flex-col bg-[var(--issh-workspace)] p-3">
