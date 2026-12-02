@@ -525,6 +525,9 @@ export function TerminalPane({
     let velocityY = 0; // px/ms
     let accumX = 0;
     let accumY = 0;
+    // Pixel delta already committed to term.scrollLines() but not yet painted by WebGL/DOM.
+    // Added to translate3d until term.onRender fires, eliminating 1-frame phase flicker!
+    let pendingRenderShiftPx = 0;
     let pendingDragY = 0;
     let totalMoved = 0;
     let wasInertialOnStart = false;
@@ -539,6 +542,7 @@ export function TerminalPane({
 
     const resetSubpixelTransform = () => {
       accumY = 0;
+      pendingRenderShiftPx = 0;
       pendingDragY = 0;
       if (dragRafId !== null) {
         window.cancelAnimationFrame(dragRafId);
@@ -558,6 +562,19 @@ export function TerminalPane({
         cachedScreenEl.style.transform = `translate3d(0, ${offsetPx.toFixed(2)}px, 0)`;
       }
     };
+
+    // Atomically clear pendingRenderShiftPx in the exact same paint frame that xterm finishes
+    // rendering the scrolled buffer, preventing the 1-frame backwards jump / strobe flicker.
+    const renderDisposable = term.onRender(() => {
+      if (pendingRenderShiftPx !== 0) {
+        pendingRenderShiftPx = 0;
+        if (isTouching || inertiaRafId !== null) {
+          applySubpixelTransform(accumY);
+        } else {
+          applySubpixelTransform(0);
+        }
+      }
+    });
 
     const stopInertia = () => {
       if (inertiaRafId !== null) {
@@ -602,9 +619,16 @@ export function TerminalPane({
 
       const lines = Math.trunc(accumY / rowH);
       if (lines !== 0) {
-        accumY -= lines * rowH;
+        const prevViewportY = buf.viewportY;
         // Natural touch scroll: drag down (positive) pulls older lines down (-lines); drag up pushes newer lines up
         term.scrollLines(-lines);
+        const movedViewportRows = buf.viewportY - prevViewportY;
+        // movedViewportRows < 0 means buffer moved up (visual content shifts DOWN by -movedViewportRows * rowH)
+        const visualShiftPx = -movedViewportRows * rowH;
+        accumY -= lines * rowH;
+        if (visualShiftPx !== 0) {
+          pendingRenderShiftPx += visualShiftPx;
+        }
       }
 
       // Clamp sub-pixel offset at top/bottom scrollback boundaries
@@ -612,12 +636,12 @@ export function TerminalPane({
       const atBottom = buf.viewportY >= buf.baseY && accumY < 0;
       if (atTop || atBottom) {
         accumY = 0;
-        applySubpixelTransform(0);
+        applySubpixelTransform(pendingRenderShiftPx);
         return true; // hit boundary
       }
 
-      // GPU-accelerated sub-pixel offset between integer rows for silky 120Hz/144Hz motion
-      applySubpixelTransform(accumY);
+      // GPU-accelerated sub-pixel offset stays phase-locked with xterm's WebGL paint frame
+      applySubpixelTransform(accumY + pendingRenderShiftPx);
       return false;
     };
 
@@ -920,6 +944,7 @@ export function TerminalPane({
       writeParsedDisposable.dispose();
       scrollDisposable.dispose();
       resizeDisposable.dispose();
+      renderDisposable.dispose();
       linkProviderDisposable.dispose();
       dataDisposable.dispose();
       term.dispose();

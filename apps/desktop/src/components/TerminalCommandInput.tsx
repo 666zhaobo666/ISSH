@@ -587,11 +587,7 @@ export function TerminalCommandInput({
             {value ? (
               highlighted
             ) : !focused ? (
-              <span className="text-slate-500">
-                {isMobile
-                  ? '输入或粘贴多行命令（回车换行，点右侧发送）'
-                  : '输入或粘贴多行命令（Enter 发送 · Shift+Enter 换行 · 支持 \\ 续行）'}
-              </span>
+              <span className="text-slate-500">输入或粘贴命令</span>
             ) : (
               ' '
             )}
