@@ -355,14 +355,21 @@ export function TerminalPane({
 
     let syncRafId: number | null = null;
     let lastOverlaySig = '';
+    let isTouching = false;
+    let inertiaRafId: number | null = null;
     const measureCanvas = document.createElement('canvas');
     const measureCtx = measureCanvas.getContext('2d');
 
     const syncTouchOverlay = () => {
       if (!isTouchEnv) return;
+      // Pause overlay DOM updates during active touch drags / inertia scrolling:
+      // 1) Prevents forced reflow jank during 60/120fps scrolling
+      // 2) Guarantees touchstart target nodes are never disturbed mid-gesture
+      if (isTouching || inertiaRafId !== null) return;
       if (syncRafId !== null) return;
       syncRafId = window.requestAnimationFrame(() => {
         syncRafId = null;
+        if (isTouching || inertiaRafId !== null) return;
         const overlay = touchOverlayRef.current;
         const pane = paneRef.current;
         if (!overlay || !pane) return;
@@ -411,18 +418,31 @@ export function TerminalPane({
         const sig = `${rowH}|${lines.join('\n')}`;
         if (sig !== lastOverlaySig) {
           lastOverlaySig = sig;
-          const frag = document.createDocumentFragment();
+          // Reuse existing row <div> nodes in-place instead of replaceChildren() so
+          // touchstart target nodes are NEVER detached from the DOM!
+          const existingCount = overlay.children.length;
           for (let i = 0; i < lines.length; i++) {
-            const div = document.createElement('div');
-            div.style.height = `${rowH}px`;
-            div.style.lineHeight = `${rowH}px`;
-            div.style.whiteSpace = 'pre';
-            div.style.margin = '0';
-            div.style.padding = '0';
-            div.textContent = lines[i] || '\n';
-            frag.appendChild(div);
+            let div = overlay.children[i] as HTMLDivElement | undefined;
+            if (!div) {
+              div = document.createElement('div');
+              div.style.whiteSpace = 'pre';
+              div.style.margin = '0';
+              div.style.padding = '0';
+              overlay.appendChild(div);
+            }
+            const hStr = `${rowH}px`;
+            if (div.style.height !== hStr) {
+              div.style.height = hStr;
+              div.style.lineHeight = hStr;
+            }
+            const nextText = lines[i] || '\n';
+            if (div.textContent !== nextText) {
+              div.textContent = nextText;
+            }
           }
-          overlay.replaceChildren(frag);
+          for (let i = existingCount - 1; i >= lines.length; i--) {
+            overlay.children[i]?.remove();
+          }
         }
       });
     };
@@ -499,17 +519,18 @@ export function TerminalPane({
     let singleAxis: 'none' | 'v' | 'h' = 'none';
     let lastX = 0;
     let lastY = 0;
-    let lastMoveTime = 0;
     let velocityY = 0; // px/ms
     let accumX = 0;
     let accumY = 0;
     let totalMoved = 0;
+    let wasInertialOnStart = false;
+    let cachedRowH = Math.max(14, Math.round((term.options.fontSize ?? DEFAULT_TERM_FONT_SIZE) * 1.35));
+    let velocitySamples: Array<{ t: number; y: number }> = [];
     let lastTapAt = 0;
     let lastTapX = 0;
     let lastTapY = 0;
     let pinchStartDist = 0;
     let pinchBaseFontSize = term.options.fontSize ?? DEFAULT_TERM_FONT_SIZE;
-    let inertiaRafId: number | null = null;
 
     const stopInertia = () => {
       if (inertiaRafId !== null) {
@@ -519,7 +540,7 @@ export function TerminalPane({
       velocityY = 0;
     };
 
-    const getRowHeight = (): number => {
+    const measureRowHeight = (): number => {
       const firstRowEl = container.querySelector<HTMLElement>('.xterm-rows > div');
       const h = firstRowEl?.getBoundingClientRect().height ?? 0;
       if (h > 8 && h < 64) return h;
@@ -528,7 +549,7 @@ export function TerminalPane({
 
     const scrollByPixels = (deltaPx: number) => {
       accumY += deltaPx;
-      const rowH = getRowHeight();
+      const rowH = cachedRowH;
       const lines = Math.trunc(accumY / rowH);
       if (lines === 0) return;
       accumY -= lines * rowH;
@@ -547,14 +568,14 @@ export function TerminalPane({
 
     const startInertia = (initialVelocityY: number) => {
       stopInertia();
-      velocityY = Math.max(-4.5, Math.min(4.5, initialVelocityY));
+      velocityY = Math.max(-7.5, Math.min(7.5, initialVelocityY));
       let prevTime = performance.now();
       const stepFrame = (now: number) => {
         const dt = Math.min(32, Math.max(1, now - prevTime));
         prevTime = now;
         scrollByPixels(velocityY * dt);
-        velocityY *= Math.pow(0.92, dt / 16);
-        if (Math.abs(velocityY) < 0.04) {
+        velocityY *= Math.pow(0.95, dt / 16);
+        if (Math.abs(velocityY) < 0.035) {
           inertiaRafId = null;
           velocityY = 0;
           syncTouchOverlay();
@@ -571,19 +592,24 @@ export function TerminalPane({
     const hasNativeSelection = () => (window.getSelection()?.toString() ?? '').length > 0;
 
     const onTouchStart = (e: TouchEvent) => {
+      wasInertialOnStart = inertiaRafId !== null;
       stopInertia();
       if (hasNativeSelection()) {
+        isTouching = false;
         touchMode = 'none';
         singleAxis = 'none';
         return;
       }
+      isTouching = true;
+      cachedRowH = measureRowHeight();
       if (e.touches.length === 1) {
+        const now = performance.now();
         touchMode = 'single';
         singleAxis = 'none';
         lastX = e.touches[0].clientX;
         lastY = e.touches[0].clientY;
-        lastMoveTime = performance.now();
         velocityY = 0;
+        velocitySamples = [{ t: now, y: lastY }];
         accumX = 0;
         accumY = 0;
         totalMoved = 0;
@@ -664,11 +690,16 @@ export function TerminalPane({
         const curY = e.touches[0].clientY;
         const dx = curX - lastX;
         const dy = curY - lastY;
-        const dt = Math.max(1, now - lastMoveTime);
         lastX = curX;
         lastY = curY;
-        lastMoveTime = now;
         totalMoved += Math.abs(dx) + Math.abs(dy);
+
+        // Keep a rolling 90ms window of Y samples for smooth, jitter-free flick inertia
+        velocitySamples.push({ t: now, y: curY });
+        const cutoff = now - 90;
+        while (velocitySamples.length > 2 && velocitySamples[0].t < cutoff) {
+          velocitySamples.shift();
+        }
 
         if (singleAxis === 'none') {
           accumX += dx;
@@ -685,7 +716,6 @@ export function TerminalPane({
               }
               const initial = accumY;
               accumY = 0;
-              velocityY = dy / dt;
               scrollByPixels(initial);
             }
           }
@@ -693,8 +723,6 @@ export function TerminalPane({
         }
 
         if (singleAxis === 'v') {
-          const instVel = dy / dt;
-          velocityY = velocityY * 0.4 + instVel * 0.6;
           scrollByPixels(dy);
           return;
         }
@@ -714,19 +742,33 @@ export function TerminalPane({
     };
 
     const onTouchEnd = (e: TouchEvent) => {
+      if (e.touches.length === 0) {
+        isTouching = false;
+      }
       if (hasNativeSelection()) {
         touchMode = 'none';
         singleAxis = 'none';
         return;
       }
       if (touchMode === 'single' && singleAxis === 'v') {
-        const idleMs = performance.now() - lastMoveTime;
-        if (idleMs < 90 && Math.abs(velocityY) > 0.14) {
-          startInertia(velocityY);
+        const now = performance.now();
+        const first = velocitySamples[0];
+        const last = velocitySamples[velocitySamples.length - 1];
+        let releaseVel = 0;
+        if (first && last && now - last.t < 85 && last.t - first.t >= 8) {
+          releaseVel = (last.y - first.y) / (last.t - first.t);
+        }
+        if (Math.abs(releaseVel) > 0.12) {
+          startInertia(releaseVel);
         } else {
           syncTouchOverlay();
         }
-      } else if (touchMode === 'single' && totalMoved < 16 && e.changedTouches.length === 1) {
+      } else if (
+        !wasInertialOnStart &&
+        touchMode === 'single' &&
+        totalMoved < 16 &&
+        e.changedTouches.length === 1
+      ) {
         const now = Date.now();
         const tx = e.changedTouches[0].clientX;
         const ty = e.changedTouches[0].clientY;
@@ -744,17 +786,24 @@ export function TerminalPane({
           lastTapX = tx;
           lastTapY = ty;
         }
+        syncTouchOverlay();
+      } else if (e.touches.length === 0) {
+        syncTouchOverlay();
       }
       if (e.touches.length === 0) {
         touchMode = 'none';
         singleAxis = 'none';
+        velocitySamples = [];
       }
     };
 
     const onTouchCancel = () => {
+      isTouching = false;
       stopInertia();
       touchMode = 'none';
       singleAxis = 'none';
+      velocitySamples = [];
+      syncTouchOverlay();
     };
 
     const gestureTarget = paneRef.current ?? container;
