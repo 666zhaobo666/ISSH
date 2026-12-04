@@ -24,7 +24,6 @@ import {
   codeToRdpScancode,
   listenRdpClipboard,
   listenRdpFileProgress,
-  listenRdpFrame,
   listenRdpStatus,
   rdpConnect,
   rdpDisconnect,
@@ -32,6 +31,7 @@ import {
   rdpSendKey,
   rdpSendMouse,
   rdpSendUnicode,
+  rdpSetActive,
   rdpSetClipboardText,
   rdpUploadFiles,
   type RdpFileProgressPayload,
@@ -63,16 +63,6 @@ function parseResolution(
   return { width: w || 1280, height: h || 720 };
 }
 
-function base64ToUint8Clamped(b64: string): Uint8ClampedArray<ArrayBuffer> {
-  const bin = atob(b64);
-  const buf = new ArrayBuffer(bin.length);
-  const out = new Uint8ClampedArray(buf);
-  for (let i = 0; i < bin.length; i++) {
-    out[i] = bin.charCodeAt(i);
-  }
-  return out;
-}
-
 function fileToBase64(file: File): Promise<string> {
   return new Promise((resolve, reject) => {
     const reader = new FileReader();
@@ -95,9 +85,14 @@ export function RdpPane({
 }: RdpPaneProps) {
   const containerRef = useRef<HTMLDivElement>(null);
   const canvasRef = useRef<HTMLCanvasElement>(null);
+  const canvasCtxRef = useRef<CanvasRenderingContext2D | null>(null);
   const fileInputRef = useRef<HTMLInputElement>(null);
   const imeInputRef = useRef<HTMLInputElement>(null);
   const sessionIdRef = useRef<string | null>(null);
+  const activeRef = useRef(active);
+  activeRef.current = active;
+  const pendingMouseMoveRef = useRef<{ x: number; y: number } | null>(null);
+  const mouseMoveRafRef = useRef<number | null>(null);
 
   const [status, setStatus] = useState<ConnectionStatus>('connecting');
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
@@ -164,17 +159,37 @@ export function RdpPane({
 
     updateStatus('connecting');
 
-    void rdpConnect({
-      host: host.host,
-      port: host.port || 3389,
-      username: host.username || 'Administrator',
-      password,
-      domain: host.rdp?.domain,
-      width,
-      height,
-      scaleFactor: 100,
-      clipboard: host.rdp?.clipboard ?? true,
-    })
+    void rdpConnect(
+      {
+        host: host.host,
+        port: host.port || 3389,
+        username: host.username || 'Administrator',
+        password,
+        domain: host.rdp?.domain,
+        width,
+        height,
+        scaleFactor: 100,
+        clipboard: host.rdp?.clipboard ?? true,
+        active: activeRef.current,
+      },
+      (frame) => {
+        if (cancelled) return;
+        const canvas = canvasRef.current;
+        if (!canvas) return;
+        let ctx = canvasCtxRef.current;
+        if (!ctx || ctx.canvas !== canvas) {
+          ctx = canvas.getContext('2d', { alpha: false, desynchronized: true });
+          canvasCtxRef.current = ctx;
+        }
+        if (!ctx) return;
+        try {
+          const img = new ImageData(frame.rgba, frame.width, frame.height);
+          ctx.putImageData(img, frame.x, frame.y);
+        } catch {
+          // ignore partial/resized frame race
+        }
+      }
+    )
       .then((res) => {
         if (cancelled) {
           void rdpDisconnect(res.sessionId);
@@ -186,6 +201,7 @@ export function RdpPane({
         const cy = Math.round(res.height / 2);
         virtualCursorRef.current = { x: cx, y: cy };
         setVirtualCursor({ x: cx, y: cy });
+        rdpSetActive(res.sessionId, activeRef.current);
         updateStatus('connected');
       })
       .catch((err) => {
@@ -195,6 +211,12 @@ export function RdpPane({
 
     return () => {
       cancelled = true;
+      if (mouseMoveRafRef.current !== null) {
+        window.cancelAnimationFrame(mouseMoveRafRef.current);
+        mouseMoveRafRef.current = null;
+      }
+      pendingMouseMoveRef.current = null;
+      canvasCtxRef.current = null;
       const sid = sessionIdRef.current;
       sessionIdRef.current = null;
       if (sid) {
@@ -203,27 +225,17 @@ export function RdpPane({
     };
   }, [host, connectSeq, updateStatus]);
 
-  // Listen to RDP frame updates, status, clipboard & file progress
+  // Pause IPC frame streaming when this RDP tab is in the background; resume with instant full refresh
+  useEffect(() => {
+    if (sessionIdRef.current) {
+      rdpSetActive(sessionIdRef.current, active);
+    }
+  }, [active]);
+
+  // Listen to RDP status, clipboard & file progress
   useEffect(() => {
     let activeListener = true;
     const unsubs: Array<() => void> = [];
-
-    void listenRdpFrame((frame) => {
-      if (!activeListener || frame.sessionId !== sessionIdRef.current) return;
-      const canvas = canvasRef.current;
-      if (!canvas) return;
-      const ctx = canvas.getContext('2d');
-      if (!ctx) return;
-      try {
-        const rgba = base64ToUint8Clamped(frame.rgbaB64);
-        if (rgba.length === frame.width * frame.height * 4) {
-          const img = new ImageData(rgba, frame.width, frame.height);
-          ctx.putImageData(img, frame.x, frame.y);
-        }
-      } catch {
-        // ignore malformed partial frame
-      }
-    }).then((u) => unsubs.push(u));
 
     void listenRdpStatus((st) => {
       if (!activeListener || st.sessionId !== sessionIdRef.current) return;
@@ -316,11 +328,22 @@ export function RdpPane({
     [desktopSize]
   );
 
-  // PC Mouse handlers
+  // PC Mouse handlers (coalesce high-polling-rate mousemove to display VSync)
+  const flushPendingMouseMove = () => {
+    mouseMoveRafRef.current = null;
+    const pt = pendingMouseMoveRef.current;
+    pendingMouseMoveRef.current = null;
+    if (pt && sessionIdRef.current && status === 'connected') {
+      rdpSendMouse(sessionIdRef.current, 'move', pt.x, pt.y);
+    }
+  };
+
   const handleMouseMove = (e: React.MouseEvent<HTMLCanvasElement>) => {
     if (touchModeEnv || !sessionIdRef.current || status !== 'connected') return;
-    const { x, y } = clientToDesktop(e.clientX, e.clientY);
-    rdpSendMouse(sessionIdRef.current, 'move', x, y);
+    pendingMouseMoveRef.current = clientToDesktop(e.clientX, e.clientY);
+    if (mouseMoveRafRef.current === null) {
+      mouseMoveRafRef.current = window.requestAnimationFrame(flushPendingMouseMove);
+    }
   };
 
   const domButtonToRdp = (btn: number): 'left' | 'middle' | 'right' | 'back' | 'forward' => {
@@ -335,6 +358,11 @@ export function RdpPane({
     if (touchModeEnv || !sessionIdRef.current || status !== 'connected') return;
     e.preventDefault();
     containerRef.current?.focus();
+    if (mouseMoveRafRef.current !== null) {
+      window.cancelAnimationFrame(mouseMoveRafRef.current);
+      mouseMoveRafRef.current = null;
+    }
+    pendingMouseMoveRef.current = null;
     const { x, y } = clientToDesktop(e.clientX, e.clientY);
     rdpSendMouse(sessionIdRef.current, 'down', x, y, domButtonToRdp(e.button));
   };
@@ -342,6 +370,11 @@ export function RdpPane({
   const handleMouseUp = (e: React.MouseEvent<HTMLCanvasElement>) => {
     if (touchModeEnv || !sessionIdRef.current || status !== 'connected') return;
     e.preventDefault();
+    if (mouseMoveRafRef.current !== null) {
+      window.cancelAnimationFrame(mouseMoveRafRef.current);
+      mouseMoveRafRef.current = null;
+    }
+    pendingMouseMoveRef.current = null;
     const { x, y } = clientToDesktop(e.clientX, e.clientY);
     rdpSendMouse(sessionIdRef.current, 'up', x, y, domButtonToRdp(e.button));
   };

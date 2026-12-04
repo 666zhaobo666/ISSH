@@ -224,6 +224,7 @@ pub fn run() {
             protocols::serial_write,
             protocols::serial_close,
             rdp::rdp_connect,
+            rdp::rdp_set_active,
             rdp::rdp_disconnect,
             rdp::rdp_send_mouse,
             rdp::rdp_send_key,

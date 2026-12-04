@@ -58,9 +58,11 @@ export function exportUserProfile(includeSecrets: boolean): IsshUserProfileBundl
         auth:
           h.auth.type === 'password'
             ? { type: 'password', password: '' }
-            : h.auth.type === 'privateKey'
-              ? { type: 'privateKey', privateKey: '', passphrase: '' }
-              : h.auth,
+            : h.auth.type === 'auto'
+              ? { type: 'auto', password: '' }
+              : h.auth.type === 'privateKey'
+                ? { type: 'privateKey', privateKey: '', passphrase: '' }
+                : h.auth,
       }));
     } catch {
       return [];

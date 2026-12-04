@@ -30,9 +30,11 @@ use ironrdp_tokio::{
     connect_begin, connect_finalize, mark_as_upgraded, FramedWrite, NetworkClient, TokioFramed,
 };
 use serde::{Deserialize, Serialize};
+use tauri::ipc::{Channel, InvokeResponseBody};
 use tauri::{AppHandle, Emitter, State};
 use tokio::net::TcpStream;
 use tokio::sync::{mpsc, Mutex, RwLock};
+use tokio::time::MissedTickBehavior;
 use uuid::Uuid;
 
 // ============================================================================
@@ -51,6 +53,7 @@ pub struct RdpConnectParams {
     pub height: u16,
     pub scale_factor: Option<u32>,
     pub clipboard: Option<bool>,
+    pub active: Option<bool>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -61,15 +64,21 @@ pub struct RdpConnectResult {
     pub height: u16,
 }
 
-#[derive(Debug, Clone, Serialize)]
-#[serde(rename_all = "camelCase")]
-struct RdpFramePayload {
-    session_id: String,
-    x: u16,
-    y: u16,
-    width: u16,
-    height: u16,
-    rgba_b64: String,
+#[derive(Debug, Clone, Copy)]
+struct DirtyRect {
+    left: u16,
+    top: u16,
+    right: u16,
+    bottom: u16,
+}
+
+impl DirtyRect {
+    fn merge(&mut self, left: u16, top: u16, right: u16, bottom: u16) {
+        self.left = self.left.min(left);
+        self.top = self.top.min(top);
+        self.right = self.right.max(right);
+        self.bottom = self.bottom.max(bottom);
+    }
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -140,6 +149,7 @@ enum RdpCmd {
         files: Vec<RdpUploadFileItem>,
         auto_paste: bool,
     },
+    SetActive(bool),
     Disconnect,
 }
 
@@ -156,7 +166,7 @@ pub struct RdpSessionHandle {
 
 #[derive(Default)]
 pub struct RdpManager {
-    sessions: RwLock<HashMap<String, Arc<RdpSessionHandle>>>,
+    sessions: Arc<RwLock<HashMap<String, Arc<RdpSessionHandle>>>>,
 }
 
 impl RdpManager {
@@ -385,11 +395,17 @@ impl CliprdrBackend for IsshCliprdrBackend {
 // Helpers
 // ============================================================================
 
-fn extract_dirty_rgba(image: &DecodedImage, x: u16, y: u16, w: u16, h: u16) -> Vec<u8> {
+/// Packs an 8-byte little-endian header `[x: u16, y: u16, w: u16, h: u16]` followed
+/// directly by the dirty RGBA pixels into a single raw binary buffer for zero-Base64 IPC.
+fn pack_dirty_frame(image: &DecodedImage, x: u16, y: u16, w: u16, h: u16) -> Vec<u8> {
     let stride = usize::from(image.width()) * 4;
     let src = image.data();
     let row_bytes = usize::from(w) * 4;
-    let mut out = Vec::with_capacity(row_bytes * usize::from(h));
+    let mut out = Vec::with_capacity(8 + row_bytes * usize::from(h));
+    out.extend_from_slice(&x.to_le_bytes());
+    out.extend_from_slice(&y.to_le_bytes());
+    out.extend_from_slice(&w.to_le_bytes());
+    out.extend_from_slice(&h.to_le_bytes());
     for row in 0..usize::from(h) {
         let start = (usize::from(y) + row) * stride + usize::from(x) * 4;
         let end = start + row_bytes;
@@ -472,6 +488,7 @@ pub async fn rdp_connect(
     app: AppHandle,
     state: State<'_, RdpManager>,
     params: RdpConnectParams,
+    on_frame: Channel<InvokeResponseBody>,
 ) -> Result<RdpConnectResult, String> {
     let port = if params.port == 0 { 3389 } else { params.port };
     let width = params.width.clamp(640, 3840) & !1; // even width required by some RDP servers
@@ -624,8 +641,8 @@ pub async fn rdp_connect(
 
     let sid = session_id.clone();
     let app_clone = app.clone();
-    let sessions_ref = state.sessions.write().await.clone();
-    drop(sessions_ref);
+    let sessions_arc = state.sessions.clone();
+    let initial_active = params.active.unwrap_or(true);
 
     let _ = app.emit(
         "rdp-status",
@@ -639,9 +656,39 @@ pub async fn rdp_connect(
     tokio::spawn(async move {
         let mut pending_auto_paste = false;
         let mut exit_err: Option<String> = None;
+        let mut is_active = initial_active;
+        let mut dirty_rect: Option<DirtyRect> = None;
+        let mut frame_ticker = tokio::time::interval(Duration::from_millis(16));
+        frame_ticker.set_missed_tick_behavior(MissedTickBehavior::Skip);
+
+        let flush_dirty = |dirty: &mut Option<DirtyRect>, img: &DecodedImage| {
+            if let Some(d) = dirty.take() {
+                let img_w = img.width();
+                let img_h = img.height();
+                if d.left < img_w && d.top < img_h {
+                    let rw = d
+                        .right
+                        .saturating_sub(d.left)
+                        .saturating_add(1)
+                        .min(img_w.saturating_sub(d.left));
+                    let rh = d
+                        .bottom
+                        .saturating_sub(d.top)
+                        .saturating_add(1)
+                        .min(img_h.saturating_sub(d.top));
+                    if rw > 0 && rh > 0 {
+                        let packet = pack_dirty_frame(img, d.left, d.top, rw, rh);
+                        let _ = on_frame.send(InvokeResponseBody::Raw(packet));
+                    }
+                }
+            }
+        };
 
         loop {
             tokio::select! {
+                _ = frame_ticker.tick(), if is_active && dirty_rect.is_some() => {
+                    flush_dirty(&mut dirty_rect, &image);
+                }
                 pdu_res = upgraded_framed.read_pdu() => {
                     match pdu_res {
                         Ok((action, payload)) => {
@@ -660,18 +707,20 @@ pub async fn rdp_connect(
                                             ActiveStageOutput::GraphicsUpdate(region) => {
                                                 let rx = region.left;
                                                 let ry = region.top;
-                                                let rw = region.right.saturating_sub(region.left).saturating_add(1).min(image.width().saturating_sub(rx));
-                                                let rh = region.bottom.saturating_sub(region.top).saturating_add(1).min(image.height().saturating_sub(ry));
-                                                if rw > 0 && rh > 0 {
-                                                    let rgba = extract_dirty_rgba(&image, rx, ry, rw, rh);
-                                                    let _ = app_clone.emit("rdp-frame", RdpFramePayload {
-                                                        session_id: sid.clone(),
-                                                        x: rx,
-                                                        y: ry,
-                                                        width: rw,
-                                                        height: rh,
-                                                        rgba_b64: B64.encode(&rgba),
-                                                    });
+                                                let r_right = region.right.min(image.width().saturating_sub(1));
+                                                let r_bottom = region.bottom.min(image.height().saturating_sub(1));
+                                                if rx <= r_right && ry <= r_bottom {
+                                                    match &mut dirty_rect {
+                                                        Some(d) => d.merge(rx, ry, r_right, r_bottom),
+                                                        None => {
+                                                            dirty_rect = Some(DirtyRect {
+                                                                left: rx,
+                                                                top: ry,
+                                                                right: r_right,
+                                                                bottom: r_bottom,
+                                                            });
+                                                        }
+                                                    }
                                                 }
                                             }
                                             ActiveStageOutput::Terminate(_) => {
@@ -741,6 +790,19 @@ pub async fn rdp_connect(
                 Some(cmd) = cmd_rx.recv() => {
                     match cmd {
                         RdpCmd::Disconnect => break,
+                        RdpCmd::SetActive(next_active) => {
+                            let became_active = !is_active && next_active;
+                            is_active = next_active;
+                            if became_active && image.width() > 0 && image.height() > 0 {
+                                dirty_rect = Some(DirtyRect {
+                                    left: 0,
+                                    top: 0,
+                                    right: image.width().saturating_sub(1),
+                                    bottom: image.height().saturating_sub(1),
+                                });
+                                flush_dirty(&mut dirty_rect, &image);
+                            }
+                        }
                         RdpCmd::Mouse { kind, x, y, button, wheel_delta } => {
                             let mut ops = vec![Operation::MouseMove(MousePosition { x, y })];
                             match kind.as_str() {
@@ -900,6 +962,7 @@ pub async fn rdp_connect(
             }
         }
 
+        sessions_arc.write().await.remove(&sid);
         let _ = app_clone.emit(
             "rdp-status",
             RdpStatusPayload {
@@ -915,6 +978,18 @@ pub async fn rdp_connect(
         width: final_w,
         height: final_h,
     })
+}
+
+#[tauri::command]
+pub async fn rdp_set_active(
+    state: State<'_, RdpManager>,
+    session_id: String,
+    active: bool,
+) -> Result<(), String> {
+    if let Ok(sess) = state.get_session(&session_id).await {
+        let _ = sess.cmd_tx.send(RdpCmd::SetActive(active));
+    }
+    Ok(())
 }
 
 #[tauri::command]

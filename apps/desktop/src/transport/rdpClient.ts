@@ -1,4 +1,4 @@
-import { invoke } from '@tauri-apps/api/core';
+import { Channel, invoke } from '@tauri-apps/api/core';
 import { listen } from '@tauri-apps/api/event';
 import { isTauriRuntime } from './runtime';
 
@@ -12,6 +12,7 @@ export interface RdpConnectParams {
   height: number;
   scaleFactor?: number;
   clipboard?: boolean;
+  active?: boolean;
 }
 
 export interface RdpConnectResult {
@@ -20,13 +21,12 @@ export interface RdpConnectResult {
   height: number;
 }
 
-export interface RdpFramePayload {
-  sessionId: string;
+export interface RdpBinaryFrame {
   x: number;
   y: number;
   width: number;
   height: number;
-  rgbaB64: string;
+  rgba: Uint8ClampedArray<ArrayBuffer>;
 }
 
 export interface RdpStatusPayload {
@@ -68,11 +68,57 @@ export type RdpKeyCombo =
   | 'ctrl_c'
   | 'ctrl_v';
 
-export async function rdpConnect(params: RdpConnectParams): Promise<RdpConnectResult> {
+function decodeBinaryRdpFrame(raw: ArrayBuffer | Uint8Array | number[]): RdpBinaryFrame | null {
+  let buf: ArrayBuffer;
+  let byteOffset = 0;
+  let byteLength = 0;
+
+  if (raw instanceof ArrayBuffer) {
+    buf = raw;
+    byteLength = raw.byteLength;
+  } else if (ArrayBuffer.isView(raw)) {
+    buf = raw.buffer as ArrayBuffer;
+    byteOffset = raw.byteOffset;
+    byteLength = raw.byteLength;
+  } else if (Array.isArray(raw)) {
+    const u8 = new Uint8Array(raw);
+    buf = u8.buffer;
+    byteLength = u8.byteLength;
+  } else {
+    return null;
+  }
+
+  if (byteLength < 8) return null;
+  const header = new DataView(buf, byteOffset, 8);
+  const x = header.getUint16(0, true);
+  const y = header.getUint16(2, true);
+  const width = header.getUint16(4, true);
+  const height = header.getUint16(6, true);
+  const expected = width * height * 4;
+  if (expected <= 0 || byteLength < 8 + expected) return null;
+
+  const rgba = new Uint8ClampedArray(buf, byteOffset + 8, expected) as Uint8ClampedArray<ArrayBuffer>;
+  return { x, y, width, height, rgba };
+}
+
+export async function rdpConnect(
+  params: RdpConnectParams,
+  onFrame: (frame: RdpBinaryFrame) => void
+): Promise<RdpConnectResult> {
   if (!isTauriRuntime()) {
     throw new Error('RDP 协议需要在 Windows 桌面端或安卓原生客户端中使用');
   }
-  return await invoke<RdpConnectResult>('rdp_connect', { params });
+  const channel = new Channel<ArrayBuffer>();
+  channel.onmessage = (raw) => {
+    const parsed = decodeBinaryRdpFrame(raw);
+    if (parsed) onFrame(parsed);
+  };
+  return await invoke<RdpConnectResult>('rdp_connect', { params, onFrame: channel });
+}
+
+export function rdpSetActive(sessionId: string, active: boolean): void {
+  if (!isTauriRuntime()) return;
+  void invoke('rdp_set_active', { sessionId, active }).catch(() => {});
 }
 
 export async function rdpDisconnect(sessionId: string): Promise<void> {
@@ -136,13 +182,6 @@ export async function rdpUploadFiles(
 ): Promise<void> {
   if (!isTauriRuntime() || files.length === 0) return;
   await invoke('rdp_upload_files', { sessionId, files, autoPaste });
-}
-
-export async function listenRdpFrame(
-  cb: (payload: RdpFramePayload) => void
-): Promise<() => void> {
-  if (!isTauriRuntime()) return () => {};
-  return await listen<RdpFramePayload>('rdp-frame', (ev) => cb(ev.payload));
 }
 
 export async function listenRdpStatus(
