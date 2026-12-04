@@ -5,6 +5,7 @@ import {
   ChevronUp,
   ClipboardCopy,
   Command,
+  Gauge,
   Hand,
   Keyboard,
   Maximize2,
@@ -33,11 +34,22 @@ import {
   rdpSendUnicode,
   rdpSetActive,
   rdpSetClipboardText,
+  rdpSetTargetFps,
   rdpUploadFiles,
   type RdpFileProgressPayload,
   type RdpKeyCombo,
   type RdpUploadFileItem,
 } from '../transport/rdpClient';
+import {
+  RdpGpuRenderer,
+  detectDeviceMaxRefreshRate,
+  getCachedDeviceMaxHz,
+  getSelectableRdpFps,
+  readRdpTargetFpsPref,
+  resolveEffectiveRdpFps,
+  writeRdpTargetFpsPref,
+  type RdpFpsPref,
+} from '../utils/rdpGpuRenderer';
 import { isTouchDevice } from '../utils/touchEnv';
 
 interface RdpPaneProps {
@@ -85,7 +97,8 @@ export function RdpPane({
 }: RdpPaneProps) {
   const containerRef = useRef<HTMLDivElement>(null);
   const canvasRef = useRef<HTMLCanvasElement>(null);
-  const canvasCtxRef = useRef<CanvasRenderingContext2D | null>(null);
+  const gpuRendererRef = useRef<RdpGpuRenderer | null>(null);
+  const desktopSizeRef = useRef<{ width: number; height: number }>({ width: 1280, height: 720 });
   const fileInputRef = useRef<HTMLInputElement>(null);
   const imeInputRef = useRef<HTMLInputElement>(null);
   const sessionIdRef = useRef<string | null>(null);
@@ -100,6 +113,14 @@ export function RdpPane({
     width: 1280,
     height: 720,
   });
+  const [deviceMaxHz, setDeviceMaxHz] = useState<number>(getCachedDeviceMaxHz);
+  const [fpsPref, setFpsPref] = useState<RdpFpsPref>(readRdpTargetFpsPref);
+  const [fpsMenuOpen, setFpsMenuOpen] = useState(false);
+  const [gpuAccelerated, setGpuAccelerated] = useState(false);
+  const effectiveFps = resolveEffectiveRdpFps(fpsPref, deviceMaxHz);
+  const effectiveFpsRef = useRef(effectiveFps);
+  effectiveFpsRef.current = effectiveFps;
+  const selectableFps = getSelectableRdpFps(deviceMaxHz);
   const [toolbarCollapsed, setToolbarCollapsed] = useState(false);
   const [comboOpen, setComboOpen] = useState(false);
   const [isFullscreen, setIsFullscreen] = useState(false);
@@ -140,6 +161,39 @@ export function RdpPane({
     [onStatusChange]
   );
 
+  // Probe device's native max refresh rate (60 / 90 / 120 / 144 / 165 / 240 Hz)
+  useEffect(() => {
+    let alive = true;
+    void detectDeviceMaxRefreshRate().then((hz) => {
+      if (alive) setDeviceMaxHz(hz);
+    });
+    return () => {
+      alive = false;
+    };
+  }, []);
+
+  // Push updated target FPS to active Rust RDP session live
+  useEffect(() => {
+    if (sessionIdRef.current) {
+      rdpSetTargetFps(sessionIdRef.current, effectiveFps);
+    }
+  }, [effectiveFps]);
+
+  const handleSelectFps = (next: RdpFpsPref) => {
+    setFpsPref(next);
+    writeRdpTargetFpsPref(next);
+    setFpsMenuOpen(false);
+    const resolved = resolveEffectiveRdpFps(next, deviceMaxHz);
+    if (sessionIdRef.current) {
+      rdpSetTargetFps(sessionIdRef.current, resolved);
+    }
+    showToast(
+      next === 'auto'
+        ? `刷新率已设为自动 (${resolved}Hz)`
+        : `刷新率已切换至 ${resolved}Hz`
+    );
+  };
+
   // Connect RDP session
   useEffect(() => {
     let cancelled = false;
@@ -157,6 +211,7 @@ export function RdpPane({
           ? host.auth.password ?? ''
           : '';
 
+    desktopSizeRef.current = { width, height };
     updateStatus('connecting');
 
     void rdpConnect(
@@ -171,23 +226,20 @@ export function RdpPane({
         scaleFactor: 100,
         clipboard: host.rdp?.clipboard ?? true,
         active: activeRef.current,
+        targetFps: effectiveFpsRef.current,
       },
       (frame) => {
         if (cancelled) return;
         const canvas = canvasRef.current;
         if (!canvas) return;
-        let ctx = canvasCtxRef.current;
-        if (!ctx || ctx.canvas !== canvas) {
-          ctx = canvas.getContext('2d', { alpha: false, desynchronized: true });
-          canvasCtxRef.current = ctx;
+        let renderer = gpuRendererRef.current;
+        if (!renderer) {
+          const sz = desktopSizeRef.current;
+          renderer = new RdpGpuRenderer(canvas, sz.width, sz.height);
+          gpuRendererRef.current = renderer;
+          setGpuAccelerated(renderer.backend === 'webgl');
         }
-        if (!ctx) return;
-        try {
-          const img = new ImageData(frame.rgba, frame.width, frame.height);
-          ctx.putImageData(img, frame.x, frame.y);
-        } catch {
-          // ignore partial/resized frame race
-        }
+        renderer.uploadDirtyRect(frame.x, frame.y, frame.width, frame.height, frame.rgba);
       }
     )
       .then((res) => {
@@ -196,12 +248,24 @@ export function RdpPane({
           return;
         }
         sessionIdRef.current = res.sessionId;
+        desktopSizeRef.current = { width: res.width, height: res.height };
         setDesktopSize({ width: res.width, height: res.height });
+        const canvas = canvasRef.current;
+        if (canvas) {
+          if (!gpuRendererRef.current) {
+            const r = new RdpGpuRenderer(canvas, res.width, res.height);
+            gpuRendererRef.current = r;
+            setGpuAccelerated(r.backend === 'webgl');
+          } else {
+            gpuRendererRef.current.resize(res.width, res.height);
+          }
+        }
         const cx = Math.round(res.width / 2);
         const cy = Math.round(res.height / 2);
         virtualCursorRef.current = { x: cx, y: cy };
         setVirtualCursor({ x: cx, y: cy });
         rdpSetActive(res.sessionId, activeRef.current);
+        rdpSetTargetFps(res.sessionId, effectiveFpsRef.current);
         updateStatus('connected');
       })
       .catch((err) => {
@@ -216,7 +280,8 @@ export function RdpPane({
         mouseMoveRafRef.current = null;
       }
       pendingMouseMoveRef.current = null;
-      canvasCtxRef.current = null;
+      gpuRendererRef.current?.dispose();
+      gpuRendererRef.current = null;
       const sid = sessionIdRef.current;
       sessionIdRef.current = null;
       if (sid) {
@@ -843,6 +908,53 @@ export function RdpPane({
                 <ClipboardCopy className="h-3.5 w-3.5" />
               </button>
 
+              {/* Refresh Rate + GPU Indicator Menu */}
+              <div className="relative">
+                <button
+                  type="button"
+                  onClick={() => setFpsMenuOpen((v) => !v)}
+                  className="flex items-center gap-1 rounded-full px-2 py-1 font-mono text-[10.5px] text-sky-300 hover:bg-white/10 hover:text-sky-200"
+                  title={
+                    gpuAccelerated
+                      ? `WebGL GPU 加速已开启 · 设备最高 ${deviceMaxHz}Hz`
+                      : `设备最高 ${deviceMaxHz}Hz`
+                  }
+                >
+                  <Gauge className="h-3.5 w-3.5" />
+                  <span>{gpuAccelerated ? `GPU ${effectiveFps}Hz` : `${effectiveFps}Hz`}</span>
+                </button>
+                {fpsMenuOpen && (
+                  <>
+                    <div className="fixed inset-0 z-40" onClick={() => setFpsMenuOpen(false)} />
+                    <div className="jelly-modal-enter absolute right-0 top-full z-50 mt-2 w-40 rounded-xl border border-white/15 bg-[#121826] p-1 shadow-2xl">
+                      <div className="px-2.5 py-1 text-[10px] text-slate-400">
+                        {gpuAccelerated ? `WebGL GPU · 最高 ${deviceMaxHz}Hz` : `最高 ${deviceMaxHz}Hz`}
+                      </div>
+                      {selectableFps.map((opt) => {
+                        const isCur = fpsPref === opt;
+                        const label =
+                          opt === 'auto' ? `自动 (${deviceMaxHz}Hz)` : `${opt} Hz`;
+                        return (
+                          <button
+                            key={String(opt)}
+                            type="button"
+                            onClick={() => handleSelectFps(opt)}
+                            className={`flex w-full items-center justify-between rounded-lg px-2.5 py-1.5 text-left text-[11px] transition ${
+                              isCur
+                                ? 'bg-sky-500/20 font-medium text-sky-300'
+                                : 'text-slate-200 hover:bg-white/10'
+                            }`}
+                          >
+                            <span>{label}</span>
+                            {isCur && <span className="h-1.5 w-1.5 rounded-full bg-sky-400" />}
+                          </button>
+                        );
+                      })}
+                    </div>
+                  </>
+                )}
+              </div>
+
               <button
                 type="button"
                 onClick={() => setFitMode((m) => (m === 'fit' ? 'actual' : 'fit'))}
@@ -1104,6 +1216,32 @@ export function RdpPane({
             </div>
           )}
 
+          {/* Mobile Refresh Rate Picker Strip */}
+          {fpsMenuOpen && (
+            <div className="pointer-events-auto flex max-w-full items-center gap-1 overflow-x-auto rounded-2xl border border-white/15 bg-[#101622]/95 px-2 py-1.5 text-[11px] font-medium text-slate-200 shadow-2xl backdrop-blur-md">
+              <span className="shrink-0 px-1.5 text-[10px] text-slate-400">
+                {gpuAccelerated ? 'GPU' : 'FPS'}
+              </span>
+              {selectableFps.map((opt) => {
+                const isCur = fpsPref === opt;
+                return (
+                  <button
+                    key={String(opt)}
+                    type="button"
+                    onClick={() => handleSelectFps(opt)}
+                    className={`shrink-0 rounded-lg px-2.5 py-1.5 font-mono transition ${
+                      isCur
+                        ? 'bg-sky-500/30 text-sky-200 ring-1 ring-sky-400/50'
+                        : 'bg-white/8 text-slate-300 active:bg-white/15'
+                    }`}
+                  >
+                    {opt === 'auto' ? `自动(${deviceMaxHz})` : `${opt}Hz`}
+                  </button>
+                );
+              })}
+            </div>
+          )}
+
           {/* Compact Floating Control Dock */}
           {mobileDockCollapsed ? (
             <button
@@ -1156,6 +1294,18 @@ export function RdpPane({
                 title="快捷键"
               >
                 <Command className="h-4 w-4" />
+              </button>
+
+              <button
+                type="button"
+                onClick={() => setFpsMenuOpen((v) => !v)}
+                className={`flex items-center gap-1 rounded-full px-2 py-1.5 font-mono text-[10.5px] transition ${
+                  fpsMenuOpen ? 'bg-sky-500/25 text-sky-300' : 'text-sky-300 active:bg-white/10'
+                }`}
+                title={gpuAccelerated ? `WebGL GPU · ${effectiveFps}Hz` : `${effectiveFps}Hz`}
+              >
+                <Gauge className="h-3.5 w-3.5" />
+                <span>{effectiveFps}</span>
               </button>
 
               <button

@@ -13,6 +13,7 @@ export interface RdpConnectParams {
   scaleFactor?: number;
   clipboard?: boolean;
   active?: boolean;
+  targetFps?: number;
 }
 
 export interface RdpConnectResult {
@@ -119,6 +120,14 @@ export async function rdpConnect(
 export function rdpSetActive(sessionId: string, active: boolean): void {
   if (!isTauriRuntime()) return;
   void invoke('rdp_set_active', { sessionId, active }).catch(() => {});
+}
+
+export function rdpSetTargetFps(sessionId: string, fps: number): void {
+  if (!isTauriRuntime()) return;
+  void invoke('rdp_set_target_fps', {
+    sessionId,
+    fps: Math.max(30, Math.min(360, Math.round(fps))),
+  }).catch(() => {});
 }
 
 export async function rdpDisconnect(sessionId: string): Promise<void> {

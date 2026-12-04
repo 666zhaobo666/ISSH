@@ -54,6 +54,7 @@ pub struct RdpConnectParams {
     pub scale_factor: Option<u32>,
     pub clipboard: Option<bool>,
     pub active: Option<bool>,
+    pub target_fps: Option<u16>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -150,6 +151,7 @@ enum RdpCmd {
         auto_paste: bool,
     },
     SetActive(bool),
+    SetTargetFps(u16),
     Disconnect,
 }
 
@@ -394,6 +396,11 @@ impl CliprdrBackend for IsshCliprdrBackend {
 // ============================================================================
 // Helpers
 // ============================================================================
+
+fn fps_to_interval(fps: u16) -> Duration {
+    let clamped = u64::from(fps.clamp(30, 360));
+    Duration::from_micros((1_000_000 / clamped).max(2_500))
+}
 
 /// Packs an 8-byte little-endian header `[x: u16, y: u16, w: u16, h: u16]` followed
 /// directly by the dirty RGBA pixels into a single raw binary buffer for zero-Base64 IPC.
@@ -643,6 +650,7 @@ pub async fn rdp_connect(
     let app_clone = app.clone();
     let sessions_arc = state.sessions.clone();
     let initial_active = params.active.unwrap_or(true);
+    let initial_fps = params.target_fps.unwrap_or(60).clamp(30, 360);
 
     let _ = app.emit(
         "rdp-status",
@@ -658,7 +666,7 @@ pub async fn rdp_connect(
         let mut exit_err: Option<String> = None;
         let mut is_active = initial_active;
         let mut dirty_rect: Option<DirtyRect> = None;
-        let mut frame_ticker = tokio::time::interval(Duration::from_millis(16));
+        let mut frame_ticker = tokio::time::interval(fps_to_interval(initial_fps));
         frame_ticker.set_missed_tick_behavior(MissedTickBehavior::Skip);
 
         let flush_dirty = |dirty: &mut Option<DirtyRect>, img: &DecodedImage| {
@@ -802,6 +810,10 @@ pub async fn rdp_connect(
                                 });
                                 flush_dirty(&mut dirty_rect, &image);
                             }
+                        }
+                        RdpCmd::SetTargetFps(fps) => {
+                            frame_ticker = tokio::time::interval(fps_to_interval(fps));
+                            frame_ticker.set_missed_tick_behavior(MissedTickBehavior::Skip);
                         }
                         RdpCmd::Mouse { kind, x, y, button, wheel_delta } => {
                             let mut ops = vec![Operation::MouseMove(MousePosition { x, y })];
@@ -988,6 +1000,18 @@ pub async fn rdp_set_active(
 ) -> Result<(), String> {
     if let Ok(sess) = state.get_session(&session_id).await {
         let _ = sess.cmd_tx.send(RdpCmd::SetActive(active));
+    }
+    Ok(())
+}
+
+#[tauri::command]
+pub async fn rdp_set_target_fps(
+    state: State<'_, RdpManager>,
+    session_id: String,
+    fps: u16,
+) -> Result<(), String> {
+    if let Ok(sess) = state.get_session(&session_id).await {
+        let _ = sess.cmd_tx.send(RdpCmd::SetTargetFps(fps.clamp(30, 360)));
     }
     Ok(())
 }
