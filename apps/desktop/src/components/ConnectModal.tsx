@@ -57,6 +57,9 @@ export function ConnectModal({
   const [jumpHostId, setJumpHostId] = useState('');
   const [rdpDomain, setRdpDomain] = useState('');
   const [rdpResolution, setRdpResolution] = useState('auto');
+  const [rdpScaleFactor, setRdpScaleFactor] = useState<number>(100);
+  const [rdpClipboard, setRdpClipboard] = useState(true);
+  const [rdpSwapMouseButtons, setRdpSwapMouseButtons] = useState(false);
   const [serialPortName, setSerialPortName] = useState('COM1');
   const [serialBaudRate, setSerialBaudRate] = useState(115200);
   const [serialDataBits, setSerialDataBits] = useState<5 | 6 | 7 | 8>(8);
@@ -186,6 +189,9 @@ export function ConnectModal({
       setUsername(editingHost.username);
       setRdpDomain(editingHost.rdp?.domain ?? '');
       setRdpResolution(editingHost.rdp?.resolution ?? 'auto');
+      setRdpScaleFactor(editingHost.rdp?.scaleFactor ?? 100);
+      setRdpClipboard(editingHost.rdp?.clipboard ?? true);
+      setRdpSwapMouseButtons(editingHost.rdp?.swapMouseButtons ?? false);
       if (editingHost.serial) {
         setSerialPortName(editingHost.serial.portName);
         setSerialBaudRate(editingHost.serial.baudRate);
@@ -253,6 +259,11 @@ export function ConnectModal({
       setSelectedKeyId('');
       setKeyFileName(null);
       setKeyError(null);
+      setRdpDomain('');
+      setRdpResolution('auto');
+      setRdpScaleFactor(100);
+      setRdpClipboard(true);
+      setRdpSwapMouseButtons(false);
     }
   }, [open, editingHost]);
 
@@ -339,7 +350,9 @@ export function ConnectModal({
           ? {
               domain: rdpDomain.trim() || undefined,
               resolution: rdpResolution || 'auto',
-              clipboard: true,
+              scaleFactor: rdpScaleFactor,
+              clipboard: rdpClipboard,
+              swapMouseButtons: rdpSwapMouseButtons || undefined,
             }
           : undefined,
       jumpHostId: protocol === 'ssh' ? jumpHostId || undefined : undefined,
@@ -762,13 +775,52 @@ export function ConnectModal({
                         value={rdpResolution}
                         onChange={setRdpResolution}
                         options={[
-                          { value: 'auto', label: '自适应窗口' },
-                          { value: '1920x1080', label: '1920 × 1080' },
+                          { value: 'auto', label: '跟随设备分辨率' },
+                          { value: '2560x1440', label: '2560 × 1440 (2K)' },
+                          { value: '1920x1080', label: '1920 × 1080 (1080p)' },
                           { value: '1600x900', label: '1600 × 900' },
-                          { value: '1280x720', label: '1280 × 720' },
+                          { value: '1280x720', label: '1280 × 720 (720p)' },
                           { value: '1024x768', label: '1024 × 768' },
                         ]}
                       />
+                    </div>
+                  </div>
+                  <div className="grid grid-cols-2 gap-2.5">
+                    <div>
+                      <label className="mb-1 block text-slate-400">显示缩放</label>
+                      <CustomSelect
+                        align="left"
+                        className="w-full py-2"
+                        value={String(rdpScaleFactor)}
+                        onChange={(v) => setRdpScaleFactor(Number(v) || 100)}
+                        options={[
+                          { value: '100', label: '100% 缩放' },
+                          { value: '125', label: '125% 缩放' },
+                          { value: '150', label: '150% 缩放' },
+                          { value: '175', label: '175% 缩放' },
+                          { value: '200', label: '200% 缩放' },
+                        ]}
+                      />
+                    </div>
+                    <div className="flex flex-col justify-end gap-1.5 pb-0.5">
+                      <label className="flex cursor-pointer items-center justify-between rounded-lg border border-white/10 bg-white/5 px-2.5 py-1.5 text-[11px] text-slate-200">
+                        <span>剪贴板与文件传输</span>
+                        <input
+                          type="checkbox"
+                          checked={rdpClipboard}
+                          onChange={(e) => setRdpClipboard(e.target.checked)}
+                          className="h-3.5 w-3.5 accent-emerald-500"
+                        />
+                      </label>
+                      <label className="flex cursor-pointer items-center justify-between rounded-lg border border-white/10 bg-white/5 px-2.5 py-1.5 text-[11px] text-slate-200">
+                        <span>交换鼠标左右键</span>
+                        <input
+                          type="checkbox"
+                          checked={rdpSwapMouseButtons}
+                          onChange={(e) => setRdpSwapMouseButtons(e.target.checked)}
+                          className="h-3.5 w-3.5 accent-emerald-500"
+                        />
+                      </label>
                     </div>
                   </div>
                 </div>

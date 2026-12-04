@@ -1,4 +1,6 @@
 const RDP_FPS_PREF_KEY = 'issh.rdp_target_fps.v1';
+const RDP_SHOW_FPS_KEY = 'issh.rdp_show_fps.v1';
+const RDP_TOUCH_MODE_KEY = 'issh.rdp_touch_mode.v1';
 
 export type RdpFpsPref = 'auto' | number;
 
@@ -114,6 +116,38 @@ export function resolveEffectiveRdpFps(pref: RdpFpsPref, deviceMaxHz: number): n
   const maxHz = Math.max(60, Math.min(360, Math.round(deviceMaxHz)));
   if (pref === 'auto') return maxHz;
   return Math.max(30, Math.min(maxHz, Math.round(pref)));
+}
+
+export function readRdpShowFpsOverlay(): boolean {
+  try {
+    return localStorage.getItem(RDP_SHOW_FPS_KEY) === '1';
+  } catch {
+    return false;
+  }
+}
+
+export function writeRdpShowFpsOverlay(show: boolean): void {
+  try {
+    localStorage.setItem(RDP_SHOW_FPS_KEY, show ? '1' : '0');
+  } catch {
+    // ignore
+  }
+}
+
+export function readRdpTouchMode(): 'trackpad' | 'direct' {
+  try {
+    return localStorage.getItem(RDP_TOUCH_MODE_KEY) === 'direct' ? 'direct' : 'trackpad';
+  } catch {
+    return 'trackpad';
+  }
+}
+
+export function writeRdpTouchMode(mode: 'trackpad' | 'direct'): void {
+  try {
+    localStorage.setItem(RDP_TOUCH_MODE_KEY, mode);
+  } catch {
+    // ignore
+  }
 }
 
 const VERT_SRC = `

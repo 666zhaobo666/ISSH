@@ -5,6 +5,7 @@ import {
   ChevronUp,
   ClipboardCopy,
   Command,
+  Eye,
   Gauge,
   Hand,
   Keyboard,
@@ -30,7 +31,7 @@ import {
   rdpDisconnect,
   rdpSendCombo,
   rdpSendKey,
-  rdpSendMouse,
+  rdpSendMouse as rdpSendMouseRaw,
   rdpSendUnicode,
   rdpSetActive,
   rdpSetClipboardText,
@@ -45,9 +46,13 @@ import {
   detectDeviceMaxRefreshRate,
   getCachedDeviceMaxHz,
   getSelectableRdpFps,
+  readRdpShowFpsOverlay,
   readRdpTargetFpsPref,
+  readRdpTouchMode,
   resolveEffectiveRdpFps,
+  writeRdpShowFpsOverlay,
   writeRdpTargetFpsPref,
+  writeRdpTouchMode,
   type RdpFpsPref,
 } from '../utils/rdpGpuRenderer';
 import { isTouchDevice } from '../utils/touchEnv';
@@ -116,7 +121,12 @@ export function RdpPane({
   const [deviceMaxHz, setDeviceMaxHz] = useState<number>(getCachedDeviceMaxHz);
   const [fpsPref, setFpsPref] = useState<RdpFpsPref>(readRdpTargetFpsPref);
   const [fpsMenuOpen, setFpsMenuOpen] = useState(false);
-  const [gpuAccelerated, setGpuAccelerated] = useState(false);
+  const [showFpsOverlay, setShowFpsOverlay] = useState<boolean>(readRdpShowFpsOverlay);
+  const [liveFps, setLiveFps] = useState<number>(0);
+  const fpsFrameCountRef = useRef<number>(0);
+  const [viewOnly, setViewOnly] = useState<boolean>(false);
+  const viewOnlyRef = useRef<boolean>(false);
+  viewOnlyRef.current = viewOnly;
   const effectiveFps = resolveEffectiveRdpFps(fpsPref, deviceMaxHz);
   const effectiveFpsRef = useRef(effectiveFps);
   effectiveFpsRef.current = effectiveFps;
@@ -129,9 +139,9 @@ export function RdpPane({
   const [transferToast, setTransferToast] = useState<RdpFileProgressPayload | null>(null);
   const [infoToast, setInfoToast] = useState<string | null>(null);
 
-  // Mobile / Touch state (Windows App + UU 远程 dual-mode)
+  // Mobile / Touch state (Windows App + UU 远程 dual-mode, persisted)
   const touchModeEnv = isMobile || isTouchDevice();
-  const [touchControlMode, setTouchControlMode] = useState<'trackpad' | 'direct'>('trackpad');
+  const [touchControlMode, setTouchControlMode] = useState<'trackpad' | 'direct'>(readRdpTouchMode);
   const [virtualCursor, setVirtualCursor] = useState<{ x: number; y: number }>({ x: 640, y: 360 });
   const virtualCursorRef = useRef<{ x: number; y: number }>({ x: 640, y: 360 });
   const [zoom, setZoom] = useState(1);
@@ -179,6 +189,37 @@ export function RdpPane({
     }
   }, [effectiveFps]);
 
+  // Measure live received/rendered FPS once per second only when the FPS overlay is enabled
+  useEffect(() => {
+    if (!showFpsOverlay || !active || status !== 'connected') {
+      fpsFrameCountRef.current = 0;
+      setLiveFps(0);
+      return;
+    }
+    fpsFrameCountRef.current = 0;
+    const timer = window.setInterval(() => {
+      setLiveFps(fpsFrameCountRef.current);
+      fpsFrameCountRef.current = 0;
+    }, 1000);
+    return () => window.clearInterval(timer);
+  }, [showFpsOverlay, active, status]);
+
+  const toggleShowFpsOverlay = () => {
+    setShowFpsOverlay((prev) => {
+      const next = !prev;
+      writeRdpShowFpsOverlay(next);
+      return next;
+    });
+  };
+
+  const toggleViewOnly = () => {
+    setViewOnly((prev) => {
+      const next = !prev;
+      showToast(next ? '已开启观看模式（禁止误触输入）' : '已恢复远程控制');
+      return next;
+    });
+  };
+
   const handleSelectFps = (next: RdpFpsPref) => {
     setFpsPref(next);
     writeRdpTargetFpsPref(next);
@@ -223,13 +264,14 @@ export function RdpPane({
         domain: host.rdp?.domain,
         width,
         height,
-        scaleFactor: 100,
+        scaleFactor: host.rdp?.scaleFactor ?? 100,
         clipboard: host.rdp?.clipboard ?? true,
         active: activeRef.current,
         targetFps: effectiveFpsRef.current,
       },
       (frame) => {
         if (cancelled) return;
+        fpsFrameCountRef.current += 1;
         const canvas = canvasRef.current;
         if (!canvas) return;
         let renderer = gpuRendererRef.current;
@@ -237,7 +279,6 @@ export function RdpPane({
           const sz = desktopSizeRef.current;
           renderer = new RdpGpuRenderer(canvas, sz.width, sz.height);
           gpuRendererRef.current = renderer;
-          setGpuAccelerated(renderer.backend === 'webgl');
         }
         renderer.uploadDirtyRect(frame.x, frame.y, frame.width, frame.height, frame.rgba);
       }
@@ -253,9 +294,7 @@ export function RdpPane({
         const canvas = canvasRef.current;
         if (canvas) {
           if (!gpuRendererRef.current) {
-            const r = new RdpGpuRenderer(canvas, res.width, res.height);
-            gpuRendererRef.current = r;
-            setGpuAccelerated(r.backend === 'webgl');
+            gpuRendererRef.current = new RdpGpuRenderer(canvas, res.width, res.height);
           } else {
             gpuRendererRef.current.resize(res.width, res.height);
           }
@@ -393,6 +432,24 @@ export function RdpPane({
     [desktopSize]
   );
 
+  // Unified mouse dispatcher: enforces View-Only mode and left/right button swap across PC & Mobile
+  const rdpSendMouse = (
+    sid: string,
+    kind: 'move' | 'down' | 'up' | 'wheel',
+    x: number,
+    y: number,
+    button?: 'left' | 'right' | 'middle' | 'back' | 'forward',
+    wheelDelta?: number
+  ) => {
+    if (viewOnlyRef.current) return;
+    let mappedBtn = button;
+    if (host.rdp?.swapMouseButtons) {
+      if (button === 'left') mappedBtn = 'right';
+      else if (button === 'right') mappedBtn = 'left';
+    }
+    rdpSendMouseRaw(sid, kind, x, y, mappedBtn, wheelDelta);
+  };
+
   // PC Mouse handlers (coalesce high-polling-rate mousemove to display VSync)
   const flushPendingMouseMove = () => {
     mouseMoveRafRef.current = null;
@@ -404,7 +461,7 @@ export function RdpPane({
   };
 
   const handleMouseMove = (e: React.MouseEvent<HTMLCanvasElement>) => {
-    if (touchModeEnv || !sessionIdRef.current || status !== 'connected') return;
+    if (touchModeEnv || viewOnlyRef.current || !sessionIdRef.current || status !== 'connected') return;
     pendingMouseMoveRef.current = clientToDesktop(e.clientX, e.clientY);
     if (mouseMoveRafRef.current === null) {
       mouseMoveRafRef.current = window.requestAnimationFrame(flushPendingMouseMove);
@@ -420,7 +477,7 @@ export function RdpPane({
   };
 
   const handleMouseDown = (e: React.MouseEvent<HTMLCanvasElement>) => {
-    if (touchModeEnv || !sessionIdRef.current || status !== 'connected') return;
+    if (touchModeEnv || viewOnlyRef.current || !sessionIdRef.current || status !== 'connected') return;
     e.preventDefault();
     containerRef.current?.focus();
     if (mouseMoveRafRef.current !== null) {
@@ -433,7 +490,7 @@ export function RdpPane({
   };
 
   const handleMouseUp = (e: React.MouseEvent<HTMLCanvasElement>) => {
-    if (touchModeEnv || !sessionIdRef.current || status !== 'connected') return;
+    if (touchModeEnv || viewOnlyRef.current || !sessionIdRef.current || status !== 'connected') return;
     e.preventDefault();
     if (mouseMoveRafRef.current !== null) {
       window.cancelAnimationFrame(mouseMoveRafRef.current);
@@ -445,7 +502,7 @@ export function RdpPane({
   };
 
   const handleWheel = (e: React.WheelEvent<HTMLCanvasElement>) => {
-    if (!sessionIdRef.current || status !== 'connected') return;
+    if (viewOnlyRef.current || !sessionIdRef.current || status !== 'connected') return;
     e.preventDefault();
     const { x, y } = clientToDesktop(e.clientX, e.clientY);
     const delta = e.deltaY < 0 ? 120 : -120;
@@ -454,7 +511,7 @@ export function RdpPane({
 
   // PC Keyboard handlers (Scancode + Clipboard Ctrl+V sync)
   const handleKeyDown = (e: React.KeyboardEvent<HTMLDivElement>) => {
-    if (!active || !sessionIdRef.current || status !== 'connected') return;
+    if (!active || viewOnlyRef.current || !sessionIdRef.current || status !== 'connected') return;
     if ((e.target as HTMLElement)?.tagName === 'INPUT') return;
 
     // Sync local text clipboard right before Ctrl+V so pasting into Windows is seamless
@@ -908,27 +965,40 @@ export function RdpPane({
                 <ClipboardCopy className="h-3.5 w-3.5" />
               </button>
 
-              {/* Refresh Rate + GPU Indicator Menu */}
+              {/* Refresh Rate & Live FPS Display Toggle Menu (clean, no GPU label) */}
               <div className="relative">
                 <button
                   type="button"
                   onClick={() => setFpsMenuOpen((v) => !v)}
                   className="flex items-center gap-1 rounded-full px-2 py-1 font-mono text-[10.5px] text-sky-300 hover:bg-white/10 hover:text-sky-200"
-                  title={
-                    gpuAccelerated
-                      ? `WebGL GPU 加速已开启 · 设备最高 ${deviceMaxHz}Hz`
-                      : `设备最高 ${deviceMaxHz}Hz`
-                  }
+                  title="刷新率与实时帧率显示"
                 >
                   <Gauge className="h-3.5 w-3.5" />
-                  <span>{gpuAccelerated ? `GPU ${effectiveFps}Hz` : `${effectiveFps}Hz`}</span>
+                  <span>{effectiveFps}Hz</span>
                 </button>
                 {fpsMenuOpen && (
                   <>
                     <div className="fixed inset-0 z-40" onClick={() => setFpsMenuOpen(false)} />
-                    <div className="jelly-modal-enter absolute right-0 top-full z-50 mt-2 w-40 rounded-xl border border-white/15 bg-[#121826] p-1 shadow-2xl">
-                      <div className="px-2.5 py-1 text-[10px] text-slate-400">
-                        {gpuAccelerated ? `WebGL GPU · 最高 ${deviceMaxHz}Hz` : `最高 ${deviceMaxHz}Hz`}
+                    <div className="jelly-modal-enter absolute right-0 top-full z-50 mt-2 w-44 rounded-xl border border-white/15 bg-[#121826] p-1.5 shadow-2xl">
+                      <button
+                        type="button"
+                        onClick={toggleShowFpsOverlay}
+                        className="mb-1 flex w-full items-center justify-between rounded-lg px-2.5 py-1.5 text-left text-[11px] text-slate-200 hover:bg-white/10"
+                      >
+                        <span>显示实时帧率</span>
+                        <span
+                          className={`rounded-full px-1.5 py-0.5 text-[10px] font-medium ${
+                            showFpsOverlay
+                              ? 'bg-emerald-500/20 text-emerald-300'
+                              : 'bg-white/10 text-slate-400'
+                          }`}
+                        >
+                          {showFpsOverlay ? '开' : '关'}
+                        </span>
+                      </button>
+                      <div className="my-1 h-px bg-white/10" />
+                      <div className="px-2.5 py-0.5 text-[10px] text-slate-400">
+                        刷新率上限（设备最高 {deviceMaxHz}Hz）
                       </div>
                       {selectableFps.map((opt) => {
                         const isCur = fpsPref === opt;
@@ -954,6 +1024,19 @@ export function RdpPane({
                   </>
                 )}
               </div>
+
+              <button
+                type="button"
+                onClick={toggleViewOnly}
+                className={`rounded-full p-1.5 transition ${
+                  viewOnly
+                    ? 'bg-amber-500/25 text-amber-300'
+                    : 'text-slate-300 hover:bg-white/10 hover:text-white'
+                }`}
+                title={viewOnly ? '观看模式（点击恢复控制）' : '切换观看模式（只读）'}
+              >
+                <Eye className="h-3.5 w-3.5" />
+              </button>
 
               <button
                 type="button"
@@ -1007,6 +1090,22 @@ export function RdpPane({
               </button>
             </div>
           )}
+        </div>
+      )}
+
+      {/* Live FPS Overlay Pill (optional, toggleable off for a clean screen, no GPU text) */}
+      {showFpsOverlay && status === 'connected' && (
+        <div className="pointer-events-none absolute left-3 top-2.5 z-20 flex items-center gap-1.5 rounded-full border border-white/10 bg-[#0b0f17]/75 px-2.5 py-0.5 font-mono text-[11px] font-medium text-emerald-300 shadow backdrop-blur-sm">
+          <span className="h-1.5 w-1.5 rounded-full bg-emerald-400" />
+          <span>{liveFps} FPS</span>
+        </div>
+      )}
+
+      {/* View-Only Mode Indicator */}
+      {viewOnly && status === 'connected' && (
+        <div className="pointer-events-none absolute right-3 top-2.5 z-20 flex items-center gap-1 rounded-full border border-amber-500/30 bg-amber-500/15 px-2.5 py-0.5 text-[11px] font-medium text-amber-300 backdrop-blur-sm">
+          <Eye className="h-3 w-3" />
+          <span>观看模式</span>
         </div>
       )}
 
@@ -1216,12 +1315,21 @@ export function RdpPane({
             </div>
           )}
 
-          {/* Mobile Refresh Rate Picker Strip */}
+          {/* Mobile Refresh Rate & Live FPS Display Picker Strip */}
           {fpsMenuOpen && (
             <div className="pointer-events-auto flex max-w-full items-center gap-1 overflow-x-auto rounded-2xl border border-white/15 bg-[#101622]/95 px-2 py-1.5 text-[11px] font-medium text-slate-200 shadow-2xl backdrop-blur-md">
-              <span className="shrink-0 px-1.5 text-[10px] text-slate-400">
-                {gpuAccelerated ? 'GPU' : 'FPS'}
-              </span>
+              <button
+                type="button"
+                onClick={toggleShowFpsOverlay}
+                className={`shrink-0 rounded-lg px-2.5 py-1.5 transition ${
+                  showFpsOverlay
+                    ? 'bg-emerald-500/25 text-emerald-300 ring-1 ring-emerald-400/50'
+                    : 'bg-white/8 text-slate-400 active:bg-white/15'
+                }`}
+              >
+                {showFpsOverlay ? '帧率显示: 开' : '帧率显示: 关'}
+              </button>
+              <div className="mx-0.5 h-4 w-px shrink-0 bg-white/15" />
               {selectableFps.map((opt) => {
                 const isCur = fpsPref === opt;
                 return (
@@ -1257,7 +1365,11 @@ export function RdpPane({
               <button
                 type="button"
                 onClick={() =>
-                  setTouchControlMode((m) => (m === 'trackpad' ? 'direct' : 'trackpad'))
+                  setTouchControlMode((m) => {
+                    const next = m === 'trackpad' ? 'direct' : 'trackpad';
+                    writeRdpTouchMode(next);
+                    return next;
+                  })
                 }
                 className="flex items-center gap-1 rounded-full bg-emerald-500/18 px-2.5 py-1 font-medium text-emerald-300 active:scale-95"
               >
@@ -1272,6 +1384,17 @@ export function RdpPane({
                     <span>直触</span>
                   </>
                 )}
+              </button>
+
+              <button
+                type="button"
+                onClick={toggleViewOnly}
+                className={`rounded-full p-2 transition ${
+                  viewOnly ? 'bg-amber-500/25 text-amber-300' : 'text-slate-300 active:bg-white/10'
+                }`}
+                title={viewOnly ? '退出观看模式' : '观看模式（只读）'}
+              >
+                <Eye className="h-4 w-4" />
               </button>
 
               <button
@@ -1302,10 +1425,10 @@ export function RdpPane({
                 className={`flex items-center gap-1 rounded-full px-2 py-1.5 font-mono text-[10.5px] transition ${
                   fpsMenuOpen ? 'bg-sky-500/25 text-sky-300' : 'text-sky-300 active:bg-white/10'
                 }`}
-                title={gpuAccelerated ? `WebGL GPU · ${effectiveFps}Hz` : `${effectiveFps}Hz`}
+                title={`${effectiveFps}Hz`}
               >
                 <Gauge className="h-3.5 w-3.5" />
-                <span>{effectiveFps}</span>
+                <span>{effectiveFps}Hz</span>
               </button>
 
               <button

@@ -2,10 +2,14 @@ export type HostProtocol = 'ssh' | 'rdp' | 'telnet' | 'serial';
 
 export interface RdpConfig {
   domain?: string;
-  /** Preferred resolution preset ('auto' | '1920x1080' | '1600x900' | '1280x720' | '1024x768') */
+  /** Preferred resolution preset ('auto' | '2560x1440' | '1920x1080' | '1600x900' | '1280x720' | '1024x768') */
   resolution?: string;
+  /** Desktop DPI scale factor percent (100 | 125 | 150 | 175 | 200, default 100) */
+  scaleFactor?: number;
   /** Enable clipboard & drag-and-drop file transfer (default true) */
   clipboard?: boolean;
+  /** Swap left and right mouse buttons (left-handed mode) */
+  swapMouseButtons?: boolean;
 }
 
 export interface SerialConfig {
