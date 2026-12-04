@@ -490,6 +490,142 @@ fn combo_to_operations(combo: &str) -> Vec<Operation> {
 // Tauri Commands
 // ============================================================================
 
+fn split_user_domain(raw_user: &str, raw_domain: Option<&str>) -> (String, Option<String>) {
+    let explicit_domain = raw_domain.map(str::trim).filter(|d| !d.is_empty());
+    let u = raw_user.trim();
+    if explicit_domain.is_none() {
+        if let Some((dom, name)) = u.split_once('\\') {
+            let dom_clean = dom.trim();
+            let name_clean = name.trim();
+            if !name_clean.is_empty() {
+                let d = if dom_clean.is_empty() || dom_clean == "." {
+                    None
+                } else {
+                    Some(dom_clean.to_string())
+                };
+                return (name_clean.to_string(), d);
+            }
+        }
+    }
+    (u.to_string(), explicit_domain.map(str::to_string))
+}
+
+#[tauri::command]
+pub async fn rdp_test_connection(params: RdpConnectParams) -> Result<(), String> {
+    let _ = rustls::crypto::ring::default_provider().install_default();
+    let (resolved_user, resolved_domain) =
+        split_user_domain(&params.username, params.domain.as_deref());
+    let port = if params.port == 0 { 3389 } else { params.port };
+    let addr_str = format!("{}:{}", params.host.trim(), port);
+
+    let tcp_stream = tokio::time::timeout(Duration::from_secs(10), TcpStream::connect(&addr_str))
+        .await
+        .map_err(|_| format!("连接 {addr_str} 超时"))?
+        .map_err(|e| format!("TCP 连接失败: {e}"))?;
+    let _ = tcp_stream.set_nodelay(true);
+    let client_addr = tcp_stream
+        .local_addr()
+        .map_err(|e| format!("获取本地地址失败: {e}"))?;
+
+    let mut framed = TokioFramed::new(tcp_stream);
+    let config = Config {
+        credentials: Credentials::UsernamePassword {
+            username: resolved_user,
+            password: params.password.clone(),
+        },
+        domain: resolved_domain,
+        enable_tls: true,
+        enable_credssp: true,
+        enable_standard_rdp_security: false,
+        keyboard_type: gcc::KeyboardType::IBM_ENHANCED,
+        keyboard_subtype: 0,
+        keyboard_functional_keys_count: 12,
+        keyboard_layout: 0x0409,
+        ime_file_name: String::new(),
+        dig_product_id: String::new(),
+        desktop_size: DesktopSize { width: 800, height: 600 },
+        monitor_layout: None,
+        desktop_scale_factor: 100,
+        desktop_physical_size: None,
+        desktop_orientation: None,
+        device_scale_factor: Some(100),
+        monitor_extended_layout: None,
+        relative_mouse_input: false,
+        bitmap: Some(BitmapConfig {
+            lossy_compression: true,
+            color_depth: 32,
+            codecs: BitmapCodecs(Vec::new()),
+        }),
+        client_build: 0,
+        client_name: "ISSH".to_string(),
+        client_dir: "C:\\Windows\\System32\\mstscax.dll".to_string(),
+        alternate_shell: String::new(),
+        work_dir: String::new(),
+        remote_application_mode: false,
+        rail_support_level: capability_sets::RailSupportLevel::empty(),
+        platform: capability_sets::MajorPlatformType::UNSPECIFIED,
+        hardware_id: None,
+        request_data: None,
+        autologon: true,
+        enable_audio_playback: false,
+        enable_audio_capture: false,
+        performance_flags: PerformanceFlags::default(),
+        license_cache: None,
+        timezone_info: TimezoneInfo::default(),
+        compression_type: None,
+        enable_server_pointer: false,
+        pointer_software_rendering: false,
+        multitransport_flags: None,
+        support_dyn_vc_gfx_protocol: false,
+        connection_type: gcc::ConnectionType::Lan,
+    };
+
+    let mut connector = ClientConnector::new(config, client_addr);
+    let should_upgrade = tokio::time::timeout(
+        Duration::from_secs(12),
+        connect_begin(&mut framed, &mut connector),
+    )
+    .await
+    .map_err(|_| "RDP 握手超时".to_string())?
+    .map_err(|e| format!("RDP 握手失败: {e}"))?;
+
+    let initial_stream = framed.into_inner_no_leftover();
+    let (upgraded_stream, server_cert) = tokio::time::timeout(
+        Duration::from_secs(12),
+        ironrdp_tls::upgrade(initial_stream, params.host.trim()),
+    )
+    .await
+    .map_err(|_| "RDP TLS 握手超时".to_string())?
+    .map_err(|e| format!("RDP TLS 升级失败: {e}"))?;
+
+    let server_public_key = ironrdp_tls::extract_tls_server_public_key(&server_cert)
+        .ok_or_else(|| "无法提取 RDP 服务器公钥".to_string())?
+        .to_vec();
+
+    let upgraded = mark_as_upgraded(should_upgrade, &mut connector);
+    let mut upgraded_framed = TokioFramed::new(upgraded_stream);
+    let mut network_client = NoOpNetworkClient;
+    let server_name = ServerName::new(params.host.trim());
+
+    tokio::time::timeout(
+        Duration::from_secs(15),
+        connect_finalize(
+            upgraded,
+            connector,
+            &mut upgraded_framed,
+            &mut network_client,
+            server_name,
+            server_public_key,
+            None,
+        ),
+    )
+    .await
+    .map_err(|_| "RDP 认证超时".to_string())?
+    .map_err(|e| format!("RDP 认证失败: {e}"))?;
+
+    Ok(())
+}
+
 #[tauri::command]
 pub async fn rdp_connect(
     app: AppHandle,
@@ -497,6 +633,9 @@ pub async fn rdp_connect(
     params: RdpConnectParams,
     on_frame: Channel<InvokeResponseBody>,
 ) -> Result<RdpConnectResult, String> {
+    let _ = rustls::crypto::ring::default_provider().install_default();
+    let (resolved_user, resolved_domain) =
+        split_user_domain(&params.username, params.domain.as_deref());
     let port = if params.port == 0 { 3389 } else { params.port };
     let width = params.width.clamp(640, 3840) & !1; // even width required by some RDP servers
     let height = params.height.clamp(480, 2160) & !1;
@@ -516,10 +655,10 @@ pub async fn rdp_connect(
 
     let config = Config {
         credentials: Credentials::UsernamePassword {
-            username: params.username.clone(),
+            username: resolved_user,
             password: params.password.clone(),
         },
-        domain: params.domain.clone().filter(|d| !d.trim().is_empty()),
+        domain: resolved_domain,
         enable_tls: true,
         enable_credssp: true,
         enable_standard_rdp_security: false,

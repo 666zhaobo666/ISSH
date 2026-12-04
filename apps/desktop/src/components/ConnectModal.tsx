@@ -416,9 +416,33 @@ export function ConnectModal({
     const t0 = performance.now();
     try {
       const cfg = resolveHostForConnect(buildConfig());
-      const sid = await appTransport.connect(cfg, { cols: 80, rows: 24 });
+      if (cfg.protocol === 'rdp') {
+        if (!isTauriRuntime()) {
+          throw new Error('RDP 需要在桌面端或安卓原生 App 中测试');
+        }
+        await invoke('rdp_test_connection', {
+          params: {
+            host: cfg.host,
+            port: cfg.port || 3389,
+            username: cfg.username || 'Administrator',
+            password:
+              cfg.auth.type === 'password'
+                ? cfg.auth.password
+                : cfg.auth.type === 'auto'
+                  ? cfg.auth.password ?? ''
+                  : '',
+            domain: cfg.rdp?.domain,
+            width: 800,
+            height: 600,
+            scaleFactor: 100,
+            clipboard: false,
+          },
+        });
+      } else {
+        const sid = await appTransport.connect(cfg, { cols: 80, rows: 24 });
+        void appTransport.disconnect(sid).catch(() => {});
+      }
       const ms = Math.max(1, Math.round(performance.now() - t0));
-      void appTransport.disconnect(sid).catch(() => {});
       setTestResult({ ok: true, message: `连接成功 (${ms} ms)` });
     } catch (err) {
       setTestResult({

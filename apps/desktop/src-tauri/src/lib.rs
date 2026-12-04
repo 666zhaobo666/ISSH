@@ -167,6 +167,8 @@ async fn close_ai_window(app: tauri::AppHandle) -> Result<(), String> {
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
+    let _ = rustls::crypto::ring::default_provider().install_default();
+
     let builder = tauri::Builder::default()
         .plugin(tauri_plugin_process::init())
         .manage(SshManager::default())
@@ -224,6 +226,7 @@ pub fn run() {
             protocols::serial_write,
             protocols::serial_close,
             rdp::rdp_connect,
+            rdp::rdp_test_connection,
             rdp::rdp_set_active,
             rdp::rdp_set_target_fps,
             rdp::rdp_disconnect,

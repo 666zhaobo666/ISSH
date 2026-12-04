@@ -1,4 +1,5 @@
 import { useEffect, useRef, useState } from 'react';
+import { createPortal } from 'react-dom';
 import { invoke } from '@tauri-apps/api/core';
 import { emit, listen } from '@tauri-apps/api/event';
 import {
@@ -309,6 +310,11 @@ export function App() {
   const [encodingByTab, setEncodingByTab] = useState<Record<string, TerminalEncoding>>({});
   const [localShells, setLocalShells] = useState<LocalShellInfo[]>([]);
   const [localMenuOpen, setLocalMenuOpen] = useState(false);
+  const localBtnRef = useRef<HTMLButtonElement>(null);
+  const [localMenuPos, setLocalMenuPos] = useState<{ top: number; left: number }>({
+    top: 120,
+    left: 200,
+  });
   const [workspaceModalOpen, setWorkspaceModalOpen] = useState(false);
   const [importHostsOpen, setImportHostsOpen] = useState(false);
   const [splitLayout, setSplitLayout] = useState<WorkspaceLayoutId>('single');
@@ -2065,8 +2071,18 @@ export function App() {
               {localShells.length > 0 && (
                 <div className="relative">
                   <button
+                    ref={localBtnRef}
                     type="button"
-                    onClick={() => setLocalMenuOpen((v) => !v)}
+                    onClick={() => {
+                      const rect = localBtnRef.current?.getBoundingClientRect();
+                      if (rect) {
+                        setLocalMenuPos({
+                          top: Math.max(8, Math.min(rect.top, window.innerHeight - 260)),
+                          left: rect.right + 8,
+                        });
+                      }
+                      setLocalMenuOpen((v) => !v);
+                    }}
                     title={locale === 'en' ? 'Local Terminal / WSL' : '本地终端 / WSL'}
                     className={`jelly-press flex w-full items-center rounded-lg py-2 text-xs font-medium transition ${
                       navCollapsed ? 'justify-center px-0' : 'gap-2.5 px-2.5'
@@ -2083,38 +2099,43 @@ export function App() {
                       </span>
                     )}
                   </button>
-                  {localMenuOpen && (
-                    <>
-                      <div
-                        className="fixed inset-0 z-40"
-                        onClick={() => setLocalMenuOpen(false)}
-                      />
-                      <div className="jelly-modal-enter absolute left-full top-0 z-50 ml-2 w-56 overflow-hidden rounded-[var(--issh-radius-card)] border border-[var(--issh-line)] bg-[var(--issh-surface)] p-1.5 shadow-2xl">
-                        <div className="px-2 py-1 text-[10.5px] font-semibold text-[var(--issh-muted)]">
-                          {locale === 'en' ? 'Local Shells & WSL' : '本地终端与 WSL'}
-                        </div>
-                        {localShells.map((shell) => (
-                          <button
-                            key={shell.id}
-                            type="button"
-                            onClick={() => {
-                              setLocalMenuOpen(false);
-                              void handleOpenLocalShell(shell);
-                            }}
-                            className="jelly-press flex w-full items-center gap-2.5 rounded-md px-2 py-1.5 text-left text-xs text-[var(--issh-text)] hover:bg-[var(--issh-surface-soft)]"
-                          >
-                            <TerminalIcon className="h-3.5 w-3.5 shrink-0 text-emerald-400" />
-                            <div className="min-w-0">
-                              <div className="truncate font-medium">{shell.name}</div>
-                              <div className="truncate font-mono text-[10px] text-[var(--issh-muted)]">
-                                {shell.subtitle}
+                  {localMenuOpen &&
+                    createPortal(
+                      <>
+                        <div
+                          className="fixed inset-0 z-[90]"
+                          onClick={() => setLocalMenuOpen(false)}
+                        />
+                        <div
+                          style={{ top: localMenuPos.top, left: localMenuPos.left }}
+                          className="jelly-modal-enter fixed z-[95] w-56 overflow-hidden rounded-[var(--issh-radius-card)] border border-[var(--issh-line)] bg-[var(--issh-surface)] p-1.5 shadow-2xl"
+                        >
+                          <div className="px-2 py-1 text-[10.5px] font-semibold text-[var(--issh-muted)]">
+                            {locale === 'en' ? 'Local Shells & WSL' : '本地终端与 WSL'}
+                          </div>
+                          {localShells.map((shell) => (
+                            <button
+                              key={shell.id}
+                              type="button"
+                              onClick={() => {
+                                setLocalMenuOpen(false);
+                                void handleOpenLocalShell(shell);
+                              }}
+                              className="jelly-press flex w-full items-center gap-2.5 rounded-md px-2 py-1.5 text-left text-xs text-[var(--issh-text)] hover:bg-[var(--issh-surface-soft)]"
+                            >
+                              <TerminalIcon className="h-3.5 w-3.5 shrink-0 text-emerald-400" />
+                              <div className="min-w-0">
+                                <div className="truncate font-medium">{shell.name}</div>
+                                <div className="truncate font-mono text-[10px] text-[var(--issh-muted)]">
+                                  {shell.subtitle}
+                                </div>
                               </div>
-                            </div>
-                          </button>
-                        ))}
-                      </div>
-                    </>
-                  )}
+                            </button>
+                          ))}
+                        </div>
+                      </>,
+                      document.body
+                    )}
                 </div>
               )}
 

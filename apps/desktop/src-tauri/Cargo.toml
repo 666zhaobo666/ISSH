@@ -1,6 +1,6 @@
 [package]
 name = "issh-desktop"
-version = "0.1.41"
+version = "0.1.42"
 description = "ISSH — Modern AI SSH Workspace"
 authors = ["ISSH"]
 edition = "2021"
@@ -31,6 +31,7 @@ ironrdp-svc = "0.10"
 ironrdp-cliprdr = "0.9"
 ironrdp-tokio = "0.12"
 ironrdp-tls = { version = "0.3", features = ["rustls-ring"] }
+rustls = { version = "0.23", default-features = false, features = ["ring"] }
 
 [target.'cfg(not(any(target_os = "android", target_os = "ios")))'.dependencies]
 tauri-plugin-single-instance = "2"
