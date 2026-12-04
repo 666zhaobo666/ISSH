@@ -56,61 +56,62 @@ export class TauriSshTransport implements ISshTransport {
   private cwdListeners = new Map<string, Set<(cwd: string) => void>>();
   private unlistenPty: UnlistenFn | null = null;
   private unlistenStatus: UnlistenFn | null = null;
-  private initialized = false;
+  private initPromise: Promise<void> | null = null;
   private textDecoder = new TextDecoder('utf-8', { fatal: false });
 
-  private async ensureListeners() {
-    if (this.initialized) return;
-    this.initialized = true;
+  public ensureListeners(): Promise<void> {
+    if (this.initPromise) return this.initPromise;
+    this.initPromise = (async () => {
+      this.unlistenPty = await listen<PtyDataPayload>('ssh-pty-data', (event) => {
+        const { sessionId, dataB64 } = event.payload;
+        const bytes = base64ToBytes(dataB64);
 
-    this.unlistenPty = await listen<PtyDataPayload>('ssh-pty-data', (event) => {
-      const { sessionId, dataB64 } = event.payload;
-      const bytes = base64ToBytes(dataB64);
-
-      const handlers = this.ptyListeners.get(sessionId);
-      if (handlers && handlers.size > 0) {
-        for (const h of handlers) h(bytes);
-      } else {
-        const buf = this.pendingPtyBuffers.get(sessionId) ?? [];
-        buf.push(bytes);
-        this.pendingPtyBuffers.set(sessionId, buf);
-      }
-
-      // Check for OSC 7 or standard shell prompt working directory updates
-      const cwdHandlers = this.cwdListeners.get(sessionId);
-      if (cwdHandlers && cwdHandlers.size > 0) {
-        const text = this.textDecoder.decode(bytes, { stream: true });
-        let matchedOsc7 = false;
-        let match: RegExpExecArray | null;
-        OSC7_REGEX.lastIndex = 0;
-        while ((match = OSC7_REGEX.exec(text)) !== null) {
-          matchedOsc7 = true;
-          try {
-            const decodedPath = decodeURIComponent(match[1]);
-            for (const h of cwdHandlers) h(decodedPath);
-          } catch {
-            // ignore malformed URI
-          }
+        const handlers = this.ptyListeners.get(sessionId);
+        if (handlers && handlers.size > 0) {
+          for (const h of handlers) h(bytes);
+        } else {
+          const buf = this.pendingPtyBuffers.get(sessionId) ?? [];
+          buf.push(bytes);
+          this.pendingPtyBuffers.set(sessionId, buf);
         }
 
-        if (!matchedOsc7) {
-          const clean = text.replace(STRIP_ANSI_REGEX, '');
-          const promptMatch = clean.match(PROMPT_CWD_REGEX);
-          if (promptMatch) {
-            const rawCwd = promptMatch[1];
-            for (const h of cwdHandlers) h(rawCwd);
+        // Check for OSC 7 or standard shell prompt working directory updates
+        const cwdHandlers = this.cwdListeners.get(sessionId);
+        if (cwdHandlers && cwdHandlers.size > 0) {
+          const text = this.textDecoder.decode(bytes, { stream: true });
+          let matchedOsc7 = false;
+          let match: RegExpExecArray | null;
+          OSC7_REGEX.lastIndex = 0;
+          while ((match = OSC7_REGEX.exec(text)) !== null) {
+            matchedOsc7 = true;
+            try {
+              const decodedPath = decodeURIComponent(match[1]);
+              for (const h of cwdHandlers) h(decodedPath);
+            } catch {
+              // ignore malformed URI
+            }
+          }
+
+          if (!matchedOsc7) {
+            const clean = text.replace(STRIP_ANSI_REGEX, '');
+            const promptMatch = clean.match(PROMPT_CWD_REGEX);
+            if (promptMatch) {
+              const rawCwd = promptMatch[1];
+              for (const h of cwdHandlers) h(rawCwd);
+            }
           }
         }
-      }
-    });
+      });
 
-    this.unlistenStatus = await listen<StatusPayload>('ssh-status', (event) => {
-      const { sessionId, status, error } = event.payload;
-      const handlers = this.statusListeners.get(sessionId);
-      if (handlers) {
-        for (const h of handlers) h(status, error);
-      }
-    });
+      this.unlistenStatus = await listen<StatusPayload>('ssh-status', (event) => {
+        const { sessionId, status, error } = event.payload;
+        const handlers = this.statusListeners.get(sessionId);
+        if (handlers) {
+          for (const h of handlers) h(status, error);
+        }
+      });
+    })();
+    return this.initPromise;
   }
 
   async connect(config: HostConfig, initialSize: PtySize): Promise<string> {

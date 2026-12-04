@@ -95,6 +95,7 @@ export type MobileNavTab =
 export interface MobileSessionTab {
   tabId: string;
   host: HostConfig;
+  displayName?: string;
   sessionId: string | null;
   status: ConnectionStatus;
   error?: string;
@@ -654,7 +655,7 @@ export function MobileShell({
                             : 'bg-rose-400'
                       }`}
                     />
-                    <span className="max-w-[160px] truncate sm:max-w-[200px]">{tab.host.name}</span>
+                    <span className="max-w-[160px] truncate sm:max-w-[200px]">{tab.displayName ?? tab.host.name}</span>
                     <button
                       type="button"
                       onClick={(e) => {

@@ -174,7 +174,12 @@ mod desktop_impl {
                         subtitle: format!("wsl -d {distro}"),
                         kind: "wsl".to_string(),
                         program: "wsl.exe".to_string(),
-                        args: vec!["-d".to_string(), distro.to_string()],
+                        args: vec![
+                            "-d".to_string(),
+                            distro.to_string(),
+                            "--cd".to_string(),
+                            "~".to_string(),
+                        ],
                     });
                 }
             }
@@ -233,7 +238,11 @@ mod desktop_impl {
         for arg in &args {
             cmd.arg(arg);
         }
+        if let Some(home) = std::env::var_os("USERPROFILE").or_else(|| std::env::var_os("HOME")) {
+            cmd.cwd(home);
+        }
         cmd.env("TERM", "xterm-256color");
+        cmd.env("COLORTERM", "truecolor");
 
         let child = pair
             .slave

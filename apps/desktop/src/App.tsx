@@ -156,11 +156,23 @@ import {
 interface SessionTab {
   tabId: string;
   host: HostConfig;
+  /** Disambiguated display label when the same host/shell is opened multiple times (e.g. CMD, CMD(1), CMD(2)) */
+  displayName?: string;
   sessionId: string | null;
   status: ConnectionStatus;
   error?: string;
   cwd: string;
   localShell?: LocalShellInfo;
+}
+
+function allocateTabDisplayName(baseName: string, existingTabs: SessionTab[]): string {
+  const used = new Set(existingTabs.map((t) => t.displayName ?? t.host.name));
+  if (!used.has(baseName)) return baseName;
+  let idx = 1;
+  while (used.has(`${baseName}(${idx})`)) {
+    idx += 1;
+  }
+  return `${baseName}(${idx})`;
 }
 
 const HOSTS_STORAGE_KEY = 'issh.hosts.v1';
@@ -1136,14 +1148,18 @@ export function App() {
 
   const handleConnect = async (host: HostConfig): Promise<string> => {
     const tabId = crypto.randomUUID();
-    const newTab: SessionTab = {
-      tabId,
-      host,
-      sessionId: null,
-      status: 'connecting',
-      cwd: '~',
-    };
-    setTabs((prev) => [...prev, newTab]);
+    setTabs((prev) => {
+      const displayName = allocateTabDisplayName(host.name, prev);
+      const newTab: SessionTab = {
+        tabId,
+        host,
+        displayName,
+        sessionId: null,
+        status: 'connecting',
+        cwd: '~',
+      };
+      return [...prev, newTab];
+    });
     setActiveTabId(tabId);
     setActiveView('terminal');
     setMobileTab('terminal');
@@ -1208,15 +1224,19 @@ export function App() {
       createdAt: now,
       updatedAt: now,
     };
-    const newTab: SessionTab = {
-      tabId,
-      host: localHost,
-      sessionId: null,
-      status: 'connecting',
-      cwd: '~',
-      localShell: shell,
-    };
-    setTabs((prev) => [...prev, newTab]);
+    setTabs((prev) => {
+      const displayName = allocateTabDisplayName(shell.name, prev);
+      const newTab: SessionTab = {
+        tabId,
+        host: localHost,
+        displayName,
+        sessionId: null,
+        status: 'connecting',
+        cwd: '~',
+        localShell: shell,
+      };
+      return [...prev, newTab];
+    });
     setActiveTabId(tabId);
     setActiveView('terminal');
     setMetrics(null);
@@ -1749,7 +1769,7 @@ export function App() {
                     className="flex items-center gap-1.5"
                   >
                     <span className={`h-2 w-2 rounded-full ${dotColor}`} />
-                    <span className="max-w-[140px] truncate">{tab.host.name}</span>
+                    <span className="max-w-[140px] truncate">{tab.displayName ?? tab.host.name}</span>
                   </button>
                   <button
                     type="button"
@@ -1775,7 +1795,7 @@ export function App() {
                         setActiveView('process');
                       }}
                     >
-                      进程-{tab.host.name}
+                      进程-{tab.displayName ?? tab.host.name}
                     </button>
                     <button
                       type="button"
@@ -1805,7 +1825,10 @@ export function App() {
         </div>
 
         <div className="flex shrink-0 items-center gap-2 text-xs text-slate-400">
-          {(activeView === 'terminal' || activeView === 'process') && tabs.length > 0 && (
+          {(activeView === 'terminal' || activeView === 'process') &&
+            tabs.length > 0 &&
+            !activeTab?.localShell &&
+            (activeTab?.host.protocol ?? 'ssh') === 'ssh' && (
             <button
               type="button"
               onClick={() => setShowMetrics((v) => !v)}
@@ -2327,8 +2350,14 @@ export function App() {
           </aside>
         )}
 
-        {/* Left: Real-time System Metrics (hidden in Hosts/Keychain/Snippets/RDP view, fullscreen, or when disabled) */}
-        {!terminalFullscreen && features.metrics && (activeView === 'terminal' || activeView === 'process') && tabs.length > 0 && activeTab?.host.protocol !== 'rdp' && showMetrics && (
+        {/* Left: Real-time System Metrics (SSH remote sessions only) */}
+        {!terminalFullscreen &&
+          features.metrics &&
+          (activeView === 'terminal' || activeView === 'process') &&
+          tabs.length > 0 &&
+          !activeTab?.localShell &&
+          (activeTab?.host.protocol ?? 'ssh') === 'ssh' &&
+          showMetrics && (
           <>
             <MetricsSidebar
               metrics={metrics}
@@ -2653,7 +2682,7 @@ export function App() {
                                       isFocused ? 'font-medium text-emerald-300' : 'text-slate-400'
                                     }`}
                                   >
-                                    {tab.host.name}
+                                    {tab.displayName ?? tab.host.name}
                                   </span>
                                 </span>
                                 <button
@@ -2920,7 +2949,7 @@ export function App() {
           >
             <div className="flex items-center justify-between border-b border-white/5 px-3 py-1 text-xs text-slate-400">
               <div className="flex items-center gap-1">
-                {features.fileManager && (
+                {features.fileManager && !activeTab?.localShell && (activeTab?.host.protocol ?? 'ssh') === 'ssh' && (
                   <button
                     type="button"
                     onClick={() => setBottomTab('files')}
@@ -2938,7 +2967,10 @@ export function App() {
                   type="button"
                   onClick={() => setBottomTab('commands')}
                   className={`flex items-center gap-1.5 rounded px-2.5 py-1 transition ${
-                    bottomTab === 'commands' || !features.fileManager
+                    bottomTab === 'commands' ||
+                    !features.fileManager ||
+                    Boolean(activeTab?.localShell) ||
+                    (activeTab?.host.protocol ?? 'ssh') !== 'ssh'
                       ? 'bg-white/10 text-slate-100'
                       : 'text-slate-400 hover:text-slate-200'
                   }`}
@@ -2952,7 +2984,7 @@ export function App() {
               </span>
             </div>
             <div className="min-h-0 flex-1">
-              {features.fileManager && (
+              {features.fileManager && !activeTab?.localShell && (activeTab?.host.protocol ?? 'ssh') === 'ssh' && (
                 <div className={`h-full ${bottomTab === 'files' ? 'block' : 'hidden'}`}>
                   <FileManagerPane
                     sessionId={activeTab?.sessionId ?? null}
@@ -2963,7 +2995,12 @@ export function App() {
               )}
               <div
                 className={`h-full ${
-                  bottomTab === 'commands' || !features.fileManager ? 'block' : 'hidden'
+                  bottomTab === 'commands' ||
+                  !features.fileManager ||
+                  Boolean(activeTab?.localShell) ||
+                  (activeTab?.host.protocol ?? 'ssh') !== 'ssh'
+                    ? 'block'
+                    : 'hidden'
                 }`}
               >
                 <SavedCommandsPane

@@ -39,10 +39,12 @@ function loadTermFontSize(): number {
 
 function detectTouchEnvironment(): boolean {
   if (typeof window === 'undefined') return false;
-  return (
-    window.matchMedia?.('(pointer: coarse)').matches ||
-    navigator.maxTouchPoints > 0
-  );
+  if (/Android|iPhone|iPad|iPod|Mobile/i.test(navigator.userAgent)) {
+    return true;
+  }
+  const hasCoarsePrimary = window.matchMedia?.('(pointer: coarse)').matches ?? false;
+  const hasFinePrimary = window.matchMedia?.('(pointer: fine)').matches ?? false;
+  return hasCoarsePrimary && !hasFinePrimary;
 }
 
 export type TerminalEncoding =
@@ -1144,6 +1146,16 @@ export function TerminalPane({
             if (sid && txt) {
               void transport.writePty(sid, txt);
             }
+          }}
+          onWheel={(e) => {
+            const term = termRef.current;
+            if (!term || e.deltaY === 0) return;
+            e.preventDefault();
+            const lines =
+              e.deltaMode === 1
+                ? Math.round(e.deltaY)
+                : Math.sign(e.deltaY) * Math.max(1, Math.round(Math.abs(e.deltaY) / 30));
+            term.scrollLines(lines);
           }}
           style={{
             fontFamily: '"JetBrainsMono Nerd Font", "Cascadia Code", Consolas, monospace',

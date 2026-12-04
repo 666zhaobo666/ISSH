@@ -1,6 +1,7 @@
 import { invoke } from '@tauri-apps/api/core';
 import type { PtySize } from '@issh/core';
 import { isTauriRuntime } from './runtime';
+import { appTransport } from './index';
 
 export interface LocalShellInfo {
   id: string;
@@ -27,6 +28,12 @@ export async function spawnLocalShell(
   shell: LocalShellInfo,
   size: PtySize
 ): Promise<string> {
+  // Ensure ssh-pty-data / ssh-status Tauri listeners are bound BEFORE spawning ConPTY
+  // so early startup output & DSR (\x1b[6n) queries from PowerShell/WSL are never dropped.
+  const maybeTauri = appTransport as { ensureListeners?: () => Promise<void> };
+  if (typeof maybeTauri.ensureListeners === 'function') {
+    await maybeTauri.ensureListeners();
+  }
   return await invoke<string>('local_pty_spawn', {
     program: shell.program,
     args: shell.args,

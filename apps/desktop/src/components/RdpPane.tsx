@@ -15,10 +15,9 @@ import {
   MousePointer2,
   RefreshCw,
   RotateCcw,
-  Send,
+  SlidersHorizontal,
   Unplug,
   Upload,
-  X,
 } from 'lucide-react';
 import type { ConnectionStatus, HostConfig } from '@issh/core';
 import { isTauriRuntime } from '../transport/runtime';
@@ -101,11 +100,13 @@ export function RdpPane({
   onCloseTab,
 }: RdpPaneProps) {
   const containerRef = useRef<HTMLDivElement>(null);
+  const viewportRef = useRef<HTMLDivElement>(null);
   const canvasRef = useRef<HTMLCanvasElement>(null);
   const gpuRendererRef = useRef<RdpGpuRenderer | null>(null);
   const desktopSizeRef = useRef<{ width: number; height: number }>({ width: 1280, height: 720 });
   const fileInputRef = useRef<HTMLInputElement>(null);
   const imeInputRef = useRef<HTMLInputElement>(null);
+  const imeComposingRef = useRef(false);
   const sessionIdRef = useRef<string | null>(null);
   const activeRef = useRef(active);
   activeRef.current = active;
@@ -142,6 +143,19 @@ export function RdpPane({
   // Mobile / Touch state (Windows App + UU 远程 dual-mode, persisted)
   const touchModeEnv = isMobile || isTouchDevice();
   const [touchControlMode, setTouchControlMode] = useState<'trackpad' | 'direct'>(readRdpTouchMode);
+  const [trackpadSensitivity, setTrackpadSensitivity] = useState<number>(() => {
+    try {
+      const v = Number(localStorage.getItem('issh.rdp_trackpad_sensitivity.v1'));
+      if (Number.isFinite(v) && v >= 0.5 && v <= 3.0) return v;
+    } catch {
+      // ignore
+    }
+    return 1.5;
+  });
+  const trackpadSensitivityRef = useRef(trackpadSensitivity);
+  trackpadSensitivityRef.current = trackpadSensitivity;
+  const [sensitivityMenuOpen, setSensitivityMenuOpen] = useState(false);
+  const [viewportSize, setViewportSize] = useState<{ w: number; h: number }>({ w: 0, h: 0 });
   const [virtualCursor, setVirtualCursor] = useState<{ x: number; y: number }>({ x: 640, y: 360 });
   const virtualCursorRef = useRef<{ x: number; y: number }>({ x: 640, y: 360 });
   const [zoom, setZoom] = useState(1);
@@ -149,11 +163,45 @@ export function RdpPane({
   const zoomRef = useRef(1);
   const panRef = useRef({ x: 0, y: 0 });
   const [mobileDockCollapsed, setMobileDockCollapsed] = useState(false);
-  const [mobileImeOpen, setMobileImeOpen] = useState(false);
-  const [mobileImeText, setMobileImeText] = useState('');
+  const [mobileKeyboardFocused, setMobileKeyboardFocused] = useState(false);
   const [mobileKeysOpen, setMobileKeysOpen] = useState(false);
   const [rightClickRing, setRightClickRing] = useState<{ x: number; y: number } | null>(null);
   const [connectSeq, setConnectSeq] = useState(0);
+
+  const updateTrackpadSensitivity = (val: number) => {
+    const clamped = Math.max(0.5, Math.min(3.0, Math.round(val * 10) / 10));
+    setTrackpadSensitivity(clamped);
+    trackpadSensitivityRef.current = clamped;
+    try {
+      localStorage.setItem('issh.rdp_trackpad_sensitivity.v1', String(clamped));
+    } catch {
+      // ignore
+    }
+  };
+
+  // Track exact viewport dimensions (portrait & landscape) so canvas always fits 100% without clipping
+  useEffect(() => {
+    const el = viewportRef.current;
+    if (!el) return;
+    const measure = () => {
+      const r = el.getBoundingClientRect();
+      if (r.width > 0 && r.height > 0) {
+        setViewportSize((prev) =>
+          Math.abs(prev.w - r.width) < 1 && Math.abs(prev.h - r.height) < 1
+            ? prev
+            : { w: r.width, h: r.height }
+        );
+      }
+    };
+    measure();
+    const ro = new ResizeObserver(measure);
+    ro.observe(el);
+    window.addEventListener('orientationchange', measure);
+    return () => {
+      ro.disconnect();
+      window.removeEventListener('orientationchange', measure);
+    };
+  }, []);
 
   const showToast = useCallback((msg: string) => {
     setInfoToast(msg);
@@ -705,16 +753,26 @@ export function RdpPane({
       }
 
       if (touchControlMode === 'trackpad') {
-        // Velocity-accelerated relative cursor (slow = pixel precision, fast = quick traverse)
+        // Resolution-normalized & user-adjustable relative trackpad cursor
+        const rect = canvasRef.current?.getBoundingClientRect();
+        const scaleX = rect && rect.width > 0 ? desktopSize.width / rect.width : 2.5;
+        const scaleY = rect && rect.height > 0 ? desktopSize.height / rect.height : 2.5;
         const speed = Math.hypot(dx, dy);
-        const accel = speed > 14 ? 2.1 : speed > 6 ? 1.45 : 0.95;
+        const velBoost = speed > 14 ? 1.55 : speed > 6 ? 1.2 : 0.9;
+        const sens = trackpadSensitivityRef.current;
         const nx = Math.max(
           0,
-          Math.min(desktopSize.width - 1, Math.round(virtualCursorRef.current.x + dx * accel))
+          Math.min(
+            desktopSize.width - 1,
+            Math.round(virtualCursorRef.current.x + dx * scaleX * sens * velBoost)
+          )
         );
         const ny = Math.max(
           0,
-          Math.min(desktopSize.height - 1, Math.round(virtualCursorRef.current.y + dy * accel))
+          Math.min(
+            desktopSize.height - 1,
+            Math.round(virtualCursorRef.current.y + dy * scaleY * sens * velBoost)
+          )
         );
         virtualCursorRef.current = { x: nx, y: ny };
         setVirtualCursor({ x: nx, y: ny });
@@ -817,10 +875,17 @@ export function RdpPane({
     }
   };
 
-  const sendMobileIme = () => {
-    if (!sessionIdRef.current || !mobileImeText) return;
-    rdpSendUnicode(sessionIdRef.current, mobileImeText);
-    setMobileImeText('');
+  const toggleMobileKeyboard = () => {
+    const input = imeInputRef.current;
+    if (!input) return;
+    if (mobileKeyboardFocused) {
+      input.blur();
+      setMobileKeyboardFocused(false);
+    } else {
+      input.value = '';
+      input.focus();
+      setMobileKeyboardFocused(true);
+    }
   };
 
   const tapScancode = (sc: number, ext = false) => {
@@ -1111,6 +1176,7 @@ export function RdpPane({
 
       {/* Canvas Viewport */}
       <div
+        ref={viewportRef}
         onTouchStart={touchModeEnv ? handleTouchStart : undefined}
         onTouchMove={touchModeEnv ? handleTouchMove : undefined}
         onTouchEnd={touchModeEnv ? handleTouchEnd : undefined}
@@ -1118,67 +1184,88 @@ export function RdpPane({
           fitMode === 'actual' ? 'overflow-auto' : 'overflow-hidden'
         }`}
       >
-        <div
-          style={{
-            transform:
-              touchModeEnv && (zoom !== 1 || pan.x !== 0 || pan.y !== 0)
-                ? `translate3d(${pan.x}px, ${pan.y}px, 0) scale(${zoom})`
-                : undefined,
-            transformOrigin: 'center center',
-          }}
-          className="relative flex items-center justify-center"
-        >
-          <canvas
-            ref={canvasRef}
-            width={desktopSize.width}
-            height={desktopSize.height}
-            onMouseMove={handleMouseMove}
-            onMouseDown={handleMouseDown}
-            onMouseUp={handleMouseUp}
-            onWheel={handleWheel}
-            onContextMenu={(e) => e.preventDefault()}
-            className={`block bg-black shadow-2xl ${
-              fitMode === 'fit' ? 'max-h-full max-w-full object-contain' : ''
-            }`}
-            style={
-              fitMode === 'fit'
-                ? {
-                    maxWidth: '100vw',
-                    maxHeight: '100%',
-                    width: 'auto',
-                    height: 'auto',
-                    aspectRatio: `${desktopSize.width} / ${desktopSize.height}`,
-                  }
-                : undefined
-            }
-          />
+        {(() => {
+          const fitted =
+            fitMode === 'fit' && viewportSize.w > 0 && viewportSize.h > 0
+              ? (() => {
+                  const s = Math.min(
+                    viewportSize.w / Math.max(1, desktopSize.width),
+                    viewportSize.h / Math.max(1, desktopSize.height)
+                  );
+                  return {
+                    w: Math.max(1, Math.floor(desktopSize.width * s)),
+                    h: Math.max(1, Math.floor(desktopSize.height * s)),
+                  };
+                })()
+              : null;
 
-          {/* Mobile Virtual Precision Cursor (Trackpad Mode - Windows App / UU 远程 style) */}
-          {touchModeEnv && touchControlMode === 'trackpad' && status === 'connected' && (
+          return (
             <div
-              className="pointer-events-none absolute z-20"
               style={{
-                left: `${(virtualCursor.x / Math.max(1, desktopSize.width)) * 100}%`,
-                top: `${(virtualCursor.y / Math.max(1, desktopSize.height)) * 100}%`,
+                width: fitted ? `${fitted.w}px` : undefined,
+                height: fitted ? `${fitted.h}px` : undefined,
+                transform:
+                  touchModeEnv && (zoom !== 1 || pan.x !== 0 || pan.y !== 0)
+                    ? `translate3d(${pan.x}px, ${pan.y}px, 0) scale(${zoom})`
+                    : undefined,
+                transformOrigin: 'center center',
               }}
+              className="relative flex shrink-0 items-center justify-center"
             >
-              <svg
-                width="22"
-                height="22"
-                viewBox="0 0 24 24"
-                className="-ml-1 -mt-1 drop-shadow-[0_2px_4px_rgba(0,0,0,0.85)]"
-              >
-                <path
-                  d="M4 3L19 12.5L12 14L9 21L4 3Z"
-                  fill="#ffffff"
-                  stroke="#0f172a"
-                  strokeWidth="1.8"
-                  strokeLinejoin="round"
-                />
-              </svg>
+              <canvas
+                ref={canvasRef}
+                width={desktopSize.width}
+                height={desktopSize.height}
+                onMouseMove={handleMouseMove}
+                onMouseDown={handleMouseDown}
+                onMouseUp={handleMouseUp}
+                onWheel={handleWheel}
+                onContextMenu={(e) => e.preventDefault()}
+                className="block bg-black shadow-2xl"
+                style={
+                  fitted
+                    ? { width: `${fitted.w}px`, height: `${fitted.h}px` }
+                    : fitMode === 'fit'
+                      ? { maxWidth: '100%', maxHeight: '100%', width: 'auto', height: 'auto' }
+                      : undefined
+                }
+              />
+
+              {/* Mobile Virtual Precision Cursor (Crisp 14px pointer, GPU-aligned) */}
+              {touchModeEnv && touchControlMode === 'trackpad' && status === 'connected' && (
+                <div
+                  className="pointer-events-none absolute left-0 top-0 z-20 will-change-transform"
+                  style={{
+                    transform: fitted
+                      ? `translate3d(${(virtualCursor.x / Math.max(1, desktopSize.width)) * fitted.w}px, ${(virtualCursor.y / Math.max(1, desktopSize.height)) * fitted.h}px, 0)`
+                      : undefined,
+                    left: fitted
+                      ? undefined
+                      : `${(virtualCursor.x / Math.max(1, desktopSize.width)) * 100}%`,
+                    top: fitted
+                      ? undefined
+                      : `${(virtualCursor.y / Math.max(1, desktopSize.height)) * 100}%`,
+                  }}
+                >
+                  <svg
+                    width="14"
+                    height="14"
+                    viewBox="0 0 24 24"
+                    className="-ml-0.5 -mt-0.5 drop-shadow-[0_1px_2px_rgba(0,0,0,0.9)]"
+                  >
+                    <path
+                      d="M4 3L19 12.5L12 14L9 21L4 3Z"
+                      fill="#ffffff"
+                      stroke="#0f172a"
+                      strokeWidth="2"
+                      strokeLinejoin="round"
+                    />
+                  </svg>
+                </div>
+              )}
             </div>
-          )}
-        </div>
+          );
+        })()}
 
         {/* Direct-touch Right-Click Ripple Feedback */}
         {rightClickRing && (
@@ -1263,40 +1350,87 @@ export function RdpPane({
       {/* Mobile / Tablet Touch Controls (Windows App + UU 远程 style) */}
       {touchModeEnv && status === 'connected' && (
         <div className="pointer-events-none absolute inset-x-0 bottom-2 z-30 flex flex-col items-center gap-2 px-3">
-          {/* Mobile IME Input Bar */}
-          {mobileImeOpen && (
-            <div className="pointer-events-auto flex w-full max-w-md items-center gap-1.5 rounded-2xl border border-white/15 bg-[#101622]/95 p-1.5 shadow-2xl backdrop-blur-md">
+          {/* Hidden Direct Native Keyboard Proxy (no chat bar; live typing straight to Windows) */}
+          <input
+            ref={imeInputRef}
+            type="text"
+            autoComplete="off"
+            autoCorrect="off"
+            autoCapitalize="off"
+            spellCheck={false}
+            onFocus={() => setMobileKeyboardFocused(true)}
+            onBlur={() => setMobileKeyboardFocused(false)}
+            onCompositionStart={() => {
+              imeComposingRef.current = true;
+            }}
+            onCompositionEnd={(e) => {
+              imeComposingRef.current = false;
+              const txt = e.currentTarget.value;
+              if (txt && sessionIdRef.current) {
+                rdpSendUnicode(sessionIdRef.current, txt);
+              }
+              e.currentTarget.value = '';
+            }}
+            onInput={(e) => {
+              if (imeComposingRef.current) return;
+              const txt = e.currentTarget.value;
+              if (txt && sessionIdRef.current) {
+                rdpSendUnicode(sessionIdRef.current, txt);
+                e.currentTarget.value = '';
+              }
+            }}
+            onKeyDown={(e) => {
+              if (imeComposingRef.current) return;
+              if (e.key === 'Backspace') {
+                e.preventDefault();
+                tapScancode(0x0e);
+              } else if (e.key === 'Enter') {
+                e.preventDefault();
+                tapScancode(0x1c);
+              } else if (e.key === 'Tab') {
+                e.preventDefault();
+                tapScancode(0x0f);
+              } else if (e.key === 'Escape') {
+                e.preventDefault();
+                tapScancode(0x01);
+              }
+            }}
+            className="fixed -left-[9999px] top-0 h-px w-px opacity-0"
+            aria-label="远程桌面键盘输入"
+          />
+
+          {/* Trackpad Sensitivity Strip */}
+          {sensitivityMenuOpen && touchControlMode === 'trackpad' && (
+            <div className="pointer-events-auto flex max-w-full items-center gap-2 rounded-2xl border border-white/15 bg-[#101622]/95 px-3 py-2 text-[11px] text-slate-200 shadow-2xl backdrop-blur-md">
+              <span className="shrink-0 text-slate-400">灵敏度</span>
               <input
-                ref={imeInputRef}
-                value={mobileImeText}
-                onChange={(e) => setMobileImeText(e.target.value)}
-                onKeyDown={(e) => {
-                  if (e.key === 'Enter') {
-                    e.preventDefault();
-                    sendMobileIme();
-                    tapScancode(0x1c);
-                  } else if (e.key === 'Backspace' && !mobileImeText) {
-                    tapScancode(0x0e);
-                  }
-                }}
-                placeholder="输入文字发送..."
-                className="min-w-0 flex-1 rounded-xl bg-white/5 px-3 py-2 text-xs text-white outline-none"
+                type="range"
+                min={0.5}
+                max={3.0}
+                step={0.1}
+                value={trackpadSensitivity}
+                onChange={(e) => updateTrackpadSensitivity(Number(e.target.value))}
+                className="h-1.5 w-28 accent-emerald-400"
               />
-              <button
-                type="button"
-                onClick={sendMobileIme}
-                className="flex h-9 items-center gap-1 rounded-xl bg-emerald-500 px-3 text-xs font-medium text-white active:scale-95"
-              >
-                <Send className="h-3.5 w-3.5" />
-                <span>发送</span>
-              </button>
-              <button
-                type="button"
-                onClick={() => setMobileImeOpen(false)}
-                className="flex h-9 w-9 items-center justify-center rounded-xl text-slate-400 active:bg-white/10"
-              >
-                <X className="h-4 w-4" />
-              </button>
+              <span className="w-8 shrink-0 font-mono text-emerald-300">
+                {trackpadSensitivity.toFixed(1)}x
+              </span>
+              <div className="flex items-center gap-1">
+                {[1.0, 1.5, 2.0, 2.5].map((preset) => (
+                  <button
+                    key={preset}
+                    type="button"
+                    onClick={() => updateTrackpadSensitivity(preset)}
+                    className={`rounded-md px-1.5 py-0.5 font-mono text-[10px] ${
+                      Math.abs(trackpadSensitivity - preset) < 0.05
+                        ? 'bg-emerald-500/25 text-emerald-300'
+                        : 'bg-white/8 text-slate-400'
+                    }`}
+                  >
+                    {preset}x
+                  </button>
+                ))}
+              </div>
             </div>
           )}
 
@@ -1386,6 +1520,21 @@ export function RdpPane({
                 )}
               </button>
 
+              {touchControlMode === 'trackpad' && (
+                <button
+                  type="button"
+                  onClick={() => setSensitivityMenuOpen((v) => !v)}
+                  className={`rounded-full p-2 transition ${
+                    sensitivityMenuOpen
+                      ? 'bg-emerald-500/25 text-emerald-300'
+                      : 'text-slate-300 active:bg-white/10'
+                  }`}
+                  title={`灵敏度 ${trackpadSensitivity.toFixed(1)}x`}
+                >
+                  <SlidersHorizontal className="h-4 w-4" />
+                </button>
+              )}
+
               <button
                 type="button"
                 onClick={toggleViewOnly}
@@ -1399,11 +1548,11 @@ export function RdpPane({
 
               <button
                 type="button"
-                onClick={() => setMobileImeOpen((v) => !v)}
+                onClick={toggleMobileKeyboard}
                 className={`rounded-full p-2 transition ${
-                  mobileImeOpen ? 'bg-sky-500/25 text-sky-300' : 'text-slate-300 active:bg-white/10'
+                  mobileKeyboardFocused ? 'bg-sky-500/25 text-sky-300' : 'text-slate-300 active:bg-white/10'
                 }`}
-                title="软键盘输入"
+                title="调出键盘"
               >
                 <Keyboard className="h-4 w-4" />
               </button>

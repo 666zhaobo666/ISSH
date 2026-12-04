@@ -2941,7 +2941,7 @@ dependencies = [
 
 [[package]]
 name = "issh-desktop"
-version = "0.1.41"
+version = "0.1.42"
 dependencies = [
  "arboard",
  "base64 0.22.1",
