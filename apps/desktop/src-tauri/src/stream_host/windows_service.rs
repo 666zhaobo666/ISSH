@@ -296,7 +296,7 @@ try {{
   $confPath = Join-Path $configDir 'sunshine.conf'
   $lines = @()
   if (Test-Path $confPath) {{
-    $lines = Get-Content -Path $confPath -Encoding UTF8
+    $lines = @(Get-Content -Path $confPath -Encoding UTF8)
   }}
   $kv = @{{
     'origin_web_ui_allowed' = 'pc'
@@ -456,11 +456,17 @@ public class TrustAllCertsPolicy : ICertificatePolicy {{
 "@
 [System.Net.ServicePointManager]::CertificatePolicy = New-Object TrustAllCertsPolicy
 [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12
-$pair = '{user}:{pass}'
-$auth = [Convert]::ToBase64String([Text.Encoding]::ASCII.GetBytes($pair))
-$headers = @{{ Authorization = "Basic $auth" }}
-$body = (@{{ pin = '{pin}'; name = '{name}' }} | ConvertTo-Json -Compress)
-$resp = Invoke-RestMethod -Uri 'https://127.0.0.1:47990/api/pin' -Method Post -Headers $headers -ContentType 'application/json' -Body $body -TimeoutSec 10
+$loginBody = (@{{ username = '{user}'; password = '{pass}' }} | ConvertTo-Json -Compress)
+$pinBody = (@{{ pin = '{pin}'; name = '{name}' }} | ConvertTo-Json -Compress)
+try {{
+  # Apollo uses cookie-based session login (/api/login -> /api/pin)
+  $null = Invoke-WebRequest -UseBasicParsing -Uri 'https://127.0.0.1:47990/api/login' -Method Post -ContentType 'application/json' -Body $loginBody -SessionVariable sess -TimeoutSec 8
+  $resp = Invoke-RestMethod -Uri 'https://127.0.0.1:47990/api/pin' -Method Post -WebSession $sess -ContentType 'application/json' -Body $pinBody -TimeoutSec 10
+}} catch {{
+  # Fallback for upstream Sunshine HTTP Basic Auth
+  $auth = [Convert]::ToBase64String([Text.Encoding]::ASCII.GetBytes('{user}:{pass}'))
+  $resp = Invoke-RestMethod -Uri 'https://127.0.0.1:47990/api/pin' -Method Post -Headers @{{ Authorization = "Basic $auth" }} -ContentType 'application/json' -Body $pinBody -TimeoutSec 10
+}}
 if ($resp.status -eq $false) {{
   throw ($resp.message | Out-String)
 }}

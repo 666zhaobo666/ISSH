@@ -555,7 +555,7 @@ export function HostsManagerPane({
               }}
               className={`group flex items-center justify-between gap-3 rounded-xl border px-3.5 py-2.5 transition ${
                 isSelf
-                  ? 'border-white/5 bg-[#0e1420]/70 opacity-75'
+                  ? 'border-white/10 bg-[#0e1420] opacity-75'
                   : 'border-white/10 bg-[#0e1420] hover:border-emerald-500/40 hover:bg-[#111827]'
               }`}
             >
@@ -700,7 +700,7 @@ export function HostsManagerPane({
               }}
               className={`group flex flex-col justify-between rounded-xl border p-3.5 transition ${
                 isSelf
-                  ? 'border-white/5 bg-[#0e1420]/70 opacity-75'
+                  ? 'border-white/10 bg-[#0e1420] opacity-75'
                   : 'border-white/10 bg-[#0e1420] hover:border-sky-500/40 hover:bg-[#111827]'
               }`}
             >

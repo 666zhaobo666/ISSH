@@ -95,7 +95,13 @@ pub fn app_get_autostart(app: tauri::AppHandle) -> Result<bool, String> {
     #[cfg(not(mobile))]
     {
         use tauri_plugin_autostart::ManagerExt;
-        app.autolaunch().is_enabled().map_err(|e| e.to_string())
+        let mgr = app.autolaunch();
+        let enabled = mgr.is_enabled().map_err(|e| e.to_string())?;
+        // Refresh the Windows Run registry path to current_exe() so upgrades/reinstalls never leave a stale path
+        if enabled {
+            let _ = mgr.enable();
+        }
+        Ok(enabled)
     }
     #[cfg(mobile)]
     {

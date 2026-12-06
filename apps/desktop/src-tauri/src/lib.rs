@@ -267,6 +267,14 @@ pub fn run() {
             #[cfg(not(mobile))]
             {
                 desktop_shell::setup_tray(app)?;
+                // Refresh autostart path if already enabled so upgrades never leave a stale exe path in HKCU\Run
+                {
+                    use tauri_plugin_autostart::ManagerExt;
+                    let mgr = app.autolaunch();
+                    if mgr.is_enabled().unwrap_or(false) {
+                        let _ = mgr.enable();
+                    }
+                }
                 // Launched by "start with system": stay in tray without flashing a window
                 if std::env::args().any(|a| a == "--minimized") {
                     if let Some(window) = app.get_webview_window("main") {

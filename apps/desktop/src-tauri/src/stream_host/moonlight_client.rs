@@ -292,11 +292,21 @@ fn generate_four_digit_pin() -> String {
     format!("{n:04}")
 }
 
+static ACTIVE_PAIR_PID: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+
 /// Runs `Moonlight.exe pair <host_ip> --pin <PIN>` with a predefined 4-digit PIN,
-/// emits `stream-pair-pin` as soon as the pairing handshake starts (`getservercert` or 1.2s fallback)
+/// emits `stream-pair-pin` as soon as the pairing handshake starts (`getservercert` or 1.6s fallback)
 /// so the remote ISSH host auto-approves it via local API with ZERO user interaction.
 pub fn run_auto_pair(app: &tauri::AppHandle, host_ip: &str) -> Result<(), String> {
     let exe = ensure_client_engine_ready(app)?;
+    // Kill any leftover pairing window (e.g. from React StrictMode double-mount or retry)
+    let prev_pid = ACTIVE_PAIR_PID.swap(0, std::sync::atomic::Ordering::SeqCst);
+    if prev_pid != 0 {
+        let _ = Command::new("taskkill")
+            .args(["/F", "/PID", &prev_pid.to_string()])
+            .creation_flags(CREATE_NO_WINDOW_FLAG)
+            .output();
+    }
     let pin = generate_four_digit_pin();
 
     let mut child = Command::new(&exe)
@@ -308,6 +318,7 @@ pub fn run_auto_pair(app: &tauri::AppHandle, host_ip: &str) -> Result<(), String
         .creation_flags(CREATE_NO_WINDOW_FLAG)
         .spawn()
         .map_err(|e| format!("启动安全配对进程失败: {e}"))?;
+    ACTIVE_PAIR_PID.store(child.id(), std::sync::atomic::Ordering::SeqCst);
 
     let emitted = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
 
@@ -435,6 +446,13 @@ pub struct StreamLaunchRequest {
 static ACTIVE_CLIENT: Mutex<Option<Child>> = Mutex::new(None);
 
 pub fn stop_active_client() {
+    let pair_pid = ACTIVE_PAIR_PID.swap(0, std::sync::atomic::Ordering::SeqCst);
+    if pair_pid != 0 {
+        let _ = Command::new("taskkill")
+            .args(["/F", "/PID", &pair_pid.to_string()])
+            .creation_flags(CREATE_NO_WINDOW_FLAG)
+            .output();
+    }
     if let Ok(mut guard) = ACTIVE_CLIENT.lock() {
         if let Some(mut child) = guard.take() {
             let _ = child.kill();
