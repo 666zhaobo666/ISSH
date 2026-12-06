@@ -20,8 +20,10 @@ import {
 import type { AuthMethod, HostConfig, HostProtocol, SshKey, StreamDeviceInfo } from '@issh/core';
 import {
   fetchStreamDevices,
+  getLocalDisplayCapabilities,
   getStreamHostInfo,
   streamPresenceHub,
+  type LocalDisplayCapabilities,
 } from '../transport/streamClient';
 import { JellySegmented } from './JellyControls';
 import { CustomSelect } from './CustomSelect';
@@ -82,7 +84,15 @@ export function ConnectModal({
   // Stream (P2P high-refresh remote) config
   const [streamDeviceId, setStreamDeviceId] = useState('');
   const [streamAccessCode, setStreamAccessCode] = useState('');
-  const [streamTargetFps, setStreamTargetFps] = useState<30 | 60 | 120 | 144 | 240>(60);
+  const [streamTargetFps, setStreamTargetFps] = useState<number>(60);
+  const [localDisplayCaps, setLocalDisplayCaps] = useState<LocalDisplayCapabilities | null>(null);
+
+  useEffect(() => {
+    if (!open) return;
+    void getLocalDisplayCapabilities()
+      .then(setLocalDisplayCaps)
+      .catch(() => {});
+  }, [open]);
   const [streamBitrateMbps, setStreamBitrateMbps] = useState<number>(15);
   const [streamHideToolbar, setStreamHideToolbar] = useState(true);
   const [streamDevices, setStreamDevices] = useState<StreamDeviceInfo[]>([]);
@@ -872,14 +882,23 @@ export function ConnectModal({
                     align="left"
                     className="w-full py-2"
                     value={String(streamTargetFps)}
-                    onChange={(v) => setStreamTargetFps(Number(v) as 30 | 60 | 120 | 144 | 240)}
-                    options={[
-                      { value: '30', label: '30 FPS（省流量）' },
-                      { value: '60', label: '60 FPS（流畅）' },
-                      { value: '120', label: '120 FPS（高刷）' },
-                      { value: '144', label: '144 FPS（电竞）' },
-                      { value: '240', label: '240 FPS（极限）' },
-                    ]}
+                    onChange={(v) => setStreamTargetFps(Number(v))}
+                    options={(() => {
+                      const maxHz = localDisplayCaps?.maxRefreshRate ?? 240;
+                      const base = new Set<number>([30, 60, 120, 144, 165, 240, 360]);
+                      if (localDisplayCaps) {
+                        for (const hz of localDisplayCaps.supportedRefreshRates) {
+                          if (hz >= 30 && hz <= maxHz) base.add(hz);
+                        }
+                      }
+                      return Array.from(base)
+                        .filter((hz) => hz <= maxHz)
+                        .sort((a, b) => a - b)
+                        .map((hz) => ({
+                          value: String(hz),
+                          label: hz === maxHz ? `${hz} Hz（本机最高）` : `${hz} Hz`,
+                        }));
+                    })()}
                   />
                 </div>
                 <div>
@@ -1120,7 +1139,11 @@ export function ConnectModal({
                           { value: '1920x1080', label: '1920 × 1080' },
                           { value: '2560x1440', label: '2560 × 1440' },
                           { value: '3840x2160', label: '3840 × 2160' },
-                        ]}
+                        ].filter((opt) => {
+                          if (opt.value === 'auto' || !localDisplayCaps) return true;
+                          const [pw, ph] = opt.value.split('x').map(Number);
+                          return pw <= localDisplayCaps.maxWidth && ph <= localDisplayCaps.maxHeight;
+                        })}
                       />
                     </div>
                   </div>

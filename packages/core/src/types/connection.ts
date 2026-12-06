@@ -7,8 +7,8 @@ export interface StreamConfig {
   deviceId: string;
   /** Optional access code for cross-account or secondary verification */
   accessCode?: string;
-  /** Target capture/encode frame rate (default 60) */
-  targetFps?: 30 | 60 | 120 | 144 | 240;
+  /** Target capture/encode frame rate (supports any monitor refresh rate) */
+  targetFps?: number;
   /** Maximum video bitrate in Mbps (default 15) */
   maxBitrateMbps?: number;
   /** Preferred hardware video codec */

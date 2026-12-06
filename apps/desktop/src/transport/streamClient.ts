@@ -21,40 +21,61 @@ export interface StreamHostInfo {
   lastError: string | null;
 }
 
-export interface StreamHostMeta {
-  monitorCount: number;
-  width: number;
-  height: number;
-  refreshRate: number;
+export interface StreamSystemInfraStatus {
+  supported: boolean;
+  serviceInstalled: boolean;
+  serviceRunning: boolean;
+  vddInstalled: boolean;
+  vddName: string;
+  hasServiceConfig: boolean;
+  hostPort: number;
 }
 
-export interface StreamHostDiag {
-  captureMode: string;
+export interface DisplayResolutionOption {
   width: number;
   height: number;
-  framesSent: number;
-  error?: string | null;
 }
 
-export interface StreamStats {
+export interface LocalDisplayCapabilities {
+  currentWidth: number;
+  currentHeight: number;
+  currentRefreshRate: number;
+  maxWidth: number;
+  maxHeight: number;
+  maxRefreshRate: number;
+  supportedRefreshRates: number[];
+  supportedResolutions: DisplayResolutionOption[];
+}
+
+export interface StreamPairCheckResult {
+  paired: boolean;
+  apps: string[];
+  message?: string | null;
+}
+
+export interface StreamLaunchOptions {
+  hostIp: string;
+  appName?: string | null;
+  width: number;
+  height: number;
   fps: number;
-  rttMs: number;
-  bitrateMbps: number;
-  routeType: 'lan' | 'p2p' | 'relay' | 'unknown';
-  width: number;
-  height: number;
+  bitrateKbps: number;
+  displayMode: 'borderless' | 'fullscreen' | 'windowed';
+  enableAudio: boolean;
+  muteHostAudio: boolean;
+  enableGamepad: boolean;
 }
 
-const DEFAULT_ICE_SERVERS: RTCIceServer[] = [
-  {
-    urls: [
-      'stun:stun.miwifi.com:3478',
-      'stun:stun.qq.com:3478',
-      'stun:stun.cloudflare.com:3478',
-      'stun:stun.l.google.com:19302',
-    ],
-  },
-];
+export interface RemoteHostHandshakeMeta {
+  mode: string;
+  localIps: string[];
+  serviceInstalled: boolean;
+  serviceRunning: boolean;
+  hostPort: number;
+  maxWidth: number;
+  maxHeight: number;
+  maxRefreshRate: number;
+}
 
 const STREAM_HOST_PREFS_KEY = 'issh.stream.host_prefs.v1';
 
@@ -71,7 +92,7 @@ export function readStreamHostPrefs(): StreamHostPrefs {
   } catch {
     // ignore
   }
-  return { enabled: false };
+  return { enabled: true };
 }
 
 export function writeStreamHostPrefs(prefs: StreamHostPrefs) {
@@ -121,23 +142,6 @@ export async function fetchStreamPresence(deviceIds: string[]): Promise<Record<s
   return res.statuses ?? {};
 }
 
-export async function fetchStreamIceServers(): Promise<RTCIceServer[]> {
-  try {
-    const res = await streamApiFetch<{ iceServers: RTCIceServer[] }>('/api/stream/ice-servers');
-    if (Array.isArray(res.iceServers) && res.iceServers.length > 0) {
-      return res.iceServers;
-    }
-  } catch {
-    // fallback to built-in public STUN
-  }
-  return DEFAULT_ICE_SERVERS;
-}
-
-/**
- * Triggers Wake-on-LAN for an offline stream device:
- * 1. Asks ISSH cloud to relay WOL Magic Packet via any online sibling host on the target's LAN.
- * 2. Also broadcasts a local LAN UDP Magic Packet from this PC/Android device directly.
- */
 export async function triggerStreamWOL(
   deviceId: string,
 ): Promise<{ macAddress: string; relayedTo: number; localSent: boolean }> {
@@ -154,7 +158,7 @@ export async function triggerStreamWOL(
       await invoke('stream_send_wol', { macAddress: res.macAddress });
       localSent = true;
     } catch {
-      // ignore if local LAN broadcast unavailable
+      // ignore
     }
   }
   return {
@@ -164,7 +168,30 @@ export async function triggerStreamWOL(
   };
 }
 
-// ── Tauri Host Mode Commands (Windows controlled host, safe stub on Android/macOS/Linux) ──
+// ── Tauri Native Commands (Host + Client + Display Capabilities) ──
+
+let cachedDisplayCaps: LocalDisplayCapabilities | null = null;
+
+export async function getLocalDisplayCapabilities(): Promise<LocalDisplayCapabilities> {
+  if (cachedDisplayCaps) return cachedDisplayCaps;
+  if (!isTauriRuntime()) {
+    const w = Math.round(window.screen.width * (window.devicePixelRatio || 1)) || 1920;
+    const h = Math.round(window.screen.height * (window.devicePixelRatio || 1)) || 1080;
+    return {
+      currentWidth: w,
+      currentHeight: h,
+      currentRefreshRate: 60,
+      maxWidth: w,
+      maxHeight: h,
+      maxRefreshRate: 60,
+      supportedRefreshRates: [60],
+      supportedResolutions: [{ width: w, height: h }],
+    };
+  }
+  const caps = await invoke<LocalDisplayCapabilities>('stream_get_display_capabilities');
+  cachedDisplayCaps = caps;
+  return caps;
+}
 
 export async function getStreamHostInfo(): Promise<StreamHostInfo> {
   if (!isTauriRuntime()) {
@@ -197,26 +224,19 @@ export async function startStreamHost(opts?: {
   }
   const token = getCloudToken();
   if (!token) throw new Error('请先登录 ISSH 云端账号');
-  const iceServers = await fetchStreamIceServers();
   return invoke<StreamHostInfo>('stream_host_start', {
     req: {
       serverUrl: getCloudServerUrl(),
       token,
       name: opts?.name?.trim() || null,
       accessCode: opts?.accessCode?.trim() || null,
-      iceServers: iceServers.map((s) => ({
-        urls: Array.isArray(s.urls) ? s.urls : [s.urls],
-        username: s.username ?? null,
-        credential: typeof s.credential === 'string' ? s.credential : null,
-      })),
+      iceServers: null,
     },
   });
 }
 
 export async function stopStreamHost(): Promise<StreamHostInfo> {
-  if (!isTauriRuntime()) {
-    throw new Error('仅桌面端支持');
-  }
+  if (!isTauriRuntime()) throw new Error('仅桌面端支持');
   return invoke<StreamHostInfo>('stream_host_stop');
 }
 
@@ -225,15 +245,6 @@ export async function listenStreamHostStatus(
 ): Promise<UnlistenFn> {
   if (!isTauriRuntime()) return () => {};
   return listen<StreamHostInfo>('stream-host-status', (ev) => handler(ev.payload));
-}
-
-export interface StreamSystemInfraStatus {
-  supported: boolean;
-  serviceInstalled: boolean;
-  serviceRunning: boolean;
-  vddInstalled: boolean;
-  vddName: string;
-  hasServiceConfig: boolean;
 }
 
 export async function getStreamSystemInfra(): Promise<StreamSystemInfraStatus> {
@@ -245,6 +256,7 @@ export async function getStreamSystemInfra(): Promise<StreamSystemInfraStatus> {
       vddInstalled: false,
       vddName: '',
       hasServiceConfig: false,
+      hostPort: 47989,
     };
   }
   return invoke<StreamSystemInfraStatus>('stream_get_system_infra');
@@ -268,11 +280,66 @@ export async function uninstallStreamService(): Promise<StreamSystemInfraStatus>
   return invoke<StreamSystemInfraStatus>('stream_uninstall_service');
 }
 
-export async function installStreamVdd(): Promise<StreamSystemInfraStatus> {
-  return invoke<StreamSystemInfraStatus>('stream_install_vdd');
+export async function ensureStreamClientReady(): Promise<void> {
+  if (!isTauriRuntime()) throw new Error('请在桌面客户端中使用高刷串流');
+  await invoke('stream_client_ensure_ready');
 }
 
-// ── Singleton Presence & Signaling WebSocket Hub (PC & Android) ──
+export async function checkStreamPair(hostIp: string): Promise<StreamPairCheckResult> {
+  return invoke<StreamPairCheckResult>('stream_client_check_pair', { hostIp });
+}
+
+export async function startStreamAutoPair(hostIp: string): Promise<void> {
+  await invoke('stream_client_start_pair', { hostIp });
+}
+
+export async function launchStreamClient(opts: StreamLaunchOptions): Promise<void> {
+  await invoke('stream_client_launch', { req: opts });
+}
+
+export async function stopStreamClient(): Promise<void> {
+  if (!isTauriRuntime()) return;
+  await invoke('stream_client_stop');
+}
+
+export async function listenStreamClientStatus(
+  handler: (msg: string) => void,
+): Promise<UnlistenFn> {
+  if (!isTauriRuntime()) return () => {};
+  return listen<string>('stream-client-status', (ev) => handler(ev.payload));
+}
+
+export async function listenStreamPairPin(
+  handler: (ev: { hostIp: string; pin: string }) => void,
+): Promise<UnlistenFn> {
+  if (!isTauriRuntime()) return () => {};
+  return listen<{ hostIp: string; pin: string }>('stream-pair-pin', (ev) => handler(ev.payload));
+}
+
+export async function listenStreamSessionEnded(handler: () => void): Promise<UnlistenFn> {
+  if (!isTauriRuntime()) return () => {};
+  return listen('stream-session-ended', () => handler());
+}
+
+export async function readLocalClipboardText(): Promise<string> {
+  if (!isTauriRuntime()) return '';
+  try {
+    return await invoke<string>('read_clipboard_text');
+  } catch {
+    return '';
+  }
+}
+
+export async function writeLocalClipboardText(text: string): Promise<void> {
+  if (!isTauriRuntime()) return;
+  try {
+    await invoke('write_clipboard_text', { text });
+  } catch {
+    // ignore
+  }
+}
+
+// ── Singleton Presence & Control-Plane WebSocket Hub (PC & Android) ──
 
 type PresenceListener = (
   devices: StreamDeviceInfo[],
@@ -296,7 +363,10 @@ class StreamPresenceHub {
     const token = getCloudToken();
     if (!token) return;
     this.active = true;
-    if (this.ws && (this.ws.readyState === WebSocket.OPEN || this.ws.readyState === WebSocket.CONNECTING)) {
+    if (
+      this.ws &&
+      (this.ws.readyState === WebSocket.OPEN || this.ws.readyState === WebSocket.CONNECTING)
+    ) {
       return;
     }
     this.connect();
@@ -363,7 +433,7 @@ class StreamPresenceHub {
       if (this.ws?.readyState === WebSocket.OPEN) return;
       await new Promise((r) => setTimeout(r, 80));
     }
-    throw new Error('连接串流信令服务器超时，请检查网络或云端服务状态');
+    throw new Error('连接云端控制信令超时，请检查网络状态');
   }
 
   sendRaw(payload: Record<string, unknown>) {
@@ -450,9 +520,18 @@ class StreamPresenceHub {
         window.clearInterval(this.pingTimer);
         this.pingTimer = null;
       }
-      if (this.ws === ws) this.ws = null;
+      this.ws = null;
       if (this.active) {
-        this.reconnectTimer = window.setTimeout(() => this.connect(), 4000);
+        if (this.reconnectTimer !== null) window.clearTimeout(this.reconnectTimer);
+        this.reconnectTimer = window.setTimeout(() => this.connect(), 3000);
+      }
+    };
+
+    ws.onerror = () => {
+      try {
+        ws.close();
+      } catch {
+        // ignore
       }
     };
   }
@@ -460,393 +539,147 @@ class StreamPresenceHub {
 
 export const streamPresenceHub = new StreamPresenceHub();
 
-// ── WebRTC P2P Viewer Session (shared by PC Desktop & Android WebView) ──
+// ── Lightweight Control-Plane Session (Host LAN IP, Auto-Pair, Clipboard, File Upload) ──
 
-export interface StreamSessionCallbacks {
-  onStream: (stream: MediaStream) => void;
-  onStateChange: (state: 'connecting' | 'connected' | 'disconnected' | 'error', error?: string) => void;
-  onStats: (stats: StreamStats) => void;
-  onAudioChunk?: (chunk: ArrayBuffer) => void;
-  onHostMeta?: (meta: StreamHostMeta) => void;
-  onHostDiag?: (diag: StreamHostDiag) => void;
-  onClipboardUpdate?: (text: string) => void;
+export interface StreamControlCallbacks {
+  onClipboardFromHost?: (text: string) => void;
+  onPairResult?: (ok: boolean, error?: string) => void;
+  onFileResult?: (transferId: string, ok: boolean, pathOrError: string) => void;
+  onHostDisconnected?: () => void;
 }
 
-export class StreamViewerSession {
-  private readonly sessionId: string;
-  private pc: RTCPeerConnection | null = null;
-  private dc: RTCDataChannel | null = null;
-  private audioDc: RTCDataChannel | null = null;
-  private unregisterSignal: (() => void) | null = null;
-  private statsTimer: number | null = null;
-  private connectTimer: number | null = null;
-  private remoteDescSet = false;
-  private pendingRemoteCandidates: RTCIceCandidateInit[] = [];
-  private lastBytes = 0;
-  private lastStatsTs = 0;
+export class StreamControlSession {
+  readonly sessionId = `ctrl-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
+  private unregister: (() => void) | null = null;
   private closed = false;
+  private cb: StreamControlCallbacks;
 
   constructor(
-    private readonly opts: {
-      deviceId: string;
-      accessCode?: string;
-      targetFps: number;
-      maxBitrateMbps: number;
-      codec: string;
-    },
-    private readonly cb: StreamSessionCallbacks,
+    private deviceId: string,
+    private accessCode: string | undefined,
+    cb: StreamControlCallbacks,
   ) {
-    this.sessionId =
-      typeof crypto !== 'undefined' && 'randomUUID' in crypto
-        ? crypto.randomUUID()
-        : `s-${Date.now()}-${Math.random().toString(36).slice(2, 10)}`;
+    this.cb = cb;
   }
 
-  async connect(): Promise<void> {
-    this.cb.onStateChange('connecting');
+  async connect(): Promise<RemoteHostHandshakeMeta> {
     await streamPresenceHub.ensureOpen();
-    const iceServers = await fetchStreamIceServers();
 
-    const pc = new RTCPeerConnection({
-      iceServers,
-      bundlePolicy: 'max-bundle',
-      rtcpMuxPolicy: 'require',
-    });
-    this.pc = pc;
+    return new Promise<RemoteHostHandshakeMeta>((resolve, reject) => {
+      const timer = window.setTimeout(() => {
+        reject(new Error('连接被控端控制通道超时，请确认目标电脑已在线'));
+      }, 10000);
 
-    const videoTransceiver = pc.addTransceiver('video', { direction: 'recvonly' });
-    if (typeof videoTransceiver.setCodecPreferences === 'function' && typeof RTCRtpReceiver !== 'undefined') {
-      const caps = RTCRtpReceiver.getCapabilities?.('video')?.codecs ?? [];
-      if (caps.length > 0) {
-        const h264 = caps.filter((c) => c.mimeType.toLowerCase() === 'video/h264');
-        const others = caps.filter((c) => c.mimeType.toLowerCase() !== 'video/h264');
-        if (h264.length > 0) {
+      this.unregister = streamPresenceHub.registerSession(this.sessionId, (msg) => {
+        const type = String(msg.type ?? '');
+        if (type === 'answer') {
+          window.clearTimeout(timer);
           try {
-            videoTransceiver.setCodecPreferences([...h264, ...others]);
+            const parsed = JSON.parse(String(msg.sdp ?? '{}')) as RemoteHostHandshakeMeta;
+            resolve(parsed);
           } catch {
-            // ignore if browser rejects subset
+            reject(new Error('目标设备版本过旧，请先将目标电脑升级到最新版 ISSH'));
+          }
+        } else if (type === 'error') {
+          window.clearTimeout(timer);
+          reject(new Error(String(msg.message ?? '目标设备拒绝连接')));
+        } else if (type === 'bye') {
+          this.cb.onHostDisconnected?.();
+        } else if (type === 'ice' && msg.candidate && typeof msg.candidate === 'object') {
+          const cand = msg.candidate as Record<string, unknown>;
+          const kind = String(cand.kind ?? '');
+          if (kind === 'clipboard_set' && typeof cand.text === 'string') {
+            this.cb.onClipboardFromHost?.(cand.text);
+          } else if (kind === 'pair_ok') {
+            this.cb.onPairResult?.(true);
+          } else if (kind === 'pair_err') {
+            this.cb.onPairResult?.(false, String(cand.error ?? '自动配对失败'));
+          } else if (kind === 'file_ok') {
+            this.cb.onFileResult?.(String(cand.transferId ?? ''), true, String(cand.path ?? ''));
+          } else if (kind === 'file_err') {
+            this.cb.onFileResult?.(
+              String(cand.transferId ?? ''),
+              false,
+              String(cand.error ?? '文件保存失败'),
+            );
           }
         }
-      }
-    }
+      });
 
-    const dc = pc.createDataChannel('control', {
-      ordered: false,
-      maxRetransmits: 0,
+      streamPresenceHub.sendRaw({
+        type: 'offer',
+        sessionId: this.sessionId,
+        deviceId: this.deviceId,
+        accessCode: this.accessCode ?? '',
+        sdp: 'issh-control-v2',
+      });
     });
-    dc.onmessage = (ev) => {
-      if (typeof ev.data !== 'string') return;
-      try {
-        const msg = JSON.parse(ev.data) as Record<string, unknown>;
-        if (msg.type === 'host_meta') {
-          this.cb.onHostMeta?.({
-            monitorCount: Number(msg.monitorCount ?? 1),
-            width: Number(msg.width ?? 1920),
-            height: Number(msg.height ?? 1080),
-            refreshRate: Number(msg.refreshRate ?? 60),
-          });
-        } else if (msg.type === 'host_diag') {
-          this.cb.onHostDiag?.({
-            captureMode: String(msg.captureMode ?? ''),
-            width: Number(msg.width ?? 0),
-            height: Number(msg.height ?? 0),
-            framesSent: Number(msg.framesSent ?? 0),
-            error: typeof msg.error === 'string' ? msg.error : null,
-          });
-        } else if (msg.type === 'clipboard_update' && typeof msg.text === 'string') {
-          this.cb.onClipboardUpdate?.(msg.text);
-        }
-      } catch {
-        // ignore malformed control message
-      }
-    };
-    this.dc = dc;
+  }
 
-    const audioDc = pc.createDataChannel('audio', {
-      ordered: false,
-      maxRetransmits: 0,
-    });
-    audioDc.binaryType = 'arraybuffer';
-    audioDc.onmessage = (ev) => {
-      if (ev.data instanceof ArrayBuffer) {
-        this.cb.onAudioChunk?.(ev.data);
-      }
-    };
-    this.audioDc = audioDc;
-
-    pc.ontrack = (ev) => {
-      // Minimize Chromium WebRTC jitter buffer (default ~100ms -> ~5-15ms for interactive remote desktop)
-      const receiver = ev.receiver as RTCRtpReceiver & {
-        playoutDelayHint?: number;
-        jitterBufferTarget?: number;
-      };
-      try {
-        if ('playoutDelayHint' in receiver) receiver.playoutDelayHint = 0;
-        if ('jitterBufferTarget' in receiver) receiver.jitterBufferTarget = 0;
-      } catch {
-        // ignore if unsupported
-      }
-      const stream = ev.streams[0] ?? new MediaStream([ev.track]);
-      this.cb.onStream(stream);
-    };
-
-    pc.onicecandidate = (ev) => {
-      if (ev.candidate) {
-        streamPresenceHub.sendRaw({
-          type: 'ice',
-          sessionId: this.sessionId,
-          deviceId: this.opts.deviceId,
-          candidate: ev.candidate.toJSON(),
-        });
-      }
-    };
-
-    pc.onconnectionstatechange = () => {
-      if (this.closed) return;
-      const st = pc.connectionState;
-      if (st === 'connected') {
-        if (this.connectTimer !== null) {
-          window.clearTimeout(this.connectTimer);
-          this.connectTimer = null;
-        }
-        this.cb.onStateChange('connected');
-        this.startStatsLoop();
-      } else if (st === 'failed') {
-        this.cb.onStateChange(
-          'error',
-          'P2P 连接建立失败（ICE 无法联通）。请检查被控端防火墙是否允许 ISSH，或配置 TURN 中继。',
-        );
-      } else if (st === 'disconnected' || st === 'closed') {
-        this.cb.onStateChange('disconnected');
-      }
-    };
-
-    // Watchdog: surface a readable error instead of hanging on "connecting" forever
-    this.connectTimer = window.setTimeout(() => {
-      if (this.closed || pc.connectionState === 'connected') return;
-      this.cb.onStateChange(
-        'error',
-        `连接超时（ICE: ${pc.iceConnectionState}，信令: ${pc.signalingState}）。被控端可能未响应或网络无法打洞。`,
-      );
-    }, 20000);
-
-    this.unregisterSignal = streamPresenceHub.registerSession(this.sessionId, async (msg) => {
-      if (this.closed || !this.pc) return;
-      const type = String(msg.type ?? '');
-      if (type === 'answer' && typeof msg.sdp === 'string') {
-        try {
-          await this.pc.setRemoteDescription({ type: 'answer', sdp: msg.sdp });
-          this.remoteDescSet = true;
-          // Flush candidates that raced ahead of the answer (host sends ICE right after setLocalDescription)
-          const queued = this.pendingRemoteCandidates.splice(0);
-          for (const c of queued) {
-            try {
-              await this.pc.addIceCandidate(c);
-            } catch {
-              // ignore invalid candidate
-            }
-          }
-        } catch (err) {
-          this.cb.onStateChange('error', `SDP 协商失败: ${String(err)}`);
-        }
-      } else if (type === 'ice' && msg.candidate) {
-        const cand = msg.candidate as RTCIceCandidateInit;
-        if (!this.remoteDescSet) {
-          this.pendingRemoteCandidates.push(cand);
-        } else {
-          try {
-            await this.pc.addIceCandidate(cand);
-          } catch {
-            // ignore late/invalid candidates
-          }
-        }
-      } else if (type === 'error') {
-        this.cb.onStateChange('error', String(msg.message ?? '连接被拒绝'));
-        this.close(false);
-      } else if (type === 'bye') {
-        this.cb.onStateChange('disconnected');
-        this.close(false);
-      }
-    });
-
-    const offer = await pc.createOffer();
-    await pc.setLocalDescription(offer);
-
+  sendPairPin(pin: string, clientName: string) {
+    if (this.closed) return;
     streamPresenceHub.sendRaw({
-      type: 'offer',
+      type: 'ice',
       sessionId: this.sessionId,
-      deviceId: this.opts.deviceId,
-      accessCode: this.opts.accessCode ?? '',
-      sdp: offer.sdp ?? '',
-      targetFps: this.opts.targetFps,
-      maxBitrateMbps: this.opts.maxBitrateMbps,
-      codec: this.opts.codec,
+      candidate: { kind: 'pair_pin', pin, clientName },
     });
-  }
-
-  private startStatsLoop() {
-    if (this.statsTimer !== null) window.clearInterval(this.statsTimer);
-    this.statsTimer = window.setInterval(async () => {
-      if (!this.pc || this.closed) return;
-      try {
-        const stats = await this.pc.getStats();
-        let fps = 0;
-        let rttMs = 0;
-        let bytesReceived = 0;
-        let width = 0;
-        let height = 0;
-        let selectedPairId = '';
-        const localCandidates = new Map<string, string>();
-        const remoteCandidates = new Map<string, string>();
-
-        stats.forEach((report) => {
-          if (report.type === 'inbound-rtp' && report.kind === 'video') {
-            fps = Math.round(Number(report.framesPerSecond ?? 0));
-            bytesReceived = Number(report.bytesReceived ?? 0);
-            width = Number(report.frameWidth ?? 0);
-            height = Number(report.frameHeight ?? 0);
-          } else if (report.type === 'candidate-pair' && report.state === 'succeeded') {
-            if (report.nominated || !selectedPairId) {
-              selectedPairId = report.id;
-              if (typeof report.currentRoundTripTime === 'number') {
-                rttMs = Math.round(report.currentRoundTripTime * 1000);
-              }
-            }
-          } else if (report.type === 'local-candidate') {
-            localCandidates.set(report.id, String(report.candidateType ?? ''));
-          } else if (report.type === 'remote-candidate') {
-            remoteCandidates.set(report.id, String(report.candidateType ?? ''));
-          }
-        });
-
-        let routeType: StreamStats['routeType'] = 'unknown';
-        if (selectedPairId) {
-          const pair = stats.get(selectedPairId) as
-            | { localCandidateId?: string; remoteCandidateId?: string }
-            | undefined;
-          const lt = pair?.localCandidateId ? localCandidates.get(pair.localCandidateId) : '';
-          const rt = pair?.remoteCandidateId ? remoteCandidates.get(pair.remoteCandidateId) : '';
-          if (lt === 'relay' || rt === 'relay') routeType = 'relay';
-          else if (lt === 'host' && rt === 'host') routeType = 'lan';
-          else if (lt || rt) routeType = 'p2p';
-        }
-
-        const now = performance.now();
-        let bitrateMbps = 0;
-        if (this.lastStatsTs > 0 && bytesReceived >= this.lastBytes) {
-          const dtSec = (now - this.lastStatsTs) / 1000;
-          if (dtSec > 0) {
-            bitrateMbps = Number((((bytesReceived - this.lastBytes) * 8) / dtSec / 1_000_000).toFixed(1));
-          }
-        }
-        this.lastBytes = bytesReceived;
-        this.lastStatsTs = now;
-
-        this.cb.onStats({ fps, rttMs, bitrateMbps, routeType, width, height });
-      } catch {
-        // ignore stats errors
-      }
-    }, 1000);
-  }
-
-  private sendControl(payload: Record<string, unknown>) {
-    if (this.dc?.readyState === 'open') {
-      try {
-        this.dc.send(JSON.stringify(payload));
-      } catch {
-        // ignore
-      }
-    }
-  }
-
-  sendMouseMove(x: number, y: number) {
-    this.sendControl({ type: 'mouse_move', x, y });
-  }
-
-  sendMouseButton(button: number, pressed: boolean, x?: number, y?: number) {
-    this.sendControl({ type: 'mouse_button', button, pressed, x, y });
-  }
-
-  sendMouseWheel(dx: number, dy: number) {
-    this.sendControl({ type: 'mouse_wheel', dx, dy });
-  }
-
-  sendKey(code: string, pressed: boolean) {
-    this.sendControl({ type: 'key', code, pressed });
-  }
-
-  sendUnicode(text: string) {
-    this.sendControl({ type: 'unicode', text });
-  }
-
-  sendCombo(name: string) {
-    this.sendControl({ type: 'combo', name });
-  }
-
-  setQuality(fps?: number, bitrateMbps?: number) {
-    this.sendControl({ type: 'set_quality', fps, bitrate_mbps: bitrateMbps });
-  }
-
-  requestKeyframe() {
-    this.sendControl({ type: 'request_keyframe' });
-  }
-
-  switchMonitor(index: number) {
-    this.sendControl({ type: 'switch_monitor', index });
-  }
-
-  setResolution(width: number, height: number, refreshRate?: number) {
-    this.sendControl({
-      type: 'set_resolution',
-      width,
-      height,
-      refresh_rate: refreshRate ?? null,
-    });
-  }
-
-  setAudioEnabled(enabled: boolean) {
-    this.sendControl({ type: 'set_audio', enabled });
   }
 
   sendClipboard(text: string) {
-    this.sendControl({ type: 'clipboard_set', text });
+    if (this.closed) return;
+    streamPresenceHub.sendRaw({
+      type: 'ice',
+      sessionId: this.sessionId,
+      candidate: { kind: 'clipboard_set', text },
+    });
   }
 
-  close(notifyPeer = true) {
+  async uploadFile(
+    file: File,
+    onProgress?: (pct: number) => void,
+  ): Promise<{ transferId: string }> {
+    if (this.closed) throw new Error('控制通道已断开');
+    if (file.size > 50 * 1024 * 1024) {
+      throw new Error('单次文件传输上限为 50MB');
+    }
+    const transferId = `ft-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
+    streamPresenceHub.sendRaw({
+      type: 'ice',
+      sessionId: this.sessionId,
+      candidate: { kind: 'file_start', transferId, name: file.name },
+    });
+
+    const buf = new Uint8Array(await file.arrayBuffer());
+    const chunkSize = 48 * 1024;
+    for (let offset = 0; offset < buf.length; offset += chunkSize) {
+      if (this.closed) throw new Error('传输已中断');
+      const slice = buf.subarray(offset, Math.min(offset + chunkSize, buf.length));
+      let binary = '';
+      for (let i = 0; i < slice.length; i++) binary += String.fromCharCode(slice[i]);
+      const b64 = btoa(binary);
+      streamPresenceHub.sendRaw({
+        type: 'ice',
+        sessionId: this.sessionId,
+        candidate: { kind: 'file_chunk', transferId, data: b64 },
+      });
+      onProgress?.(Math.min(99, Math.round(((offset + slice.length) / Math.max(1, buf.length)) * 100)));
+      await new Promise((r) => setTimeout(r, 4));
+    }
+
+    streamPresenceHub.sendRaw({
+      type: 'ice',
+      sessionId: this.sessionId,
+      candidate: { kind: 'file_end', transferId },
+    });
+    onProgress?.(100);
+    return { transferId };
+  }
+
+  close() {
     if (this.closed) return;
     this.closed = true;
-    if (this.connectTimer !== null) {
-      window.clearTimeout(this.connectTimer);
-      this.connectTimer = null;
-    }
-    if (this.statsTimer !== null) {
-      window.clearInterval(this.statsTimer);
-      this.statsTimer = null;
-    }
-    if (notifyPeer) {
-      streamPresenceHub.sendRaw({ type: 'bye', sessionId: this.sessionId });
-    }
-    if (this.unregisterSignal) {
-      this.unregisterSignal();
-      this.unregisterSignal = null;
-    }
-    try {
-      this.dc?.close();
-    } catch {
-      // ignore
-    }
-    try {
-      this.audioDc?.close();
-    } catch {
-      // ignore
-    }
-    try {
-      this.pc?.close();
-    } catch {
-      // ignore
-    }
-    this.dc = null;
-    this.audioDc = null;
-    this.pc = null;
+    streamPresenceHub.sendRaw({ type: 'bye', sessionId: this.sessionId });
+    this.unregister?.();
+    this.unregister = null;
   }
 }

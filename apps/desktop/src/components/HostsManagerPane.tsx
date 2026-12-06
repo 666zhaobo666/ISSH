@@ -20,10 +20,11 @@ import {
   Trash2,
   Upload,
 } from 'lucide-react';
-import type { HostConfig } from '@issh/core';
+import type { HostConfig, StreamDeviceInfo } from '@issh/core';
 import { useDialog } from './DialogProvider';
 import { HostBadgeIcon } from './HostBadges';
 import {
+  deleteStreamDevice,
   getStreamHostInfo,
   streamPresenceHub,
   triggerStreamWOL,
@@ -105,6 +106,7 @@ export function HostsManagerPane({
       return false;
     }
   });
+  const [streamDevices, setStreamDevices] = useState<StreamDeviceInfo[]>([]);
   const [streamPresence, setStreamPresence] = useState<Record<string, boolean>>({});
   const [localDeviceId, setLocalDeviceId] = useState<string>('');
   const [wolMessage, setWolMessage] = useState<string | null>(null);
@@ -146,7 +148,7 @@ export function HostsManagerPane({
     }
   };
 
-  // Subscribe to real-time online/offline status for saved stream hosts
+  // Subscribe to real-time online/offline status & auto-discovered same-account stream devices
   useEffect(() => {
     const streamIds = hosts
       .filter((h) => h.protocol === 'stream')
@@ -155,10 +157,51 @@ export function HostsManagerPane({
     if (streamIds.length > 0) {
       streamPresenceHub.watchDevices(streamIds);
     }
-    return streamPresenceHub.subscribe((_devs, map) => {
+    return streamPresenceHub.subscribe((devs, map) => {
+      setStreamDevices(devs);
       setStreamPresence(map);
     });
   }, [hosts]);
+
+  // Auto-merge same-account registered PCs into the host list under the dedicated "串流" group
+  const mergedHosts = useMemo<HostConfig[]>(() => {
+    const seenStreamIds = new Set<string>();
+    const normalized: HostConfig[] = hosts.map((h) => {
+      if (h.protocol === 'stream') {
+        const devId = h.stream?.deviceId || h.host;
+        if (devId) seenStreamIds.add(devId);
+        if (!h.group?.trim()) {
+          return { ...h, group: '串流' };
+        }
+      }
+      return h;
+    });
+
+    const autoEntries: HostConfig[] = [];
+    for (const dev of streamDevices) {
+      if (!dev.deviceId || seenStreamIds.has(dev.deviceId)) continue;
+      seenStreamIds.add(dev.deviceId);
+      const now = dev.updatedAt || dev.lastSeenAt || Date.now();
+      autoEntries.push({
+        id: `auto-stream-${dev.deviceId}`,
+        name: dev.name || dev.deviceId,
+        protocol: 'stream',
+        host: dev.deviceId,
+        port: 47989,
+        username: dev.gpuName || dev.osType || 'Windows',
+        group: '串流',
+        auth: { type: 'auto' },
+        stream: {
+          deviceId: dev.deviceId,
+          targetFps: dev.refreshRate || 60,
+        },
+        createdAt: now,
+        updatedAt: now,
+      });
+    }
+
+    return [...autoEntries, ...normalized];
+  }, [hosts, streamDevices]);
 
   const [sortBy, setSortBy] = useState<'default' | 'name' | 'group'>('default');
 
@@ -214,27 +257,31 @@ export function HostsManagerPane({
 
   const groups = useMemo(() => {
     const map = new Map<string, number>();
-    for (const h of hosts) {
+    for (const h of mergedHosts) {
       const g = h.group?.trim() || '未分组';
       map.set(g, (map.get(g) ?? 0) + 1);
     }
-    return Array.from(map.entries()).sort((a, b) => a[0].localeCompare(b[0]));
-  }, [hosts]);
+    return Array.from(map.entries()).sort((a, b) => {
+      if (a[0] === '串流') return -1;
+      if (b[0] === '串流') return 1;
+      return a[0].localeCompare(b[0]);
+    });
+  }, [mergedHosts]);
 
   const allTags = useMemo(() => {
     const map = new Map<string, number>();
-    for (const h of hosts) {
+    for (const h of mergedHosts) {
       for (const t of h.tags ?? []) {
         const clean = t.trim();
         if (clean) map.set(clean, (map.get(clean) ?? 0) + 1);
       }
     }
     return Array.from(map.entries()).sort((a, b) => b[1] - a[1]);
-  }, [hosts]);
+  }, [mergedHosts]);
 
   const filtered = useMemo(() => {
     const q = query.trim().toLowerCase();
-    const list = hosts.filter((h) => {
+    const list = mergedHosts.filter((h) => {
       const g = h.group?.trim() || '未分组';
       if (selectedGroup !== '__ALL__' && g !== selectedGroup) return false;
       if (selectedTag && !(h.tags ?? []).includes(selectedTag)) return false;
@@ -256,7 +303,7 @@ export function HostsManagerPane({
       );
     }
     return list;
-  }, [hosts, query, selectedGroup, selectedTag, sortBy]);
+  }, [mergedHosts, query, selectedGroup, selectedTag, sortBy]);
 
   return (
     <div className="flex h-full flex-col bg-[#090d14] p-4 text-xs text-slate-200">
@@ -343,7 +390,7 @@ export function HostsManagerPane({
             >
               <span>全部</span>
               <span className="rounded-full bg-black/25 px-1.5 text-[10px] opacity-80">
-                {hosts.length}
+                {mergedHosts.length}
               </span>
             </button>
             {groups.map(([g, count]) => (
@@ -716,7 +763,11 @@ export function HostsManagerPane({
               {/* Actions */}
               <div className="mt-3 flex items-center justify-between gap-2 border-t border-white/5 pt-2.5">
                 <span className="flex shrink-0 items-center gap-1 whitespace-nowrap text-[10px] text-slate-500">
-                  {h.auth.type === 'password' ? (
+                  {h.protocol === 'stream' ? (
+                    <>
+                      <Server className="h-3 w-3 shrink-0 text-emerald-400" /> 同账号自动同步
+                    </>
+                  ) : h.auth.type === 'password' ? (
                     <>
                       <Lock className="h-3 w-3 shrink-0" /> 密码
                     </>
@@ -732,32 +783,47 @@ export function HostsManagerPane({
                 </span>
 
                 <div className="flex shrink-0 items-center gap-1">
-                  <button
-                    type="button"
-                    onClick={() => onEditHost(h)}
-                    className="rounded p-1 text-slate-400 hover:bg-white/10 hover:text-white"
-                    title="编辑"
-                  >
-                    <Edit2 className="h-3.5 w-3.5" />
-                  </button>
-                  <button
-                    type="button"
-                    onClick={() => onDuplicateHost(h)}
-                    className="rounded p-1 text-slate-400 hover:bg-white/10 hover:text-white"
-                    title="复制配置"
-                  >
-                    <Copy className="h-3.5 w-3.5" />
-                  </button>
+                  {!h.id.startsWith('auto-stream-') && (
+                    <>
+                      <button
+                        type="button"
+                        onClick={() => onEditHost(h)}
+                        className="rounded p-1 text-slate-400 hover:bg-white/10 hover:text-white"
+                        title="编辑"
+                      >
+                        <Edit2 className="h-3.5 w-3.5" />
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => onDuplicateHost(h)}
+                        className="rounded p-1 text-slate-400 hover:bg-white/10 hover:text-white"
+                        title="复制配置"
+                      >
+                        <Copy className="h-3.5 w-3.5" />
+                      </button>
+                    </>
+                  )}
                   <button
                     type="button"
                     onClick={() => {
+                      const isAuto = h.id.startsWith('auto-stream-');
                       void confirm({
-                        title: '删除主机',
-                        message: `确定删除主机「${h.name}」吗？`,
+                        title: isAuto ? '移除云端设备' : '删除主机',
+                        message: isAuto
+                          ? `确定从账号中移除串流设备「${h.name}」吗？（目标电脑再次上线时会自动恢复）`
+                          : `确定删除主机「${h.name}」吗？`,
                         confirmText: '删除',
                         danger: true,
                       }).then((ok) => {
-                        if (ok) onDeleteHost(h.id);
+                        if (!ok) return;
+                        if (isAuto) {
+                          const devId = h.stream?.deviceId || h.host;
+                          void deleteStreamDevice(devId).then(() => {
+                            setStreamDevices((prev) => prev.filter((d) => d.deviceId !== devId));
+                          });
+                        } else {
+                          onDeleteHost(h.id);
+                        }
                       });
                     }}
                     className="rounded p-1 text-slate-400 hover:bg-white/10 hover:text-rose-400"

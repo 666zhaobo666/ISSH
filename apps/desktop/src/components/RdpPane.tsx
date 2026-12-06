@@ -57,6 +57,7 @@ import {
 } from '../utils/rdpGpuRenderer';
 import { RdpAudioPlayer } from '../utils/rdpAudioPlayer';
 import { isTouchDevice } from '../utils/touchEnv';
+import { getLocalDisplayCapabilities, type LocalDisplayCapabilities } from '../transport/streamClient';
 
 interface RdpPaneProps {
   host: HostConfig;
@@ -266,7 +267,14 @@ export function RdpPane({
     }
     return 'auto';
   });
+  const [localDisplayCaps, setLocalDisplayCaps] = useState<LocalDisplayCapabilities | null>(null);
   const [isFullscreen, setIsFullscreen] = useState(false);
+
+  useEffect(() => {
+    void getLocalDisplayCapabilities()
+      .then(setLocalDisplayCaps)
+      .catch(() => {});
+  }, []);
   const [fitMode, setFitMode] = useState<'fit' | 'actual'>('fit');
   const [viewportDims, setViewportDims] = useState<{ width: number; height: number }>({ width: 0, height: 0 });
   const [draggingFiles, setDraggingFiles] = useState(false);
@@ -1459,7 +1467,13 @@ export function RdpPane({
                         ['2560x1440', '2560 × 1440'],
                         ['3840x2160', '3840 × 2160'],
                       ] as Array<[string, string]>
-                    ).map(([val, label]) => {
+                    )
+                      .filter(([val]) => {
+                        if (val === 'auto' || !localDisplayCaps) return true;
+                        const [pw, ph] = val.split('x').map(Number);
+                        return pw <= localDisplayCaps.maxWidth && ph <= localDisplayCaps.maxHeight;
+                      })
+                      .map(([val, label]) => {
                       const selected = activeResPreset === val;
                       return (
                         <button

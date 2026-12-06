@@ -28,6 +28,20 @@ fn read_clipboard_text() -> Result<String, String> {
 }
 
 #[tauri::command]
+fn write_clipboard_text(text: String) -> Result<(), String> {
+    #[cfg(not(mobile))]
+    {
+        let mut cb = arboard::Clipboard::new().map_err(|e| e.to_string())?;
+        return cb.set_text(text).map_err(|e| e.to_string());
+    }
+    #[cfg(mobile)]
+    {
+        let _ = text;
+        Err("mobile uses browser clipboard".to_string())
+    }
+}
+
+#[tauri::command]
 fn read_local_text_file(path: String) -> Result<String, String> {
     let meta = std::fs::metadata(&path).map_err(|e| format!("无法读取文件: {e}"))?;
     if meta.len() > 256 * 1024 {
@@ -316,7 +330,12 @@ pub fn run() {
             stream_host::stream_get_system_infra,
             stream_host::stream_install_service,
             stream_host::stream_uninstall_service,
-            stream_host::stream_install_vdd,
+            stream_host::stream_get_display_capabilities,
+            stream_host::stream_client_ensure_ready,
+            stream_host::stream_client_check_pair,
+            stream_host::stream_client_start_pair,
+            stream_host::stream_client_launch,
+            stream_host::stream_client_stop,
             desktop_shell::app_set_close_to_tray,
             desktop_shell::app_get_autostart,
             desktop_shell::app_set_autostart,
@@ -331,6 +350,7 @@ pub fn run() {
             sftp::sftp_upload_local_file,
             sftp::sftp_open_external_editor,
             read_clipboard_text,
+            write_clipboard_text,
             read_local_text_file,
             read_default_ssh_config,
             open_external_url,

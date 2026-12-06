@@ -1,31 +1,37 @@
-import { useCallback, useEffect, useRef, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
-  Activity,
-  ChevronDown,
-  Clipboard,
-  Hand,
-  Keyboard,
-  Maximize2,
-  Minimize2,
+  Check,
+  ClipboardCopy,
+  Gamepad2,
+  Loader2,
   Monitor,
-  MousePointer2,
+  Play,
   RefreshCw,
-  SlidersHorizontal,
-  Unplug,
+  Square,
+  Upload,
   Volume2,
   VolumeX,
-  Wifi,
   Zap,
 } from 'lucide-react';
 import type { ConnectionStatus, HostConfig } from '@issh/core';
+import { JellySwitch } from './JellyControls';
 import { isTauriRuntime } from '../transport/runtime';
 import {
-  StreamViewerSession,
-  type StreamHostDiag,
-  type StreamStats,
+  checkStreamPair,
+  ensureStreamClientReady,
+  getLocalDisplayCapabilities,
+  launchStreamClient,
+  listenStreamClientStatus,
+  listenStreamPairPin,
+  listenStreamSessionEnded,
+  readLocalClipboardText,
+  startStreamAutoPair,
+  stopStreamClient,
+  StreamControlSession,
+  writeLocalClipboardText,
+  type LocalDisplayCapabilities,
+  type RemoteHostHandshakeMeta,
 } from '../transport/streamClient';
-import { RdpAudioPlayer } from '../utils/rdpAudioPlayer';
-import { isTouchDevice } from '../utils/touchEnv';
 
 interface StreamPaneProps {
   host: HostConfig;
@@ -35,921 +41,650 @@ interface StreamPaneProps {
   onCloseTab?: () => void;
 }
 
-const FPS_OPTIONS = [30, 60, 120, 144, 240] as const;
-const BITRATE_OPTIONS = [8, 15, 30, 50] as const;
+interface StreamPrefs {
+  resolution: string; // 'auto' | '1920x1080' | '2560x1440' | ...
+  fps: number; // 0 = auto (local max)
+  bitrateMbps: number;
+  displayMode: 'borderless' | 'fullscreen' | 'windowed';
+  enableAudio: boolean;
+  muteHostAudio: boolean;
+  enableGamepad: boolean;
+  enableClipboard: boolean;
+}
 
-export function StreamPane({
-  host,
-  active,
-  isMobile = false,
-  onStatusChange,
-  onCloseTab,
-}: StreamPaneProps) {
-  const isTouch = isMobile || isTouchDevice();
-  const containerRef = useRef<HTMLDivElement>(null);
-  const videoRef = useRef<HTMLVideoElement>(null);
-  const sessionRef = useRef<StreamViewerSession | null>(null);
-  const audioPlayerRef = useRef<RdpAudioPlayer | null>(null);
-  const mobileInputRef = useRef<HTMLInputElement>(null);
-  const lastRemoteClipRef = useRef<string>('');
-
-  const [status, setStatus] = useState<ConnectionStatus>('connecting');
-  const [errorMsg, setErrorMsg] = useState<string | null>(null);
-  const [stats, setStats] = useState<StreamStats>({
+function loadStreamPrefs(hostId: string): StreamPrefs {
+  try {
+    const raw = localStorage.getItem(`issh.stream.prefs.${hostId}`);
+    if (raw) {
+      return {
+        resolution: 'auto',
+        fps: 0,
+        bitrateMbps: 40,
+        displayMode: 'borderless',
+        enableAudio: true,
+        muteHostAudio: true,
+        enableGamepad: true,
+        enableClipboard: true,
+        ...(JSON.parse(raw) as Partial<StreamPrefs>),
+      };
+    }
+  } catch {
+    // ignore
+  }
+  return {
+    resolution: 'auto',
     fps: 0,
-    rttMs: 0,
-    bitrateMbps: 0,
-    routeType: 'unknown',
-    width: 0,
-    height: 0,
-  });
+    bitrateMbps: 40,
+    displayMode: 'borderless',
+    enableAudio: true,
+    muteHostAudio: true,
+    enableGamepad: true,
+    enableClipboard: true,
+  };
+}
 
-  const [fitMode, setFitMode] = useState<'fit' | 'actual'>('fit');
-  const [isFullscreen, setIsFullscreen] = useState(false);
-  const [targetFps, setTargetFps] = useState<number>(host.stream?.targetFps ?? 60);
-  const [bitrateMbps, setBitrateMbps] = useState<number>(host.stream?.maxBitrateMbps ?? 15);
-  const [audioEnabled, setAudioEnabled] = useState<boolean>(host.stream?.audio !== false);
-  const [clipboardSync, setClipboardSync] = useState<boolean>(host.stream?.clipboard !== false);
-  const [monitorCount, setMonitorCount] = useState<number>(1);
-  const [activeMonitor, setActiveMonitor] = useState<number>(0);
-  const [hostDiag, setHostDiag] = useState<StreamHostDiag | null>(null);
-  const audioEnabledRef = useRef(audioEnabled);
-  const clipboardSyncRef = useRef(clipboardSync);
-  audioEnabledRef.current = audioEnabled;
-  clipboardSyncRef.current = clipboardSync;
-  const [showQualityMenu, setShowQualityMenu] = useState(false);
-  const [showComboMenu, setShowComboMenu] = useState(false);
-  const [toolbarOpen, setToolbarOpen] = useState(false);
-  const [reconnectSeq, setReconnectSeq] = useState(0);
+function saveStreamPrefs(hostId: string, prefs: StreamPrefs) {
+  try {
+    localStorage.setItem(`issh.stream.prefs.${hostId}`, JSON.stringify(prefs));
+  } catch {
+    // ignore
+  }
+}
 
-  // Android / Touch state
-  const [touchMode, setTouchMode] = useState<'trackpad' | 'direct'>('trackpad');
-  const [mobileBarOpen, setMobileBarOpen] = useState(false);
-  const cursorPosRef = useRef<{ x: number; y: number }>({ x: 0.5, y: 0.5 });
-  const touchStateRef = useRef<{
-    active: boolean;
-    fingers: number;
-    startX: number;
-    startY: number;
-    lastX: number;
-    lastY: number;
-    moved: boolean;
-    startTime: number;
-  }>({
-    active: false,
-    fingers: 0,
-    startX: 0,
-    startY: 0,
-    lastX: 0,
-    lastY: 0,
-    moved: false,
-    startTime: 0,
-  });
+const STANDARD_RES_PRESETS: Array<[number, number]> = [
+  [1280, 720],
+  [1600, 900],
+  [1920, 1080],
+  [2560, 1080],
+  [2560, 1440],
+  [2560, 1600],
+  [3440, 1440],
+  [3840, 2160],
+];
 
-  const useFloatingToolButton = isFullscreen || (host.stream?.hideToolbar ?? true);
-  const showFullToolbar = !useFloatingToolButton || toolbarOpen;
+export function StreamPane({ host, isMobile, onStatusChange }: StreamPaneProps) {
+  const [status, setStatus] = useState<ConnectionStatus>('connecting');
+  const [stageText, setStageText] = useState<string>('正在检测本机显示能力与连接目标设备...');
+  const [errorMsg, setErrorMsg] = useState<string | null>(null);
+  const [streaming, setStreaming] = useState(false);
+  const [caps, setCaps] = useState<LocalDisplayCapabilities | null>(null);
+  const [remoteMeta, setRemoteMeta] = useState<RemoteHostHandshakeMeta | null>(null);
+  const [activeHostIp, setActiveHostIp] = useState<string>('');
+  const [targetAppName, setTargetAppName] = useState<string>('Virtual Display');
+  const [prefs, setPrefs] = useState<StreamPrefs>(() => loadStreamPrefs(host.id));
 
-  const updateStatus = useCallback(
-    (next: ConnectionStatus, err?: string) => {
-      setStatus(next);
-      setErrorMsg(err ?? null);
-      onStatusChange?.(next, err);
+  // File upload state
+  const fileInputRef = useRef<HTMLInputElement | null>(null);
+  const [uploadProgress, setUploadProgress] = useState<number | null>(null);
+  const [transferToast, setTransferToast] = useState<string | null>(null);
+
+  const controlRef = useRef<StreamControlSession | null>(null);
+  const lastClipRef = useRef<string>('');
+  const prefsRef = useRef(prefs);
+  prefsRef.current = prefs;
+  const onStatusChangeRef = useRef(onStatusChange);
+  onStatusChangeRef.current = onStatusChange;
+
+  const updatePrefs = (patch: Partial<StreamPrefs>) => {
+    setPrefs((prev) => {
+      const next = { ...prev, ...patch };
+      saveStreamPrefs(host.id, next);
+      return next;
+    });
+  };
+
+  // Filtered resolution options: never exceed controller's max physical resolution
+  const resolutionOptions = useMemo(() => {
+    const curW = caps?.currentWidth ?? 1920;
+    const curH = caps?.currentHeight ?? 1080;
+    const maxW = caps?.maxWidth ?? curW;
+    const maxH = caps?.maxHeight ?? curH;
+
+    const opts: Array<{ value: string; label: string }> = [
+      { value: 'auto', label: `自适应本机 (${curW} × ${curH})` },
+    ];
+    const seen = new Set<string>();
+    const addRes = (w: number, h: number) => {
+      if (w > maxW || h > maxH) return;
+      const key = `${w}x${h}`;
+      if (seen.has(key)) return;
+      seen.add(key);
+      opts.push({ value: key, label: `${w} × ${h}` });
+    };
+    addRes(maxW, maxH);
+    addRes(curW, curH);
+    for (const [w, h] of STANDARD_RES_PRESETS) {
+      addRes(w, h);
+    }
+    return opts;
+  }, [caps]);
+
+  // Filtered refresh rate options: never exceed controller's max refresh rate (supports 144/165/240/360Hz+)
+  const refreshRateOptions = useMemo(() => {
+    const maxHz = caps?.maxRefreshRate ?? 60;
+    const set = new Set<number>([30, 60, 90, 120, 144, 165, 180, 240, 360, 480]);
+    if (caps) {
+      for (const hz of caps.supportedRefreshRates) {
+        if (hz >= 30 && hz <= maxHz) set.add(hz);
+      }
+      set.add(maxHz);
+    }
+    const filtered = Array.from(set)
+      .filter((hz) => hz <= maxHz)
+      .sort((a, b) => a - b);
+    return [
+      { value: 0, label: `自动（本机最高 ${maxHz}Hz）` },
+      ...filtered.map((hz) => ({ value: hz, label: `${hz} Hz` })),
+    ];
+  }, [caps]);
+
+  const resolveEffectiveDisplay = useCallback(
+    (p: StreamPrefs, c: LocalDisplayCapabilities | null) => {
+      const curW = c?.currentWidth ?? 1920;
+      const curH = c?.currentHeight ?? 1080;
+      const maxW = c?.maxWidth ?? curW;
+      const maxH = c?.maxHeight ?? curH;
+      const maxHz = c?.maxRefreshRate ?? 60;
+
+      let width = curW;
+      let height = curH;
+      if (p.resolution !== 'auto' && p.resolution.includes('x')) {
+        const [w, h] = p.resolution.split('x').map(Number);
+        if (w > 0 && h > 0) {
+          width = Math.min(w, maxW);
+          height = Math.min(h, maxH);
+        }
+      }
+      const fps = p.fps > 0 ? Math.min(p.fps, maxHz) : maxHz;
+      return { width, height, fps };
     },
-    [onStatusChange],
+    [],
   );
 
-  // Connect WebRTC session
-  useEffect(() => {
+  const launchNativeWindow = useCallback(
+    async (hostIp: string, appName: string, c: LocalDisplayCapabilities | null) => {
+      const p = prefsRef.current;
+      const { width, height, fps } = resolveEffectiveDisplay(p, c);
+      setStageText(`正在拉起原生高刷窗口 (${width}×${height} @ ${fps}Hz)...`);
+      await launchStreamClient({
+        hostIp,
+        appName,
+        width,
+        height,
+        fps,
+        bitrateKbps: p.bitrateMbps * 1000,
+        displayMode: p.displayMode,
+        enableAudio: p.enableAudio,
+        muteHostAudio: p.muteHostAudio,
+        enableGamepad: p.enableGamepad,
+      });
+      setStreaming(true);
+      setStatus('connected');
+      setStageText(`原生高刷串流运行中 · ${width}×${height} @ ${fps}Hz`);
+      onStatusChangeRef.current?.('connected');
+    },
+    [resolveEffectiveDisplay],
+  );
+
+  const connectAndLaunch = useCallback(async () => {
     if (!isTauriRuntime()) {
-      updateStatus('error', '串流协议需要在桌面端或安卓客户端中使用');
-      return;
-    }
-    const deviceId = host.stream?.deviceId?.trim() || host.host?.trim();
-    if (!deviceId) {
-      updateStatus('error', '未配置目标串流设备 ID');
+      setStatus('error');
+      setErrorMsg('高刷串流请在 ISSH 桌面客户端中使用');
+      onStatusChangeRef.current?.('error', '仅桌面端支持');
       return;
     }
 
-    let cancelled = false;
-    updateStatus('connecting');
-    const audioPlayer = new RdpAudioPlayer();
-    audioPlayerRef.current = audioPlayer;
+    if (isMobile) {
+      setStatus('disconnected');
+      setStageText('移动端请使用 ISSH 伴生高刷串流客户端连接局域网主机');
+      return;
+    }
 
-    const session = new StreamViewerSession(
-      {
-        deviceId,
-        accessCode: host.stream?.accessCode,
-        targetFps,
-        maxBitrateMbps: bitrateMbps,
-        codec: host.stream?.codec ?? 'h264',
-      },
-      {
-        onStream: (stream) => {
-          if (cancelled) return;
-          if (videoRef.current) {
-            videoRef.current.srcObject = stream;
-            void videoRef.current.play().catch(() => {});
-          }
-        },
-        onStateChange: (st, err) => {
-          if (cancelled) return;
-          updateStatus(st, err);
-        },
-        onStats: (nextStats) => {
-          if (!cancelled) setStats(nextStats);
-        },
-        onAudioChunk: (chunk) => {
-          if (!cancelled && audioEnabledRef.current) {
-            audioPlayer.feedBinaryChunk(chunk);
-          }
-        },
-        onHostMeta: (meta) => {
-          if (!cancelled && meta.monitorCount > 0) {
-            setMonitorCount(meta.monitorCount);
-          }
-        },
-        onHostDiag: (diag) => {
-          if (!cancelled) setHostDiag(diag);
-        },
-        onClipboardUpdate: (text) => {
-          if (cancelled || !clipboardSyncRef.current || !text) return;
-          lastRemoteClipRef.current = text;
-          void navigator.clipboard?.writeText(text).catch(() => {});
-        },
-      },
-    );
-    sessionRef.current = session;
+    controlRef.current?.close();
+    controlRef.current = null;
+    setStatus('connecting');
+    setErrorMsg(null);
+    setStreaming(false);
+    onStatusChangeRef.current?.('connecting');
 
-    session.connect().catch((err) => {
-      if (!cancelled) {
-        updateStatus('error', err instanceof Error ? err.message : String(err));
+    let unlistenStatus: (() => void) | null = null;
+    let unlistenPin: (() => void) | null = null;
+
+    try {
+      setStageText('正在检测本机显示器分辨率与最高刷新率...');
+      const localCaps = await getLocalDisplayCapabilities();
+      setCaps(localCaps);
+
+      const deviceId = host.stream?.deviceId || host.host;
+      if (!deviceId) throw new Error('缺少目标设备 ID');
+
+      setStageText('正在连接目标主机控制通道...');
+      const ctrl = new StreamControlSession(deviceId, host.stream?.accessCode, {
+        onClipboardFromHost: (text) => {
+          if (!prefsRef.current.enableClipboard) return;
+          if (text && text !== lastClipRef.current) {
+            lastClipRef.current = text;
+            void writeLocalClipboardText(text);
+          }
+        },
+        onFileResult: (_tid, ok, pathOrErr) => {
+          setUploadProgress(null);
+          setTransferToast(
+            ok ? `文件已发送至远程电脑：${pathOrErr}` : `文件发送失败：${pathOrErr}`,
+          );
+          window.setTimeout(() => setTransferToast(null), 5000);
+        },
+        onHostDisconnected: () => {
+          setTransferToast('目标主机控制通道已断开');
+        },
+      });
+      controlRef.current = ctrl;
+
+      const meta = await ctrl.connect();
+      setRemoteMeta(meta);
+
+      if (!meta.serviceInstalled || !meta.serviceRunning) {
+        throw new Error(
+          '目标电脑尚未安装或启动高刷串流被控服务，请在目标电脑打开 ISSH「设置 → 系统与串流」点击「一键安装被控服务」',
+        );
       }
+
+      const targetIp = meta.localIps?.[0];
+      if (!targetIp) {
+        throw new Error('未获取到目标电脑的局域网 IP 地址，请确认两台电脑处于同一局域网或虚拟局域网');
+      }
+      setActiveHostIp(targetIp);
+
+      unlistenStatus = await listenStreamClientStatus((msg) => setStageText(msg));
+      setStageText('正在准备高刷串流引擎...');
+      await ensureStreamClientReady();
+
+      setStageText(`正在检测与 ${targetIp} 的安全配对状态...`);
+      let pairCheck = await checkStreamPair(targetIp);
+      if (!pairCheck.paired) {
+        setStageText('首次连接，正在进行同账号免密自动安全配对...');
+        let pairErr: string | null = null;
+        const origPairCb = ctrl;
+        void origPairCb;
+        unlistenPin = await listenStreamPairPin(({ pin }) => {
+          setStageText('正在自动完成双向安全授权...');
+          ctrl.sendPairPin(pin, 'ISSH-Desktop');
+        });
+        try {
+          await startStreamAutoPair(targetIp);
+        } catch (err) {
+          pairErr = err instanceof Error ? err.message : String(err);
+        }
+        unlistenPin?.();
+        unlistenPin = null;
+
+        pairCheck = await checkStreamPair(targetIp);
+        if (!pairCheck.paired) {
+          throw new Error(
+            pairErr
+              ? `自动安全配对失败：${pairErr}`
+              : '自动安全配对未完成，请确认目标电脑被控服务运行正常且防火墙放行局域网端口',
+          );
+        }
+      }
+
+      // Prefer Apollo's built-in "Virtual Display" (auto-matches client resolution & Hz!), fallback to "Desktop"
+      const preferredApp =
+        pairCheck.apps.find((a) => /virtual\s*display/i.test(a)) ??
+        pairCheck.apps.find((a) => /^desktop$/i.test(a)) ??
+        pairCheck.apps[0] ??
+        'Desktop';
+      setTargetAppName(preferredApp);
+
+      await launchNativeWindow(targetIp, preferredApp, localCaps);
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      setStatus('error');
+      setErrorMsg(msg);
+      setStreaming(false);
+      onStatusChangeRef.current?.('error', msg);
+    } finally {
+      unlistenStatus?.();
+      unlistenPin?.();
+    }
+  }, [host.host, host.stream?.accessCode, host.stream?.deviceId, isMobile, launchNativeWindow]);
+
+  // Initial connect & listen for native window exit
+  useEffect(() => {
+    void connectAndLaunch();
+    let unlistenEnd: (() => void) | null = null;
+    void listenStreamSessionEnded(() => {
+      setStreaming(false);
+      setStatus('disconnected');
+      setStageText('原生高刷串流窗口已关闭，可随时点击下方按钮重新拉起');
+      onStatusChangeRef.current?.('disconnected');
+    }).then((fn) => {
+      unlistenEnd = fn;
     });
 
     return () => {
-      cancelled = true;
-      session.close(true);
-      sessionRef.current = null;
-      audioPlayer.dispose();
-      audioPlayerRef.current = null;
-      if (videoRef.current) {
-        videoRef.current.srcObject = null;
-      }
+      unlistenEnd?.();
+      controlRef.current?.close();
+      controlRef.current = null;
+      void stopStreamClient();
     };
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [host.id, host.stream?.deviceId, host.stream?.accessCode, reconnectSeq]);
+  }, [connectAndLaunch]);
 
-  // Fullscreen listener
+  // Bidirectional clipboard sync while streaming is active
   useEffect(() => {
-    const onFsChange = () => setIsFullscreen(Boolean(document.fullscreenElement));
-    document.addEventListener('fullscreenchange', onFsChange);
-    return () => document.removeEventListener('fullscreenchange', onFsChange);
-  }, []);
-
-  // Compute normalized (0..1) coordinates inside the actual video content box (letterbox aware)
-  const getNormalizedCoords = useCallback((clientX: number, clientY: number): { x: number; y: number } | null => {
-    const video = videoRef.current;
-    if (!video) return null;
-    const rect = video.getBoundingClientRect();
-    if (rect.width <= 0 || rect.height <= 0) return null;
-
-    const vw = video.videoWidth || stats.width || 1920;
-    const vh = video.videoHeight || stats.height || 1080;
-    let contentLeft = rect.left;
-    let contentTop = rect.top;
-    let contentWidth = rect.width;
-    let contentHeight = rect.height;
-
-    if (fitMode === 'fit') {
-      const videoAspect = vw / vh;
-      const boxAspect = rect.width / rect.height;
-      if (boxAspect > videoAspect) {
-        contentWidth = rect.height * videoAspect;
-        contentLeft = rect.left + (rect.width - contentWidth) / 2;
-      } else {
-        contentHeight = rect.width / videoAspect;
-        contentTop = rect.top + (rect.height - contentHeight) / 2;
+    if (!streaming || !prefs.enableClipboard) return;
+    let cancelled = false;
+    const timer = window.setInterval(async () => {
+      if (cancelled || !controlRef.current) return;
+      const txt = await readLocalClipboardText();
+      if (txt && txt !== lastClipRef.current) {
+        lastClipRef.current = txt;
+        controlRef.current.sendClipboard(txt);
       }
-    }
-
-    const x = Math.max(0, Math.min(1, (clientX - contentLeft) / contentWidth));
-    const y = Math.max(0, Math.min(1, (clientY - contentTop) / contentHeight));
-    return { x, y };
-  }, [fitMode, stats.width, stats.height]);
-
-  // PC Keyboard capture when active & connected
-  useEffect(() => {
-    if (!active || status !== 'connected' || isTouch) return;
-    const onKeyDown = (e: KeyboardEvent) => {
-      const target = e.target as HTMLElement | null;
-      if (target && (target.tagName === 'INPUT' || target.tagName === 'TEXTAREA')) return;
-      audioPlayerRef.current?.resume();
-      // Sync local clipboard to remote host just before Ctrl+V
-      if ((e.ctrlKey || e.metaKey) && e.code === 'KeyV' && clipboardSyncRef.current) {
-        void navigator.clipboard
-          ?.readText()
-          .then((txt) => {
-            if (txt && txt !== lastRemoteClipRef.current) {
-              lastRemoteClipRef.current = txt;
-              sessionRef.current?.sendClipboard(txt);
-            }
-          })
-          .catch(() => {});
-      }
-      e.preventDefault();
-      sessionRef.current?.sendKey(e.code, true);
-    };
-    const onKeyUp = (e: KeyboardEvent) => {
-      const target = e.target as HTMLElement | null;
-      if (target && (target.tagName === 'INPUT' || target.tagName === 'TEXTAREA')) return;
-      e.preventDefault();
-      sessionRef.current?.sendKey(e.code, false);
-    };
-    window.addEventListener('keydown', onKeyDown);
-    window.addEventListener('keyup', onKeyUp);
+    }, 700);
     return () => {
-      window.removeEventListener('keydown', onKeyDown);
-      window.removeEventListener('keyup', onKeyUp);
+      cancelled = true;
+      window.clearInterval(timer);
     };
-  }, [active, status, isTouch]);
+  }, [streaming, prefs.enableClipboard]);
 
-  // PC Mouse handlers
-  const lastMoveSentRef = useRef(0);
-  const handleMouseMove = (e: React.MouseEvent) => {
-    if (status !== 'connected' || isTouch) return;
-    const now = performance.now();
-    if (now - lastMoveSentRef.current < 4) return; // ~250Hz low-latency polling
-    lastMoveSentRef.current = now;
-    const pt = getNormalizedCoords(e.clientX, e.clientY);
-    if (pt) {
-      cursorPosRef.current = pt;
-      sessionRef.current?.sendMouseMove(pt.x, pt.y);
-    }
+  const handleDisconnect = async () => {
+    await stopStreamClient();
+    setStreaming(false);
+    setStatus('disconnected');
+    setStageText('已断开串流会话');
+    onStatusChangeRef.current?.('disconnected');
   };
 
-  const handleMouseDown = (e: React.MouseEvent) => {
-    if (status !== 'connected' || isTouch) return;
-    e.preventDefault();
-    audioPlayerRef.current?.resume();
-    setShowQualityMenu(false);
-    setShowComboMenu(false);
-    if (useFloatingToolButton && toolbarOpen) setToolbarOpen(false);
-    const pt = getNormalizedCoords(e.clientX, e.clientY);
-    if (pt) {
-      cursorPosRef.current = pt;
-      sessionRef.current?.sendMouseButton(e.button, true, pt.x, pt.y);
-    }
-  };
-
-  const handleMouseUp = (e: React.MouseEvent) => {
-    if (status !== 'connected' || isTouch) return;
-    e.preventDefault();
-    const pt = getNormalizedCoords(e.clientX, e.clientY);
-    if (pt) {
-      sessionRef.current?.sendMouseButton(e.button, false, pt.x, pt.y);
-    }
-  };
-
-  const handleWheel = (e: React.WheelEvent) => {
-    if (status !== 'connected') return;
-    e.preventDefault();
-    const dy = Math.round(-e.deltaY * 1.2);
-    const dx = Math.round(e.deltaX * 1.2);
-    sessionRef.current?.sendMouseWheel(dx, dy);
-  };
-
-  // Android / Touch handlers
-  const handleTouchStart = (e: React.TouchEvent) => {
-    if (status !== 'connected') return;
-    audioPlayerRef.current?.resume();
-    const t0 = e.touches[0];
-    if (!t0) return;
-    touchStateRef.current = {
-      active: true,
-      fingers: e.touches.length,
-      startX: t0.clientX,
-      startY: t0.clientY,
-      lastX: t0.clientX,
-      lastY: t0.clientY,
-      moved: false,
-      startTime: Date.now(),
-    };
-  };
-
-  const handleTouchMove = (e: React.TouchEvent) => {
-    if (status !== 'connected' || !touchStateRef.current.active) return;
-    const t0 = e.touches[0];
-    if (!t0) return;
-    const dx = t0.clientX - touchStateRef.current.lastX;
-    const dy = t0.clientY - touchStateRef.current.lastY;
-    if (
-      Math.abs(t0.clientX - touchStateRef.current.startX) > 6 ||
-      Math.abs(t0.clientY - touchStateRef.current.startY) > 6
-    ) {
-      touchStateRef.current.moved = true;
-    }
-    touchStateRef.current.lastX = t0.clientX;
-    touchStateRef.current.lastY = t0.clientY;
-
-    if (e.touches.length === 2) {
-      // 2-finger scroll
-      sessionRef.current?.sendMouseWheel(0, Math.round(dy * 3));
+  const handleApplyAndRelaunch = async () => {
+    if (!activeHostIp) {
+      await connectAndLaunch();
       return;
     }
+    try {
+      setErrorMsg(null);
+      await launchNativeWindow(activeHostIp, targetAppName, caps);
+    } catch (err) {
+      setErrorMsg(err instanceof Error ? err.message : String(err));
+    }
+  };
 
-    if (touchMode === 'trackpad') {
-      const rect = containerRef.current?.getBoundingClientRect();
-      const w = rect?.width || 800;
-      const h = rect?.height || 450;
-      const nextX = Math.max(0, Math.min(1, cursorPosRef.current.x + (dx / w) * 1.35));
-      const nextY = Math.max(0, Math.min(1, cursorPosRef.current.y + (dy / h) * 1.35));
-      cursorPosRef.current = { x: nextX, y: nextY };
-      sessionRef.current?.sendMouseMove(nextX, nextY);
-    } else {
-      const pt = getNormalizedCoords(t0.clientX, t0.clientY);
-      if (pt) {
-        cursorPosRef.current = pt;
-        sessionRef.current?.sendMouseMove(pt.x, pt.y);
+  const handleFileSelected = async (e: React.ChangeEvent<HTMLInputElement>) => {
+    const files = Array.from(e.target.files ?? []);
+    e.target.value = '';
+    if (files.length === 0 || !controlRef.current) return;
+    for (const f of files) {
+      try {
+        setUploadProgress(1);
+        await controlRef.current.uploadFile(f, (pct) => setUploadProgress(pct));
+      } catch (err) {
+        setUploadProgress(null);
+        setTransferToast(err instanceof Error ? err.message : String(err));
+        window.setTimeout(() => setTransferToast(null), 4000);
       }
     }
   };
 
-  const handleTouchEnd = (e: React.TouchEvent) => {
-    if (status !== 'connected' || !touchStateRef.current.active) return;
-    const st = touchStateRef.current;
-    if (e.touches.length === 0) {
-      st.active = false;
-      const elapsed = Date.now() - st.startTime;
-      if (!st.moved && elapsed < 320) {
-        if (st.fingers >= 2) {
-          // 2-finger tap = right click
-          const { x, y } = cursorPosRef.current;
-          sessionRef.current?.sendMouseButton(2, true, x, y);
-          sessionRef.current?.sendMouseButton(2, false, x, y);
-        } else {
-          // 1-finger tap = left click
-          const pt =
-            touchMode === 'direct'
-              ? getNormalizedCoords(st.startX, st.startY) ?? cursorPosRef.current
-              : cursorPosRef.current;
-          cursorPosRef.current = pt;
-          sessionRef.current?.sendMouseButton(0, true, pt.x, pt.y);
-          sessionRef.current?.sendMouseButton(0, false, pt.x, pt.y);
-        }
-      }
-    }
-  };
-
-  const applyQuality = (fps: number, br: number) => {
-    setTargetFps(fps);
-    setBitrateMbps(br);
-    sessionRef.current?.setQuality(fps, br);
-  };
-
-  const toggleFullscreen = () => {
-    if (!containerRef.current) return;
-    if (document.fullscreenElement) {
-      void document.exitFullscreen();
-    } else {
-      void containerRef.current.requestFullscreen();
-    }
-  };
-
-  const routeBadge =
-    stats.routeType === 'lan'
-      ? { text: 'LAN 直连', cls: 'text-emerald-400 bg-emerald-500/15 border-emerald-500/30' }
-      : stats.routeType === 'p2p'
-        ? { text: 'P2P 打洞', cls: 'text-sky-400 bg-sky-500/15 border-sky-500/30' }
-        : stats.routeType === 'relay'
-          ? { text: '中继', cls: 'text-amber-400 bg-amber-500/15 border-amber-500/30' }
-          : { text: 'WebRTC', cls: 'text-slate-300 bg-white/10 border-white/15' };
+  const selectCls =
+    'rounded-lg border border-white/10 bg-[#0d131f] px-2.5 py-1.5 text-xs text-slate-200 outline-none focus:border-emerald-500/60';
 
   return (
-    <div
-      ref={containerRef}
-      className="relative flex h-full w-full flex-col overflow-hidden bg-black select-none"
-      onContextMenu={(e) => e.preventDefault()}
-    >
-      {/* Compact floating tool button in fullscreen / pure mode (never blocks top desktop UI) */}
-      {!isTouch && useFloatingToolButton && !toolbarOpen && (
-        <button
-          type="button"
-          onClick={() => setToolbarOpen(true)}
-          className="absolute right-3 top-2.5 z-30 flex items-center gap-1.5 rounded-full border border-white/15 bg-[#0d1117]/75 px-2.5 py-1 text-[11px] text-slate-200 opacity-50 shadow-lg backdrop-blur-md transition hover:opacity-100"
-          title="展开串流工具栏"
-        >
-          <SlidersHorizontal className="h-3 w-3 text-emerald-400" />
-          <span>工具</span>
-          {status === 'connected' && stats.fps > 0 && (
-            <span className="text-[10px] text-slate-400">
-              {stats.fps}fps · {stats.rttMs}ms
-            </span>
-          )}
-        </button>
-      )}
+    <div className="flex h-full flex-col overflow-y-auto bg-[#080c13] p-6 text-slate-200">
+      <div className="mx-auto flex w-full max-w-2xl flex-col gap-5">
+        {/* Header Status Card */}
+        <div className="rounded-2xl border border-white/10 bg-[#0e1420] p-5 shadow-xl">
+          <div className="flex items-start justify-between gap-4">
+            <div className="flex items-center gap-3">
+              <div
+                className={`flex h-11 w-11 items-center justify-center rounded-xl ${
+                  streaming
+                    ? 'bg-emerald-500/20 text-emerald-400 ring-1 ring-emerald-500/40'
+                    : status === 'error'
+                      ? 'bg-rose-500/15 text-rose-400 ring-1 ring-rose-500/30'
+                      : 'bg-sky-500/15 text-sky-400 ring-1 ring-sky-500/30'
+                }`}
+              >
+                {status === 'connecting' ? (
+                  <Loader2 className="h-5 w-5 animate-spin" />
+                ) : (
+                  <Zap className="h-5 w-5" />
+                )}
+              </div>
+              <div>
+                <div className="flex items-center gap-2">
+                  <h2 className="text-base font-semibold text-white">{host.name}</h2>
+                  <span className="rounded-full bg-emerald-500/15 px-2 py-0.5 text-[10px] font-medium text-emerald-300 ring-1 ring-emerald-500/30">
+                    ISSH 极速高刷串流
+                  </span>
+                </div>
+                <p className="mt-0.5 text-xs text-slate-400">{stageText}</p>
+                {activeHostIp && (
+                  <p className="mt-1 font-mono text-[11px] text-slate-500">
+                    局域网直连 {activeHostIp}
+                    {caps ? ` · 本机显示上限 ${caps.maxWidth}×${caps.maxHeight} @ ${caps.maxRefreshRate}Hz` : ''}
+                  </p>
+                )}
+              </div>
+            </div>
 
-      {/* Control bar (expanded on click when in fullscreen/pure mode, or pinned when toolbar visible) */}
-      {!isTouch && showFullToolbar && (
-        <div
-          className="absolute top-0 left-0 right-0 z-30 flex h-9 items-center justify-between border-b border-white/10 bg-[#0d1117]/92 px-3 text-xs text-slate-200 backdrop-blur-md"
-        >
-          <div className="flex items-center gap-2.5 min-w-0">
-            <span
-              className={`h-2 w-2 shrink-0 rounded-full ${
-                status === 'connected'
-                  ? 'bg-emerald-400'
-                  : status === 'connecting'
-                    ? 'animate-pulse bg-amber-400'
-                    : 'bg-rose-400'
-              }`}
-            />
-            <span className="truncate font-medium text-white">{host.name}</span>
-            {status === 'connected' && (
-              <>
-                <span className={`rounded border px-1.5 py-0.5 text-[10px] font-medium ${routeBadge.cls}`}>
-                  {routeBadge.text}
-                </span>
-                <span className="text-[11px] text-slate-400">
-                  {stats.width > 0 ? `${stats.width}×${stats.height}` : ''} · {stats.fps} FPS · {stats.rttMs} ms ·{' '}
-                  {stats.bitrateMbps} Mbps
-                </span>
-              </>
+            <div className="flex shrink-0 items-center gap-2">
+              {streaming ? (
+                <button
+                  type="button"
+                  onClick={() => void handleDisconnect()}
+                  className="inline-flex items-center gap-1.5 rounded-lg border border-rose-500/40 bg-rose-500/15 px-3 py-1.5 text-xs font-medium text-rose-300 transition hover:bg-rose-500 hover:text-white"
+                >
+                  <Square className="h-3.5 w-3.5" />
+                  断开串流
+                </button>
+              ) : (
+                <button
+                  type="button"
+                  disabled={status === 'connecting'}
+                  onClick={() => void connectAndLaunch()}
+                  className="inline-flex items-center gap-1.5 rounded-lg bg-emerald-500 px-3.5 py-1.5 text-xs font-medium text-white transition hover:bg-emerald-400 disabled:opacity-50"
+                >
+                  <Play className="h-3.5 w-3.5" />
+                  {status === 'connecting' ? '连接中…' : '启动高刷串流'}
+                </button>
+              )}
+            </div>
+          </div>
+
+          {errorMsg && (
+            <div className="mt-4 rounded-xl border border-rose-500/30 bg-rose-500/10 px-3.5 py-2.5 text-xs text-rose-300">
+              {errorMsg}
+            </div>
+          )}
+
+          {streaming && (
+            <div className="mt-4 flex flex-wrap items-center justify-between gap-2 rounded-xl border border-emerald-500/20 bg-emerald-500/5 px-3.5 py-2.5 text-[11px] text-emerald-300">
+              <span>
+                原生无边框高刷窗口已独立运行（按 <kbd className="rounded bg-black/40 px-1.5 py-0.5 font-mono">Ctrl+Alt+Shift+Q</kbd> 可随时退出返回 ISSH）
+              </span>
+              <button
+                type="button"
+                onClick={() => void handleApplyAndRelaunch()}
+                className="inline-flex items-center gap-1 rounded-md bg-emerald-500/20 px-2 py-1 text-[11px] text-emerald-200 hover:bg-emerald-500/30"
+              >
+                <RefreshCw className="h-3 w-3" />
+                应用参数并重连
+              </button>
+            </div>
+          )}
+        </div>
+
+        {/* Display & Quality Settings */}
+        <div className="rounded-2xl border border-white/10 bg-[#0e1420] p-5">
+          <div className="mb-4 flex items-center justify-between">
+            <div className="flex items-center gap-2 text-xs font-semibold text-white">
+              <Monitor className="h-4 w-4 text-emerald-400" />
+              <span>显示与性能参数</span>
+            </div>
+            {remoteMeta && (
+              <span className="text-[11px] text-slate-500">
+                已启用自适应虚拟屏 · 自动匹配以下分辨率与刷新率
+              </span>
             )}
           </div>
 
-          <div className="flex items-center gap-1.5">
-            {/* Shortcut combos */}
-            <div className="relative">
-              <button
-                type="button"
-                onClick={() => {
-                  setShowComboMenu((v) => !v);
-                  setShowQualityMenu(false);
-                }}
-                className="flex items-center gap-1 rounded px-2 py-1 text-slate-200 hover:bg-white/10"
+          <div className="grid grid-cols-1 gap-3.5 sm:grid-cols-2">
+            <div>
+              <label className="mb-1.5 block text-[11px] text-slate-400">显示分辨率</label>
+              <select
+                value={prefs.resolution}
+                onChange={(e) => updatePrefs({ resolution: e.target.value })}
+                className={`w-full ${selectCls}`}
               >
-                <span>快捷键</span>
-                <ChevronDown className="h-3 w-3 opacity-70" />
-              </button>
-              {showComboMenu && (
-                <div className="absolute right-0 top-8 z-40 w-36 rounded-lg border border-white/15 bg-[#161b22] p-1 shadow-xl">
-                  {[
-                    { id: 'ctrl_alt_del', label: '任务管理器' },
-                    { id: 'win', label: 'Win 开始菜单' },
-                    { id: 'alt_tab', label: 'Alt + Tab' },
-                    { id: 'win_d', label: '显示桌面 (Win+D)' },
-                    { id: 'win_l', label: '锁定电脑 (Win+L)' },
-                  ].map((item) => (
-                    <button
-                      key={item.id}
-                      type="button"
-                      onClick={() => {
-                        sessionRef.current?.sendCombo(item.id);
-                        setShowComboMenu(false);
-                      }}
-                      className="block w-full rounded px-2.5 py-1.5 text-left text-xs text-slate-200 hover:bg-white/10"
-                    >
-                      {item.label}
-                    </button>
-                  ))}
-                </div>
-              )}
+                {resolutionOptions.map((o) => (
+                  <option key={o.value} value={o.value}>
+                    {o.label}
+                  </option>
+                ))}
+              </select>
             </div>
 
-            {/* Fit / 100% */}
-            <div className="flex items-center rounded bg-white/5 p-0.5">
-              <button
-                type="button"
-                onClick={() => setFitMode('fit')}
-                className={`rounded px-2 py-0.5 text-[11px] ${
-                  fitMode === 'fit' ? 'bg-white/20 text-white' : 'text-slate-400 hover:text-white'
-                }`}
+            <div>
+              <label className="mb-1.5 block text-[11px] text-slate-400">目标刷新率</label>
+              <select
+                value={prefs.fps}
+                onChange={(e) => updatePrefs({ fps: Number(e.target.value) })}
+                className={`w-full ${selectCls}`}
               >
-                适应
-              </button>
-              <button
-                type="button"
-                onClick={() => setFitMode('actual')}
-                className={`rounded px-2 py-0.5 text-[11px] ${
-                  fitMode === 'actual' ? 'bg-white/20 text-white' : 'text-slate-400 hover:text-white'
-                }`}
-              >
-                100%
-              </button>
+                {refreshRateOptions.map((o) => (
+                  <option key={o.value} value={o.value}>
+                    {o.label}
+                  </option>
+                ))}
+              </select>
             </div>
 
-            {/* Quality & FPS */}
-            <div className="relative">
-              <button
-                type="button"
-                onClick={() => {
-                  setShowQualityMenu((v) => !v);
-                  setShowComboMenu(false);
-                }}
-                className="flex items-center gap-1 rounded px-2 py-1 text-slate-200 hover:bg-white/10"
+            <div>
+              <label className="mb-1.5 block text-[11px] text-slate-400">窗口模式</label>
+              <select
+                value={prefs.displayMode}
+                onChange={(e) =>
+                  updatePrefs({
+                    displayMode: e.target.value as 'borderless' | 'fullscreen' | 'windowed',
+                  })
+                }
+                className={`w-full ${selectCls}`}
               >
-                <SlidersHorizontal className="h-3.5 w-3.5" />
-                <span>{targetFps}Hz</span>
-              </button>
-              {showQualityMenu && (
-                <div className="absolute right-0 top-8 z-40 w-56 rounded-lg border border-white/15 bg-[#161b22] p-3 shadow-xl space-y-3">
-                  <div>
-                    <div className="mb-1.5 text-[11px] text-slate-400">目标帧率</div>
-                    <div className="grid grid-cols-5 gap-1">
-                      {FPS_OPTIONS.map((f) => (
-                        <button
-                          key={f}
-                          type="button"
-                          onClick={() => applyQuality(f, bitrateMbps)}
-                          className={`rounded py-1 text-[11px] ${
-                            targetFps === f
-                              ? 'bg-emerald-500 text-slate-950 font-semibold'
-                              : 'bg-white/5 text-slate-300 hover:bg-white/15'
-                          }`}
-                        >
-                          {f}
-                        </button>
-                      ))}
-                    </div>
-                  </div>
-                  <div>
-                    <div className="mb-1.5 text-[11px] text-slate-400">码率上限 (Mbps)</div>
-                    <div className="grid grid-cols-4 gap-1">
-                      {BITRATE_OPTIONS.map((b) => (
-                        <button
-                          key={b}
-                          type="button"
-                          onClick={() => applyQuality(targetFps, b)}
-                          className={`rounded py-1 text-[11px] ${
-                            bitrateMbps === b
-                              ? 'bg-emerald-500 text-slate-950 font-semibold'
-                              : 'bg-white/5 text-slate-300 hover:bg-white/15'
-                          }`}
-                        >
-                          {b}M
-                        </button>
-                      ))}
-                    </div>
-                  </div>
-                  <div>
-                    <div className="mb-1.5 text-[11px] text-slate-400">
-                      远程分辨率（2K/4K 需目标屏或虚拟显示器支持）
-                    </div>
-                    <div className="grid grid-cols-2 gap-1">
-                      {[
-                        {
-                          label: '跟随本机屏',
-                          w: Math.round(window.screen.width * (window.devicePixelRatio || 1)),
-                          h: Math.round(window.screen.height * (window.devicePixelRatio || 1)),
-                        },
-                        { label: '1920×1080', w: 1920, h: 1080 },
-                        { label: '2560×1440 (2K)', w: 2560, h: 1440 },
-                        { label: '3840×2160 (4K)', w: 3840, h: 2160 },
-                      ].map((res) => (
-                        <button
-                          key={res.label}
-                          type="button"
-                          onClick={() => {
-                            sessionRef.current?.setResolution(res.w, res.h, targetFps);
-                            setShowQualityMenu(false);
-                          }}
-                          className="rounded bg-white/5 px-2 py-1 text-[11px] text-slate-200 hover:bg-white/15"
-                        >
-                          {res.label}
-                        </button>
-                      ))}
-                    </div>
-                  </div>
-                </div>
-              )}
+                <option value="borderless">无边框全屏（推荐）</option>
+                <option value="fullscreen">独占全屏</option>
+                <option value="windowed">独立窗口</option>
+              </select>
             </div>
 
-            <button
-              type="button"
-              onClick={() => {
-                const next = !audioEnabled;
-                setAudioEnabled(next);
-                if (next) audioPlayerRef.current?.resume();
-                sessionRef.current?.setAudioEnabled(next);
-              }}
-              className={`rounded p-1 hover:bg-white/10 ${
-                audioEnabled ? 'text-emerald-400' : 'text-slate-500'
-              }`}
-              title={audioEnabled ? '远程音频已开启（点击静音）' : '远程音频已静音（点击开启）'}
-            >
-              {audioEnabled ? <Volume2 className="h-3.5 w-3.5" /> : <VolumeX className="h-3.5 w-3.5" />}
-            </button>
-
-            {monitorCount > 1 && (
-              <button
-                type="button"
-                onClick={() => {
-                  const next = (activeMonitor + 1) % monitorCount;
-                  setActiveMonitor(next);
-                  sessionRef.current?.switchMonitor(next);
-                }}
-                className="flex items-center gap-1 rounded px-2 py-1 text-slate-200 hover:bg-white/10"
-                title="切换远程显示器"
+            <div>
+              <label className="mb-1.5 block text-[11px] text-slate-400">视频码率上限</label>
+              <select
+                value={prefs.bitrateMbps}
+                onChange={(e) => updatePrefs({ bitrateMbps: Number(e.target.value) })}
+                className={`w-full ${selectCls}`}
               >
-                <Monitor className="h-3.5 w-3.5" />
-                <span>屏 {activeMonitor + 1}/{monitorCount}</span>
-              </button>
-            )}
-
-            <button
-              type="button"
-              onClick={() => setClipboardSync((v) => !v)}
-              className={`rounded p-1 hover:bg-white/10 ${
-                clipboardSync ? 'text-sky-400' : 'text-slate-500'
-              }`}
-              title={clipboardSync ? '双向剪贴板同步：开' : '双向剪贴板同步：关'}
-            >
-              <Clipboard className="h-3.5 w-3.5" />
-            </button>
-
-            <button
-              type="button"
-              onClick={() => sessionRef.current?.requestKeyframe()}
-              className="rounded p-1 text-slate-300 hover:bg-white/10 hover:text-amber-300"
-              title="强制刷新关键帧 (IDR)"
-            >
-              <Zap className="h-3.5 w-3.5" />
-            </button>
-
-            <button
-              type="button"
-              onClick={toggleFullscreen}
-              className="rounded p-1 text-slate-300 hover:bg-white/10 hover:text-white"
-              title={isFullscreen ? '退出全屏' : '全屏'}
-            >
-              {isFullscreen ? <Minimize2 className="h-3.5 w-3.5" /> : <Maximize2 className="h-3.5 w-3.5" />}
-            </button>
-
-            <button
-              type="button"
-              onClick={() => setReconnectSeq((n) => n + 1)}
-              className="rounded p-1 text-slate-300 hover:bg-white/10 hover:text-white"
-              title="重新连接"
-            >
-              <RefreshCw className="h-3.5 w-3.5" />
-            </button>
-
-            {useFloatingToolButton && (
-              <button
-                type="button"
-                onClick={() => {
-                  setToolbarOpen(false);
-                  setShowQualityMenu(false);
-                  setShowComboMenu(false);
-                }}
-                className="rounded bg-white/10 px-2 py-1 text-[11px] text-slate-200 hover:bg-white/20"
-                title="收起工具栏"
-              >
-                收起
-              </button>
-            )}
-
-            {onCloseTab && (
-              <button
-                type="button"
-                onClick={onCloseTab}
-                className="rounded p-1 text-rose-400 hover:bg-rose-500/20"
-                title="断开连接"
-              >
-                <Unplug className="h-3.5 w-3.5" />
-              </button>
-            )}
+                <option value={20}>20 Mbps（高清均衡）</option>
+                <option value={40}>40 Mbps（2K 高刷推荐）</option>
+                <option value={80}>80 Mbps（超清无损感）</option>
+                <option value={120}>120 Mbps（4K / 极限原画）</option>
+              </select>
+            </div>
           </div>
         </div>
-      )}
 
-      {/* Video canvas area */}
-      <div
-        className="relative flex flex-1 items-center justify-center overflow-auto bg-black"
-        onMouseMove={handleMouseMove}
-        onMouseDown={handleMouseDown}
-        onMouseUp={handleMouseUp}
-        onWheel={handleWheel}
-        onTouchStart={handleTouchStart}
-        onTouchMove={handleTouchMove}
-        onTouchEnd={handleTouchEnd}
-        style={{ touchAction: 'none' }}
-      >
-        <video
-          ref={videoRef}
-          autoPlay
-          playsInline
-          muted={host.stream?.audio === false}
-          className={
-            fitMode === 'fit'
-              ? 'h-full w-full object-contain'
-              : 'max-h-none max-w-none'
-          }
-        />
-
-        {/* Host diagnostic overlay when connected with error or 0 FPS */}
-        {status === 'connected' && (hostDiag?.error || (stats.fps === 0 && hostDiag)) && (
-          <div className="pointer-events-none absolute bottom-4 left-4 z-20 max-w-lg rounded-lg border border-white/15 bg-[#0d1117]/90 px-3 py-2 text-[11px] text-slate-300 backdrop-blur">
-            {hostDiag?.error ? (
-              <span style={{ color: '#fda4af' }}>被控端提示：{hostDiag.error}</span>
-            ) : hostDiag ? (
-              <span>
-                被控端抓屏模式：{hostDiag.captureMode.toUpperCase()} · {hostDiag.width}×{hostDiag.height} · 已发帧 {hostDiag.framesSent}
-              </span>
-            ) : null}
-          </div>
-        )}
-
-        {/* Connecting / Error overlay */}
-        {status !== 'connected' && (
-          <div className="absolute inset-0 z-10 flex flex-col items-center justify-center bg-[#0b0f17]/90 px-6 text-center">
-            <div className="mb-3 flex h-12 w-12 items-center justify-center rounded-2xl bg-white/5 border border-white/10">
-              {status === 'connecting' ? (
-                <Wifi className="h-6 w-6 animate-pulse text-emerald-400" />
-              ) : (
-                <Monitor className="h-6 w-6 text-rose-400" />
-              )}
-            </div>
-            <div className="text-sm font-medium" style={{ color: '#f1f5f9' }}>
-              {status === 'connecting'
-                ? `正在通过 P2P 打洞连接 ${host.name}...`
-                : status === 'disconnected'
-                  ? '串流会话已断开'
-                  : '串流连接失败'}
-            </div>
-            {errorMsg && (
-              <div className="mt-1.5 max-w-md text-xs" style={{ color: '#fda4af' }}>
-                {errorMsg}
+        {/* Peripherals, Audio, Clipboard & File Transfer */}
+        <div className="rounded-2xl border border-white/10 bg-[#0e1420] p-5">
+          <div className="mb-3 text-xs font-semibold text-white">外设、声音与跨设备协同</div>
+          <div className="divide-y divide-white/5">
+            <div className="flex items-center justify-between py-2.5">
+              <div className="flex items-center gap-2.5">
+                {prefs.enableAudio ? (
+                  <Volume2 className="h-4 w-4 text-emerald-400" />
+                ) : (
+                  <VolumeX className="h-4 w-4 text-slate-500" />
+                )}
+                <div>
+                  <div className="text-xs font-medium text-slate-200">远程声音传输</div>
+                  <div className="text-[11px] text-slate-500">将远程电脑音频低延迟回传至本机</div>
+                </div>
               </div>
-            )}
-            {status !== 'connecting' && isTauriRuntime() && (
-              <button
-                type="button"
-                onClick={() => setReconnectSeq((n) => n + 1)}
-                className="mt-4 inline-flex items-center gap-1.5 rounded-lg bg-emerald-500 px-4 py-2 text-xs font-medium text-slate-950 hover:bg-emerald-400"
-              >
-                <RefreshCw className="h-3.5 w-3.5" />
-                重新连接
-              </button>
-            )}
+              <JellySwitch
+                checked={prefs.enableAudio}
+                onChange={(v) => updatePrefs({ enableAudio: v })}
+              />
+            </div>
+
+            <div className="flex items-center justify-between py-2.5">
+              <div className="flex items-center gap-2.5">
+                <Gamepad2 className="h-4 w-4 text-sky-400" />
+                <div>
+                  <div className="text-xs font-medium text-slate-200">游戏手柄透传（多手柄支持）</div>
+                  <div className="text-[11px] text-slate-500">
+                    原生支持 Xbox / PlayStation / Switch Pro 手柄与震动反馈
+                  </div>
+                </div>
+              </div>
+              <JellySwitch
+                checked={prefs.enableGamepad}
+                onChange={(v) => updatePrefs({ enableGamepad: v })}
+              />
+            </div>
+
+            <div className="flex items-center justify-between py-2.5">
+              <div className="flex items-center gap-2.5">
+                <ClipboardCopy className="h-4 w-4 text-amber-400" />
+                <div>
+                  <div className="text-xs font-medium text-slate-200">跨设备双向剪贴板同步</div>
+                  <div className="text-[11px] text-slate-500">
+                    串流期间自动在主控与被控电脑间同步复制的文本内容
+                  </div>
+                </div>
+              </div>
+              <JellySwitch
+                checked={prefs.enableClipboard}
+                onChange={(v) => updatePrefs({ enableClipboard: v })}
+              />
+            </div>
+
+            <div className="flex items-center justify-between pt-3">
+              <div className="flex items-center gap-2.5">
+                <Upload className="h-4 w-4 text-indigo-400" />
+                <div>
+                  <div className="text-xs font-medium text-slate-200">跨设备文件传输</div>
+                  <div className="text-[11px] text-slate-500">
+                    快速将本机文件发送到远程电脑桌面（Desktop\ISSH-Transfers）
+                  </div>
+                </div>
+              </div>
+              <div className="flex items-center gap-2">
+                <input
+                  ref={fileInputRef}
+                  type="file"
+                  multiple
+                  className="hidden"
+                  onChange={(e) => void handleFileSelected(e)}
+                />
+                <button
+                  type="button"
+                  disabled={!controlRef.current || uploadProgress !== null}
+                  onClick={() => fileInputRef.current?.click()}
+                  className="inline-flex items-center gap-1.5 rounded-lg border border-white/10 bg-white/5 px-3 py-1.5 text-xs font-medium text-slate-200 transition hover:bg-white/10 disabled:opacity-40"
+                >
+                  <Upload className="h-3.5 w-3.5 text-emerald-400" />
+                  {uploadProgress !== null ? `发送中 ${uploadProgress}%` : '发送文件'}
+                </button>
+              </div>
+            </div>
           </div>
-        )}
+
+          {transferToast && (
+            <div className="mt-3 flex items-center gap-1.5 rounded-lg border border-emerald-500/30 bg-emerald-500/10 px-3 py-2 text-xs text-emerald-300">
+              <Check className="h-3.5 w-3.5 shrink-0" />
+              <span>{transferToast}</span>
+            </div>
+          )}
+        </div>
       </div>
-
-      {/* Android / Touch floating action pill & hidden keyboard bridge */}
-      {isTouch && status === 'connected' && (
-        <>
-          <input
-            ref={mobileInputRef}
-            type="text"
-            autoComplete="off"
-            autoCorrect="off"
-            autoCapitalize="off"
-            className="pointer-events-none fixed -top-20 left-0 h-1 w-1 opacity-0"
-            onInput={(e) => {
-              const el = e.currentTarget;
-              if (el.value) {
-                sessionRef.current?.sendUnicode(el.value);
-                el.value = '';
-              }
-            }}
-            onKeyDown={(e) => {
-              if (e.key === 'Backspace') {
-                sessionRef.current?.sendKey('Backspace', true);
-                sessionRef.current?.sendKey('Backspace', false);
-              } else if (e.key === 'Enter') {
-                sessionRef.current?.sendKey('Enter', true);
-                sessionRef.current?.sendKey('Enter', false);
-              }
-            }}
-          />
-
-          <div className="fixed bottom-4 right-4 z-30 flex flex-col items-end gap-2">
-            {mobileBarOpen && (
-              <div className="flex flex-wrap items-center justify-end gap-1.5 rounded-2xl border border-white/15 bg-[#0d1117]/95 p-2 shadow-2xl backdrop-blur-md">
-                <span className={`rounded border px-1.5 py-0.5 text-[10px] ${routeBadge.cls}`}>
-                  {routeBadge.text} · {stats.fps}fps · {stats.rttMs}ms
-                </span>
-                <button
-                  type="button"
-                  onClick={() => setTouchMode((m) => (m === 'trackpad' ? 'direct' : 'trackpad'))}
-                  className="flex items-center gap-1 rounded-lg bg-white/10 px-2.5 py-1.5 text-xs text-white"
-                >
-                  {touchMode === 'trackpad' ? (
-                    <>
-                      <MousePointer2 className="h-3.5 w-3.5" />
-                      <span>触控板</span>
-                    </>
-                  ) : (
-                    <>
-                      <Hand className="h-3.5 w-3.5" />
-                      <span>直触</span>
-                    </>
-                  )}
-                </button>
-                <button
-                  type="button"
-                  onClick={() => mobileInputRef.current?.focus()}
-                  className="flex items-center gap-1 rounded-lg bg-white/10 px-2.5 py-1.5 text-xs text-white"
-                >
-                  <Keyboard className="h-3.5 w-3.5" />
-                  <span>键盘</span>
-                </button>
-                <button
-                  type="button"
-                  onClick={() => {
-                    const next = !audioEnabled;
-                    setAudioEnabled(next);
-                    if (next) audioPlayerRef.current?.resume();
-                    sessionRef.current?.setAudioEnabled(next);
-                  }}
-                  className="flex items-center gap-1 rounded-lg bg-white/10 px-2.5 py-1.5 text-xs text-white"
-                >
-                  {audioEnabled ? <Volume2 className="h-3.5 w-3.5 text-emerald-400" /> : <VolumeX className="h-3.5 w-3.5 text-slate-400" />}
-                  <span>音频</span>
-                </button>
-                {monitorCount > 1 && (
-                  <button
-                    type="button"
-                    onClick={() => {
-                      const next = (activeMonitor + 1) % monitorCount;
-                      setActiveMonitor(next);
-                      sessionRef.current?.switchMonitor(next);
-                    }}
-                    className="rounded-lg bg-white/10 px-2.5 py-1.5 text-xs text-white"
-                  >
-                    屏 {activeMonitor + 1}
-                  </button>
-                )}
-                <button
-                  type="button"
-                  onClick={() => sessionRef.current?.requestKeyframe()}
-                  className="rounded-lg bg-white/10 px-2 py-1.5 text-xs text-amber-300"
-                >
-                  刷新帧
-                </button>
-                <button
-                  type="button"
-                  onClick={() => sessionRef.current?.sendCombo('win')}
-                  className="rounded-lg bg-white/10 px-2 py-1.5 text-xs text-white"
-                >
-                  Win
-                </button>
-                <button
-                  type="button"
-                  onClick={() => {
-                    sessionRef.current?.sendKey('Escape', true);
-                    sessionRef.current?.sendKey('Escape', false);
-                  }}
-                  className="rounded-lg bg-white/10 px-2 py-1.5 text-xs text-white"
-                >
-                  Esc
-                </button>
-                <button
-                  type="button"
-                  onClick={() => sessionRef.current?.sendCombo('alt_tab')}
-                  className="rounded-lg bg-white/10 px-2 py-1.5 text-xs text-white"
-                >
-                  Alt+Tab
-                </button>
-                {useFloatingToolButton && (
-              <button
-                type="button"
-                onClick={() => {
-                  setToolbarOpen(false);
-                  setShowQualityMenu(false);
-                  setShowComboMenu(false);
-                }}
-                className="rounded bg-white/10 px-2 py-1 text-[11px] text-slate-200 hover:bg-white/20"
-                title="收起工具栏"
-              >
-                收起
-              </button>
-            )}
-
-            {onCloseTab && (
-                  <button
-                    type="button"
-                    onClick={onCloseTab}
-                    className="rounded-lg bg-rose-500/20 px-2.5 py-1.5 text-xs text-rose-300"
-                  >
-                    断开
-                  </button>
-                )}
-              </div>
-            )}
-
-            <button
-              type="button"
-              onClick={() => setMobileBarOpen((v) => !v)}
-              className="flex h-10 w-10 items-center justify-center rounded-full border border-white/20 bg-[#0d1117]/90 text-emerald-400 shadow-lg backdrop-blur-md"
-              title="串流控制菜单"
-            >
-              <Activity className="h-4 w-4" />
-            </button>
-          </div>
-        </>
-      )}
     </div>
   );
 }

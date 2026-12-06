@@ -3,15 +3,9 @@ use std::sync::Arc;
 use tokio::sync::Mutex;
 
 #[cfg(target_os = "windows")]
+pub mod moonlight_client;
+#[cfg(target_os = "windows")]
 mod windows_agent;
-#[cfg(target_os = "windows")]
-mod windows_audio;
-#[cfg(target_os = "windows")]
-mod windows_capture;
-#[cfg(target_os = "windows")]
-mod windows_encoder;
-#[cfg(target_os = "windows")]
-mod windows_input;
 #[cfg(target_os = "windows")]
 pub mod windows_service;
 pub mod wol;
@@ -53,6 +47,61 @@ pub struct StreamIceServerConfig {
     pub credential: Option<String>,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DisplayResolutionDto {
+    pub width: u32,
+    pub height: u32,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct LocalDisplayCapabilitiesDto {
+    pub current_width: u32,
+    pub current_height: u32,
+    pub current_refresh_rate: u32,
+    pub max_width: u32,
+    pub max_height: u32,
+    pub max_refresh_rate: u32,
+    pub supported_refresh_rates: Vec<u32>,
+    pub supported_resolutions: Vec<DisplayResolutionDto>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct StreamSystemInfraDto {
+    pub supported: bool,
+    pub service_installed: bool,
+    pub service_running: bool,
+    pub vdd_installed: bool,
+    pub vdd_name: String,
+    pub has_service_config: bool,
+    pub host_port: u16,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct StreamPairCheckDto {
+    pub paired: bool,
+    pub apps: Vec<String>,
+    pub message: Option<String>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct StreamLaunchDto {
+    pub host_ip: String,
+    pub app_name: Option<String>,
+    pub width: u32,
+    pub height: u32,
+    pub fps: u32,
+    pub bitrate_kbps: u32,
+    pub display_mode: String,
+    pub enable_audio: bool,
+    pub mute_host_audio: bool,
+    pub enable_gamepad: bool,
+}
+
 pub struct StreamHostManager {
     #[cfg(target_os = "windows")]
     inner: Arc<Mutex<windows_agent::WindowsStreamHost>>,
@@ -79,6 +128,7 @@ impl StreamHostManager {
     pub async fn stop_all(&self) {
         #[cfg(target_os = "windows")]
         {
+            moonlight_client::stop_active_client();
             let mut guard = self.inner.lock().await;
             guard.stop().await;
         }
@@ -130,7 +180,7 @@ pub async fn stream_host_start(
     #[cfg(not(target_os = "windows"))]
     {
         let _ = (app, mgr, req);
-        Err("当前平台暂不支持作为串流被控端（仅支持作为主控端连接）".to_string())
+        Err("当前平台暂不支持作为串流被控端".to_string())
     }
 }
 
@@ -156,42 +206,33 @@ pub fn stream_send_wol(mac_address: String) -> Result<(), String> {
     wol::send_wol_magic_packet(&mac_address)
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct SystemInfraStatusDto {
-    pub supported: bool,
-    pub service_installed: bool,
-    pub service_running: bool,
-    pub vdd_installed: bool,
-    pub vdd_name: String,
-    pub has_service_config: bool,
-}
-
 #[tauri::command]
-pub async fn stream_get_system_infra() -> Result<SystemInfraStatusDto, String> {
+pub async fn stream_get_system_infra() -> Result<StreamSystemInfraDto, String> {
     #[cfg(target_os = "windows")]
     {
         let st = tokio::task::spawn_blocking(windows_service::query_system_infra_status)
             .await
             .map_err(|e| e.to_string())?;
-        Ok(SystemInfraStatusDto {
+        Ok(StreamSystemInfraDto {
             supported: st.supported,
             service_installed: st.service_installed,
             service_running: st.service_running,
             vdd_installed: st.vdd_installed,
             vdd_name: st.vdd_name,
             has_service_config: st.has_service_config,
+            host_port: st.host_port,
         })
     }
     #[cfg(not(target_os = "windows"))]
     {
-        Ok(SystemInfraStatusDto {
+        Ok(StreamSystemInfraDto {
             supported: false,
             service_installed: false,
             service_running: false,
             vdd_installed: false,
             vdd_name: String::new(),
             has_service_config: false,
+            host_port: 47989,
         })
     }
 }
@@ -203,111 +244,205 @@ pub async fn stream_install_service(
     token: String,
     name: Option<String>,
     access_code: Option<String>,
-) -> Result<SystemInfraStatusDto, String> {
+) -> Result<StreamSystemInfraDto, String> {
     #[cfg(target_os = "windows")]
     {
-        if server_url.trim().is_empty() || token.trim().is_empty() {
-            return Err("请先登录 ISSH 云端账号后再安装系统服务".to_string());
-        }
         let device_id = {
-            let mut guard = mgr.inner.lock().await;
-            // Stop in-process user host if running so the SYSTEM service owns the deviceId cleanly
-            guard.stop().await;
+            let guard = mgr.inner.lock().await;
             guard.info().device_id
         };
         let cfg = windows_service::ServiceConfig {
-            server_url: server_url.trim().trim_end_matches('/').to_string(),
+            server_url,
             token,
             device_id,
-            name: name.filter(|s| !s.trim().is_empty()),
-            access_code: access_code.filter(|s| !s.trim().is_empty()),
+            name,
+            access_code,
         };
         let st = tokio::task::spawn_blocking(move || windows_service::install_system_service(&cfg))
             .await
             .map_err(|e| e.to_string())??;
-        Ok(SystemInfraStatusDto {
+        Ok(StreamSystemInfraDto {
             supported: st.supported,
             service_installed: st.service_installed,
             service_running: st.service_running,
             vdd_installed: st.vdd_installed,
             vdd_name: st.vdd_name,
             has_service_config: st.has_service_config,
+            host_port: st.host_port,
         })
     }
     #[cfg(not(target_os = "windows"))]
     {
         let _ = (mgr, server_url, token, name, access_code);
-        Err("仅 Windows 支持系统服务安装".to_string())
+        Err("仅 Windows 桌面端支持安装被控服务".to_string())
     }
 }
 
 #[tauri::command]
-pub async fn stream_uninstall_service() -> Result<SystemInfraStatusDto, String> {
+pub async fn stream_uninstall_service() -> Result<StreamSystemInfraDto, String> {
     #[cfg(target_os = "windows")]
     {
         let st = tokio::task::spawn_blocking(windows_service::uninstall_system_service)
             .await
             .map_err(|e| e.to_string())??;
-        Ok(SystemInfraStatusDto {
+        Ok(StreamSystemInfraDto {
             supported: st.supported,
             service_installed: st.service_installed,
             service_running: st.service_running,
             vdd_installed: st.vdd_installed,
             vdd_name: st.vdd_name,
             has_service_config: st.has_service_config,
+            host_port: st.host_port,
         })
     }
     #[cfg(not(target_os = "windows"))]
     {
-        Err("仅 Windows 支持".to_string())
+        Err("仅 Windows 桌面端支持卸载被控服务".to_string())
     }
 }
 
 #[tauri::command]
-pub async fn stream_install_vdd() -> Result<SystemInfraStatusDto, String> {
+pub async fn stream_get_display_capabilities() -> Result<LocalDisplayCapabilitiesDto, String> {
     #[cfg(target_os = "windows")]
     {
-        let st = tokio::task::spawn_blocking(windows_service::install_virtual_display_driver)
+        let caps = tokio::task::spawn_blocking(moonlight_client::get_local_display_capabilities)
             .await
-            .map_err(|e| e.to_string())??;
-        Ok(SystemInfraStatusDto {
-            supported: st.supported,
-            service_installed: st.service_installed,
-            service_running: st.service_running,
-            vdd_installed: st.vdd_installed,
-            vdd_name: st.vdd_name,
-            has_service_config: st.has_service_config,
+            .map_err(|e| e.to_string())?;
+        Ok(LocalDisplayCapabilitiesDto {
+            current_width: caps.current_width,
+            current_height: caps.current_height,
+            current_refresh_rate: caps.current_refresh_rate,
+            max_width: caps.max_width,
+            max_height: caps.max_height,
+            max_refresh_rate: caps.max_refresh_rate,
+            supported_refresh_rates: caps.supported_refresh_rates,
+            supported_resolutions: caps
+                .supported_resolutions
+                .into_iter()
+                .map(|r| DisplayResolutionDto {
+                    width: r.width,
+                    height: r.height,
+                })
+                .collect(),
         })
     }
     #[cfg(not(target_os = "windows"))]
     {
-        Err("仅 Windows 支持虚拟显示器驱动".to_string())
+        Ok(LocalDisplayCapabilitiesDto {
+            current_width: 1920,
+            current_height: 1080,
+            current_refresh_rate: 60,
+            max_width: 1920,
+            max_height: 1080,
+            max_refresh_rate: 60,
+            supported_refresh_rates: vec![60],
+            supported_resolutions: vec![DisplayResolutionDto {
+                width: 1920,
+                height: 1080,
+            }],
+        })
     }
 }
 
-#[cfg(target_os = "windows")]
-pub fn run_service_entrypoint() {
-    windows_service::run_windows_service_main();
+#[tauri::command]
+pub async fn stream_client_ensure_ready(app: tauri::AppHandle) -> Result<(), String> {
+    #[cfg(target_os = "windows")]
+    {
+        tokio::task::spawn_blocking(move || {
+            moonlight_client::ensure_client_engine_ready(&app).map(|_| ())
+        })
+        .await
+        .map_err(|e| e.to_string())?
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        let _ = app;
+        Err("当前平台不支持桌面原生串流引擎".to_string())
+    }
 }
 
-#[cfg(target_os = "windows")]
-pub fn run_host_worker_entrypoint() {
-    let _ = rustls::crypto::ring::default_provider().install_default();
-    let Some(cfg) = windows_service::load_service_config() else {
-        return;
-    };
-    let Ok(rt) = tokio::runtime::Runtime::new() else {
-        return;
-    };
-    rt.block_on(async move {
-        let _ = windows_agent::run_standalone(
-            cfg.server_url,
-            cfg.token,
-            cfg.name,
-            cfg.access_code,
-        )
-        .await;
-    });
+#[tauri::command]
+pub async fn stream_client_check_pair(
+    app: tauri::AppHandle,
+    host_ip: String,
+) -> Result<StreamPairCheckDto, String> {
+    #[cfg(target_os = "windows")]
+    {
+        let res = tokio::task::spawn_blocking(move || {
+            moonlight_client::check_host_paired(&app, &host_ip)
+        })
+        .await
+        .map_err(|e| e.to_string())??;
+        Ok(StreamPairCheckDto {
+            paired: res.paired,
+            apps: res.apps,
+            message: res.message,
+        })
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        let _ = (app, host_ip);
+        Err("当前平台不支持".to_string())
+    }
+}
+
+#[tauri::command]
+pub async fn stream_client_start_pair(
+    app: tauri::AppHandle,
+    host_ip: String,
+) -> Result<(), String> {
+    #[cfg(target_os = "windows")]
+    {
+        tokio::task::spawn_blocking(move || moonlight_client::run_auto_pair(&app, &host_ip))
+            .await
+            .map_err(|e| e.to_string())?
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        let _ = (app, host_ip);
+        Err("当前平台不支持".to_string())
+    }
+}
+
+#[tauri::command]
+pub async fn stream_client_launch(
+    app: tauri::AppHandle,
+    req: StreamLaunchDto,
+) -> Result<(), String> {
+    #[cfg(target_os = "windows")]
+    {
+        let launch_req = moonlight_client::StreamLaunchRequest {
+            host_ip: req.host_ip,
+            app_name: req.app_name,
+            width: req.width,
+            height: req.height,
+            fps: req.fps,
+            bitrate_kbps: req.bitrate_kbps,
+            display_mode: req.display_mode,
+            enable_audio: req.enable_audio,
+            mute_host_audio: req.mute_host_audio,
+            enable_gamepad: req.enable_gamepad,
+        };
+        tokio::task::spawn_blocking(move || {
+            moonlight_client::launch_stream_session(&app, launch_req)
+        })
+        .await
+        .map_err(|e| e.to_string())?
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        let _ = (app, req);
+        Err("当前平台不支持桌面原生串流引擎".to_string())
+    }
+}
+
+#[tauri::command]
+pub async fn stream_client_stop() -> Result<(), String> {
+    #[cfg(target_os = "windows")]
+    {
+        moonlight_client::stop_active_client();
+    }
+    Ok(())
 }
 
 #[cfg(target_os = "windows")]
@@ -317,5 +452,13 @@ pub async fn run_standalone_agent(
     name: Option<String>,
     access_code: Option<String>,
 ) -> Result<(), String> {
-    windows_agent::run_standalone(server_url, token, name, access_code).await
+    windows_agent::run_standalone_agent(server_url, token, name, access_code).await
 }
+
+#[cfg(target_os = "windows")]
+pub fn run_service_entrypoint() {
+    windows_service::run_windows_service_main();
+}
+
+#[cfg(target_os = "windows")]
+pub fn run_host_worker_entrypoint() {}
