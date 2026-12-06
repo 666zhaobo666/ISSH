@@ -2,6 +2,7 @@ import { useCallback, useEffect, useRef, useState } from 'react';
 import {
   Activity,
   ChevronDown,
+  Clipboard,
   Hand,
   Keyboard,
   Maximize2,
@@ -11,11 +12,15 @@ import {
   RefreshCw,
   SlidersHorizontal,
   Unplug,
+  Volume2,
+  VolumeX,
   Wifi,
+  Zap,
 } from 'lucide-react';
 import type { ConnectionStatus, HostConfig } from '@issh/core';
 import { isTauriRuntime } from '../transport/runtime';
 import { StreamViewerSession, type StreamStats } from '../transport/streamClient';
+import { RdpAudioPlayer } from '../utils/rdpAudioPlayer';
 import { isTouchDevice } from '../utils/touchEnv';
 
 interface StreamPaneProps {
@@ -40,7 +45,9 @@ export function StreamPane({
   const containerRef = useRef<HTMLDivElement>(null);
   const videoRef = useRef<HTMLVideoElement>(null);
   const sessionRef = useRef<StreamViewerSession | null>(null);
+  const audioPlayerRef = useRef<RdpAudioPlayer | null>(null);
   const mobileInputRef = useRef<HTMLInputElement>(null);
+  const lastRemoteClipRef = useRef<string>('');
 
   const [status, setStatus] = useState<ConnectionStatus>('connecting');
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
@@ -57,6 +64,14 @@ export function StreamPane({
   const [isFullscreen, setIsFullscreen] = useState(false);
   const [targetFps, setTargetFps] = useState<number>(host.stream?.targetFps ?? 60);
   const [bitrateMbps, setBitrateMbps] = useState<number>(host.stream?.maxBitrateMbps ?? 15);
+  const [audioEnabled, setAudioEnabled] = useState<boolean>(host.stream?.audio !== false);
+  const [clipboardSync, setClipboardSync] = useState<boolean>(host.stream?.clipboard !== false);
+  const [monitorCount, setMonitorCount] = useState<number>(1);
+  const [activeMonitor, setActiveMonitor] = useState<number>(0);
+  const audioEnabledRef = useRef(audioEnabled);
+  const clipboardSyncRef = useRef(clipboardSync);
+  audioEnabledRef.current = audioEnabled;
+  clipboardSyncRef.current = clipboardSync;
   const [showQualityMenu, setShowQualityMenu] = useState(false);
   const [showComboMenu, setShowComboMenu] = useState(false);
   const [toolbarHovered, setToolbarHovered] = useState(false);
@@ -112,6 +127,8 @@ export function StreamPane({
 
     let cancelled = false;
     updateStatus('connecting');
+    const audioPlayer = new RdpAudioPlayer();
+    audioPlayerRef.current = audioPlayer;
 
     const session = new StreamViewerSession(
       {
@@ -136,6 +153,21 @@ export function StreamPane({
         onStats: (nextStats) => {
           if (!cancelled) setStats(nextStats);
         },
+        onAudioChunk: (chunk) => {
+          if (!cancelled && audioEnabledRef.current) {
+            audioPlayer.feedBinaryChunk(chunk);
+          }
+        },
+        onHostMeta: (meta) => {
+          if (!cancelled && meta.monitorCount > 0) {
+            setMonitorCount(meta.monitorCount);
+          }
+        },
+        onClipboardUpdate: (text) => {
+          if (cancelled || !clipboardSyncRef.current || !text) return;
+          lastRemoteClipRef.current = text;
+          void navigator.clipboard?.writeText(text).catch(() => {});
+        },
       },
     );
     sessionRef.current = session;
@@ -150,6 +182,8 @@ export function StreamPane({
       cancelled = true;
       session.close(true);
       sessionRef.current = null;
+      audioPlayer.dispose();
+      audioPlayerRef.current = null;
       if (videoRef.current) {
         videoRef.current.srcObject = null;
       }
@@ -201,6 +235,19 @@ export function StreamPane({
     const onKeyDown = (e: KeyboardEvent) => {
       const target = e.target as HTMLElement | null;
       if (target && (target.tagName === 'INPUT' || target.tagName === 'TEXTAREA')) return;
+      audioPlayerRef.current?.resume();
+      // Sync local clipboard to remote host just before Ctrl+V
+      if ((e.ctrlKey || e.metaKey) && e.code === 'KeyV' && clipboardSyncRef.current) {
+        void navigator.clipboard
+          ?.readText()
+          .then((txt) => {
+            if (txt && txt !== lastRemoteClipRef.current) {
+              lastRemoteClipRef.current = txt;
+              sessionRef.current?.sendClipboard(txt);
+            }
+          })
+          .catch(() => {});
+      }
       e.preventDefault();
       sessionRef.current?.sendKey(e.code, true);
     };
@@ -235,6 +282,7 @@ export function StreamPane({
   const handleMouseDown = (e: React.MouseEvent) => {
     if (status !== 'connected' || isTouch) return;
     e.preventDefault();
+    audioPlayerRef.current?.resume();
     setShowQualityMenu(false);
     setShowComboMenu(false);
     const pt = getNormalizedCoords(e.clientX, e.clientY);
@@ -264,6 +312,7 @@ export function StreamPane({
   // Android / Touch handlers
   const handleTouchStart = (e: React.TouchEvent) => {
     if (status !== 'connected') return;
+    audioPlayerRef.current?.resume();
     const t0 = e.touches[0];
     if (!t0) return;
     touchStateRef.current = {
@@ -533,6 +582,58 @@ export function StreamPane({
 
             <button
               type="button"
+              onClick={() => {
+                const next = !audioEnabled;
+                setAudioEnabled(next);
+                if (next) audioPlayerRef.current?.resume();
+                sessionRef.current?.setAudioEnabled(next);
+              }}
+              className={`rounded p-1 hover:bg-white/10 ${
+                audioEnabled ? 'text-emerald-400' : 'text-slate-500'
+              }`}
+              title={audioEnabled ? '远程音频已开启（点击静音）' : '远程音频已静音（点击开启）'}
+            >
+              {audioEnabled ? <Volume2 className="h-3.5 w-3.5" /> : <VolumeX className="h-3.5 w-3.5" />}
+            </button>
+
+            {monitorCount > 1 && (
+              <button
+                type="button"
+                onClick={() => {
+                  const next = (activeMonitor + 1) % monitorCount;
+                  setActiveMonitor(next);
+                  sessionRef.current?.switchMonitor(next);
+                }}
+                className="flex items-center gap-1 rounded px-2 py-1 text-slate-200 hover:bg-white/10"
+                title="切换远程显示器"
+              >
+                <Monitor className="h-3.5 w-3.5" />
+                <span>屏 {activeMonitor + 1}/{monitorCount}</span>
+              </button>
+            )}
+
+            <button
+              type="button"
+              onClick={() => setClipboardSync((v) => !v)}
+              className={`rounded p-1 hover:bg-white/10 ${
+                clipboardSync ? 'text-sky-400' : 'text-slate-500'
+              }`}
+              title={clipboardSync ? '双向剪贴板同步：开' : '双向剪贴板同步：关'}
+            >
+              <Clipboard className="h-3.5 w-3.5" />
+            </button>
+
+            <button
+              type="button"
+              onClick={() => sessionRef.current?.requestKeyframe()}
+              className="rounded p-1 text-slate-300 hover:bg-white/10 hover:text-amber-300"
+              title="强制刷新关键帧 (IDR)"
+            >
+              <Zap className="h-3.5 w-3.5" />
+            </button>
+
+            <button
+              type="button"
               onClick={toggleFullscreen}
               className="rounded p-1 text-slate-300 hover:bg-white/10 hover:text-white"
               title={isFullscreen ? '退出全屏' : '全屏'}
@@ -679,6 +780,39 @@ export function StreamPane({
                 >
                   <Keyboard className="h-3.5 w-3.5" />
                   <span>键盘</span>
+                </button>
+                <button
+                  type="button"
+                  onClick={() => {
+                    const next = !audioEnabled;
+                    setAudioEnabled(next);
+                    if (next) audioPlayerRef.current?.resume();
+                    sessionRef.current?.setAudioEnabled(next);
+                  }}
+                  className="flex items-center gap-1 rounded-lg bg-white/10 px-2.5 py-1.5 text-xs text-white"
+                >
+                  {audioEnabled ? <Volume2 className="h-3.5 w-3.5 text-emerald-400" /> : <VolumeX className="h-3.5 w-3.5 text-slate-400" />}
+                  <span>音频</span>
+                </button>
+                {monitorCount > 1 && (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      const next = (activeMonitor + 1) % monitorCount;
+                      setActiveMonitor(next);
+                      sessionRef.current?.switchMonitor(next);
+                    }}
+                    className="rounded-lg bg-white/10 px-2.5 py-1.5 text-xs text-white"
+                  >
+                    屏 {activeMonitor + 1}
+                  </button>
+                )}
+                <button
+                  type="button"
+                  onClick={() => sessionRef.current?.requestKeyframe()}
+                  className="rounded-lg bg-white/10 px-2 py-1.5 text-xs text-amber-300"
+                >
+                  刷新帧
                 </button>
                 <button
                   type="button"

@@ -94,6 +94,30 @@ func (h *Hub) OnlineDeviceIDs(ids []string) map[string]bool {
 	return out
 }
 
+// RelayWOL broadcasts a Wake-on-LAN request to all online hosts of the user
+// so any machine on the same LAN can send the UDP Magic Packet to wake the offline target.
+func (h *Hub) RelayWOL(userID, targetDeviceID, macAddress string) int {
+	h.mu.RLock()
+	targets := []*hostEntry{}
+	for _, entry := range h.hosts {
+		if entry.userID == userID && entry.device.DeviceID != targetDeviceID {
+			targets = append(targets, entry)
+		}
+	}
+	h.mu.RUnlock()
+	sent := 0
+	for _, host := range targets {
+		if err := host.client.writeJSON(map[string]any{
+			"type":       "wol",
+			"deviceId":   targetDeviceID,
+			"macAddress": macAddress,
+		}); err == nil {
+			sent++
+		}
+	}
+	return sent
+}
+
 func hashAccessCode(code string) string {
 	trimmed := strings.TrimSpace(code)
 	if trimmed == "" {
@@ -159,6 +183,8 @@ type signalMsg struct {
 	Width          int             `json:"width,omitempty"`
 	Height         int             `json:"height,omitempty"`
 	RefreshRate    int             `json:"refreshRate,omitempty"`
+	MonitorCount   int             `json:"monitorCount,omitempty"`
+	MacAddress     string          `json:"macAddress,omitempty"`
 	LocalIPs       []string        `json:"localIps,omitempty"`
 	AccessCode     string          `json:"accessCode,omitempty"`
 	SDP            string          `json:"sdp,omitempty"`
@@ -229,20 +255,22 @@ func (h *Hub) handleHost(user *store.User, client *wsClient, queryDeviceID strin
 			accessHash := hashAccessCode(msg.AccessCode)
 			now := time.Now().UnixMilli()
 			dev := &store.StreamDevice{
-				DeviceID:    devID,
-				UserID:      user.ID,
-				Name:        name,
-				OSType:      osType,
-				GPUName:     strings.TrimSpace(msg.GPUName),
-				Width:       msg.Width,
-				Height:      msg.Height,
-				RefreshRate: msg.RefreshRate,
-				LocalIPs:    msg.LocalIPs,
-				AccessHash:  accessHash,
-				HasAccess:   accessHash != "",
-				Online:      true,
-				LastSeenAt:  now,
-				UpdatedAt:   now,
+				DeviceID:     devID,
+				UserID:       user.ID,
+				Name:         name,
+				OSType:       osType,
+				GPUName:      strings.TrimSpace(msg.GPUName),
+				Width:        msg.Width,
+				Height:       msg.Height,
+				RefreshRate:  msg.RefreshRate,
+				MonitorCount: msg.MonitorCount,
+				MacAddress:   strings.TrimSpace(msg.MacAddress),
+				LocalIPs:     msg.LocalIPs,
+				AccessHash:   accessHash,
+				HasAccess:    accessHash != "",
+				Online:       true,
+				LastSeenAt:   now,
+				UpdatedAt:    now,
 			}
 			if err := h.srv.Store().UpsertStreamDevice(dev); err != nil {
 				log.Printf("[ISSH-Stream] UpsertStreamDevice failed: %v", err)

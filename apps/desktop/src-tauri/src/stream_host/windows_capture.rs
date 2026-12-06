@@ -12,6 +12,9 @@ use windows::Win32::Graphics::Dxgi::{
     CreateDXGIFactory1, IDXGIAdapter1, IDXGIFactory1, IDXGIOutput1, IDXGIOutputDuplication,
     DXGI_ERROR_ACCESS_LOST, DXGI_ERROR_WAIT_TIMEOUT, DXGI_OUTDUPL_FRAME_INFO,
 };
+use windows::Win32::Graphics::Gdi::{
+    EnumDisplaySettingsW, DEVMODEW, ENUM_CURRENT_SETTINGS,
+};
 use windows::Win32::UI::WindowsAndMessaging::{GetSystemMetrics, SM_CXSCREEN, SM_CYSCREEN};
 
 #[derive(Debug, Clone)]
@@ -20,6 +23,7 @@ pub struct DisplayHardwareInfo {
     pub width: u32,
     pub height: u32,
     pub refresh_rate: u32,
+    pub monitor_count: u32,
 }
 
 pub fn probe_display_hardware() -> DisplayHardwareInfo {
@@ -32,9 +36,20 @@ pub fn probe_display_hardware() -> DisplayHardwareInfo {
         height = 1080;
     }
     let mut gpu_name = "GPU".to_string();
-    let refresh_rate = 60u32;
+    let mut refresh_rate = 60u32;
+    let mut monitor_count = 0u32;
 
     unsafe {
+        let mut dev_mode = DEVMODEW {
+            dmSize: std::mem::size_of::<DEVMODEW>() as u16,
+            ..Default::default()
+        };
+        if EnumDisplaySettingsW(None, ENUM_CURRENT_SETTINGS, &mut dev_mode).as_bool() {
+            if dev_mode.dmDisplayFrequency >= 24 && dev_mode.dmDisplayFrequency <= 500 {
+                refresh_rate = dev_mode.dmDisplayFrequency;
+            }
+        }
+
         if let Ok(factory) = CreateDXGIFactory1::<IDXGIFactory1>() {
             if let Ok(adapter) = factory.EnumAdapters1(0) {
                 if let Ok(desc) = adapter.GetDesc1() {
@@ -48,15 +63,20 @@ pub fn probe_display_hardware() -> DisplayHardwareInfo {
                         gpu_name = s;
                     }
                 }
-                if let Ok(output) = adapter.EnumOutputs(0) {
-                    if let Ok(odesc) = output.GetDesc() {
-                        let w = (odesc.DesktopCoordinates.right - odesc.DesktopCoordinates.left).max(0) as u32;
-                        let h = (odesc.DesktopCoordinates.bottom - odesc.DesktopCoordinates.top).max(0) as u32;
-                        if w > 0 && h > 0 {
-                            width = w;
-                            height = h;
+                let mut idx = 0u32;
+                while let Ok(output) = adapter.EnumOutputs(idx) {
+                    if idx == 0 {
+                        if let Ok(odesc) = output.GetDesc() {
+                            let w = (odesc.DesktopCoordinates.right - odesc.DesktopCoordinates.left).max(0) as u32;
+                            let h = (odesc.DesktopCoordinates.bottom - odesc.DesktopCoordinates.top).max(0) as u32;
+                            if w > 0 && h > 0 {
+                                width = w;
+                                height = h;
+                            }
                         }
                     }
+                    monitor_count += 1;
+                    idx += 1;
                 }
             }
         }
@@ -67,6 +87,7 @@ pub fn probe_display_hardware() -> DisplayHardwareInfo {
         width,
         height,
         refresh_rate,
+        monitor_count: monitor_count.max(1),
     }
 }
 
@@ -81,7 +102,7 @@ pub struct DxgiCapturer {
 }
 
 impl DxgiCapturer {
-    pub fn new() -> Result<Self, String> {
+    pub fn new_for_output(output_index: u32) -> Result<Self, String> {
         unsafe {
             let factory: IDXGIFactory1 =
                 CreateDXGIFactory1().map_err(|e| format!("CreateDXGIFactory1: {e}"))?;
@@ -89,7 +110,8 @@ impl DxgiCapturer {
                 .EnumAdapters1(0)
                 .map_err(|e| format!("EnumAdapters1: {e}"))?;
             let output = adapter
-                .EnumOutputs(0)
+                .EnumOutputs(output_index)
+                .or_else(|_| adapter.EnumOutputs(0))
                 .map_err(|e| format!("EnumOutputs: {e}"))?;
             let output1: IDXGIOutput1 = output
                 .cast()

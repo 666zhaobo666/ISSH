@@ -13,10 +13,19 @@ export interface StreamHostInfo {
   width: number;
   height: number;
   refreshRate: number;
+  monitorCount: number;
+  macAddress: string;
   running: boolean;
   connected: boolean;
   activeSessions: number;
   lastError: string | null;
+}
+
+export interface StreamHostMeta {
+  monitorCount: number;
+  width: number;
+  height: number;
+  refreshRate: number;
 }
 
 export interface StreamStats {
@@ -116,6 +125,37 @@ export async function fetchStreamIceServers(): Promise<RTCIceServer[]> {
   return DEFAULT_ICE_SERVERS;
 }
 
+/**
+ * Triggers Wake-on-LAN for an offline stream device:
+ * 1. Asks ISSH cloud to relay WOL Magic Packet via any online sibling host on the target's LAN.
+ * 2. Also broadcasts a local LAN UDP Magic Packet from this PC/Android device directly.
+ */
+export async function triggerStreamWOL(
+  deviceId: string,
+): Promise<{ macAddress: string; relayedTo: number; localSent: boolean }> {
+  const res = await streamApiFetch<{ ok: boolean; macAddress: string; relayedTo: number }>(
+    '/api/stream/wol',
+    {
+      method: 'POST',
+      body: JSON.stringify({ deviceId }),
+    },
+  );
+  let localSent = false;
+  if (isTauriRuntime() && res.macAddress) {
+    try {
+      await invoke('stream_send_wol', { macAddress: res.macAddress });
+      localSent = true;
+    } catch {
+      // ignore if local LAN broadcast unavailable
+    }
+  }
+  return {
+    macAddress: res.macAddress ?? '',
+    relayedTo: res.relayedTo ?? 0,
+    localSent,
+  };
+}
+
 // ── Tauri Host Mode Commands (Windows controlled host, safe stub on Android/macOS/Linux) ──
 
 export async function getStreamHostInfo(): Promise<StreamHostInfo> {
@@ -129,6 +169,8 @@ export async function getStreamHostInfo(): Promise<StreamHostInfo> {
       width: 0,
       height: 0,
       refreshRate: 0,
+      monitorCount: 0,
+      macAddress: '',
       running: false,
       connected: false,
       activeSessions: 0,
@@ -371,12 +413,16 @@ export interface StreamSessionCallbacks {
   onStream: (stream: MediaStream) => void;
   onStateChange: (state: 'connecting' | 'connected' | 'disconnected' | 'error', error?: string) => void;
   onStats: (stats: StreamStats) => void;
+  onAudioChunk?: (chunk: ArrayBuffer) => void;
+  onHostMeta?: (meta: StreamHostMeta) => void;
+  onClipboardUpdate?: (text: string) => void;
 }
 
 export class StreamViewerSession {
   private readonly sessionId: string;
   private pc: RTCPeerConnection | null = null;
   private dc: RTCDataChannel | null = null;
+  private audioDc: RTCDataChannel | null = null;
   private unregisterSignal: (() => void) | null = null;
   private statsTimer: number | null = null;
   private lastBytes = 0;
@@ -417,7 +463,37 @@ export class StreamViewerSession {
       ordered: false,
       maxRetransmits: 0,
     });
+    dc.onmessage = (ev) => {
+      if (typeof ev.data !== 'string') return;
+      try {
+        const msg = JSON.parse(ev.data) as Record<string, unknown>;
+        if (msg.type === 'host_meta') {
+          this.cb.onHostMeta?.({
+            monitorCount: Number(msg.monitorCount ?? 1),
+            width: Number(msg.width ?? 1920),
+            height: Number(msg.height ?? 1080),
+            refreshRate: Number(msg.refreshRate ?? 60),
+          });
+        } else if (msg.type === 'clipboard_update' && typeof msg.text === 'string') {
+          this.cb.onClipboardUpdate?.(msg.text);
+        }
+      } catch {
+        // ignore malformed control message
+      }
+    };
     this.dc = dc;
+
+    const audioDc = pc.createDataChannel('audio', {
+      ordered: false,
+      maxRetransmits: 0,
+    });
+    audioDc.binaryType = 'arraybuffer';
+    audioDc.onmessage = (ev) => {
+      if (ev.data instanceof ArrayBuffer) {
+        this.cb.onAudioChunk?.(ev.data);
+      }
+    };
+    this.audioDc = audioDc;
 
     pc.ontrack = (ev) => {
       const stream = ev.streams[0] ?? new MediaStream([ev.track]);
@@ -590,6 +666,22 @@ export class StreamViewerSession {
     this.sendControl({ type: 'set_quality', fps, bitrate_mbps: bitrateMbps });
   }
 
+  requestKeyframe() {
+    this.sendControl({ type: 'request_keyframe' });
+  }
+
+  switchMonitor(index: number) {
+    this.sendControl({ type: 'switch_monitor', index });
+  }
+
+  setAudioEnabled(enabled: boolean) {
+    this.sendControl({ type: 'set_audio', enabled });
+  }
+
+  sendClipboard(text: string) {
+    this.sendControl({ type: 'clipboard_set', text });
+  }
+
   close(notifyPeer = true) {
     if (this.closed) return;
     this.closed = true;
@@ -610,11 +702,17 @@ export class StreamViewerSession {
       // ignore
     }
     try {
+      this.audioDc?.close();
+    } catch {
+      // ignore
+    }
+    try {
       this.pc?.close();
     } catch {
       // ignore
     }
     this.dc = null;
+    this.audioDc = null;
     this.pc = null;
   }
 }

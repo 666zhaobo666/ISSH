@@ -5,11 +5,14 @@ use tokio::sync::Mutex;
 #[cfg(target_os = "windows")]
 mod windows_agent;
 #[cfg(target_os = "windows")]
+mod windows_audio;
+#[cfg(target_os = "windows")]
 mod windows_capture;
 #[cfg(target_os = "windows")]
 mod windows_encoder;
 #[cfg(target_os = "windows")]
 mod windows_input;
+pub mod wol;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -22,6 +25,8 @@ pub struct StreamHostInfo {
     pub width: u32,
     pub height: u32,
     pub refresh_rate: u32,
+    pub monitor_count: u32,
+    pub mac_address: String,
     pub running: bool,
     pub connected: bool,
     pub active_sessions: usize,
@@ -99,6 +104,8 @@ pub async fn stream_host_get_info(
             width: 0,
             height: 0,
             refresh_rate: 0,
+            monitor_count: 0,
+            mac_address: String::new(),
             running: false,
             connected: false,
             active_sessions: 0,
@@ -140,4 +147,19 @@ pub async fn stream_host_stop(
         let _ = mgr;
         Err("当前平台不支持被控端".to_string())
     }
+}
+
+#[tauri::command]
+pub fn stream_send_wol(mac_address: String) -> Result<(), String> {
+    wol::send_wol_magic_packet(&mac_address)
+}
+
+#[cfg(target_os = "windows")]
+pub async fn run_standalone_agent(
+    server_url: String,
+    token: String,
+    name: Option<String>,
+    access_code: Option<String>,
+) -> Result<(), String> {
+    windows_agent::run_standalone(server_url, token, name, access_code).await
 }

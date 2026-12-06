@@ -1,15 +1,16 @@
 #![cfg(target_os = "windows")]
 
-use windows::core::GUID;
+use windows::core::{Interface, GUID};
 use windows::Win32::Media::MediaFoundation::{
-    IMFMediaType, IMFSample, IMFTransform, MFCreateMediaType, MFCreateMemoryBuffer,
+    ICodecAPI, IMFMediaType, IMFSample, IMFTransform, MFCreateMediaType, MFCreateMemoryBuffer,
     MFCreateSample, MFMediaType_Video, MFShutdown, MFStartup, MFVideoFormat_H264,
     MFVideoFormat_NV12, MFT_MESSAGE_NOTIFY_BEGIN_STREAMING, MFT_MESSAGE_NOTIFY_START_OF_STREAM,
     MFT_OUTPUT_DATA_BUFFER, MFT_OUTPUT_STREAM_PROVIDES_SAMPLES, MFSTARTUP_NOSOCKET,
     MF_E_TRANSFORM_NEED_MORE_INPUT, MF_LOW_LATENCY, MF_MT_AVG_BITRATE, MF_MT_FRAME_RATE,
     MF_MT_FRAME_SIZE, MF_MT_INTERLACE_MODE, MF_MT_MAJOR_TYPE, MF_MT_MPEG2_PROFILE,
-    MF_MT_SUBTYPE, MF_VERSION, eAVEncH264VProfile_Main,
+    MF_MT_SUBTYPE, MF_VERSION, CODECAPI_AVEncVideoForceKeyFrame, eAVEncH264VProfile_Main,
 };
+use windows::Win32::System::Variant::VARIANT;
 use windows::Win32::System::Com::{
     CoCreateInstance, CoInitializeEx, CoUninitialize, CLSCTX_INPROC_SERVER,
     COINIT_MULTITHREADED,
@@ -124,6 +125,16 @@ impl MfH264Encoder {
                 nv12_uv: vec![0u8; (width * height / 2) as usize],
                 com_initialized,
             })
+        }
+    }
+
+    /// Forces the encoder to emit an immediate IDR keyframe (SPS + PPS + I-frame) on the next input.
+    pub fn force_keyframe(&mut self) {
+        unsafe {
+            if let Ok(codec_api) = self.mft.cast::<ICodecAPI>() {
+                let val = VARIANT::from(1u32);
+                let _ = codec_api.SetValue(&CODECAPI_AVEncVideoForceKeyFrame, &val);
+            }
         }
     }
 

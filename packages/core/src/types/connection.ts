@@ -15,6 +15,8 @@ export interface StreamConfig {
   codec?: StreamCodec;
   /** Enable remote audio streaming (default true) */
   audio?: boolean;
+  /** Enable bidirectional clipboard sync (default true) */
+  clipboard?: boolean;
   /** Hide top toolbar by default for pure full-window desktop view */
   hideToolbar?: boolean;
 }
@@ -27,6 +29,8 @@ export interface StreamDeviceInfo {
   width: number;
   height: number;
   refreshRate: number;
+  monitorCount?: number;
+  macAddress?: string;
   localIps: string[];
   hasAccessCode: boolean;
   online: boolean;

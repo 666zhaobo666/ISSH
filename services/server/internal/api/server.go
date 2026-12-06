@@ -176,6 +176,7 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("DELETE /api/stream/devices/{deviceId}", s.withAuth(s.handleDeleteStreamDevice, false))
 	mux.HandleFunc("POST /api/stream/presence", s.withAuth(s.handleStreamPresence, false))
 	mux.HandleFunc("GET /api/stream/ice-servers", s.withAuth(s.handleStreamIceServers, false))
+	mux.HandleFunc("POST /api/stream/wol", s.withAuth(s.handleStreamWOL, false))
 
 	// Admin APIs
 	mux.HandleFunc("GET /api/admin/stats", s.withAuth(s.handleAdminStats, true))

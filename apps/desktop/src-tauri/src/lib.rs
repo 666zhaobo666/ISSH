@@ -6,7 +6,7 @@ mod protocols;
 mod rdp;
 mod sftp;
 mod ssh;
-mod stream_host;
+pub mod stream_host;
 
 use local_pty::LocalPtyManager;
 use protocols::ProtocolManager;
@@ -258,6 +258,7 @@ pub fn run() {
             stream_host::stream_host_get_info,
             stream_host::stream_host_start,
             stream_host::stream_host_stop,
+            stream_host::stream_send_wol,
             sftp::sftp_realpath,
             sftp::sftp_list,
             sftp::sftp_read,

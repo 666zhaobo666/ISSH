@@ -11,6 +11,7 @@ import (
 type StreamPresenceProvider interface {
 	IsDeviceOnline(deviceID string) bool
 	OnlineDeviceIDs(ids []string) map[string]bool
+	RelayWOL(userID, targetDeviceID, macAddress string) int
 }
 
 type IceServer struct {
@@ -89,5 +90,34 @@ func (s *Server) handleStreamIceServers(w http.ResponseWriter, r *http.Request) 
 	}
 	writeJSON(w, http.StatusOK, map[string]any{
 		"iceServers": servers,
+	})
+}
+
+func (s *Server) handleStreamWOL(w http.ResponseWriter, r *http.Request) {
+	u := currentUser(r)
+	var body struct {
+		DeviceID string `json:"deviceId"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&body); err != nil || strings.TrimSpace(body.DeviceID) == "" {
+		writeError(w, http.StatusBadRequest, "INVALID_DEVICE", "请提供目标设备 ID")
+		return
+	}
+	dev, err := s.Store().GetStreamDevice(strings.TrimSpace(body.DeviceID))
+	if err != nil || dev.UserID != u.ID {
+		writeError(w, http.StatusNotFound, "NOT_FOUND", "未找到该设备或无权限唤醒")
+		return
+	}
+	if strings.TrimSpace(dev.MacAddress) == "" {
+		writeError(w, http.StatusBadRequest, "NO_MAC", "该设备尚未上报网卡 MAC 地址，请先升级并上线一次被控端")
+		return
+	}
+	relayed := 0
+	if s.streamPresence != nil {
+		relayed = s.streamPresence.RelayWOL(u.ID, dev.DeviceID, dev.MacAddress)
+	}
+	writeJSON(w, http.StatusOK, map[string]any{
+		"ok":         true,
+		"macAddress": dev.MacAddress,
+		"relayedTo":  relayed,
 	})
 }

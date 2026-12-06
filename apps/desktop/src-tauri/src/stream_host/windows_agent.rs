@@ -29,9 +29,11 @@ use webrtc::rtp_transceiver::rtp_codec::RTCRtpCodecCapability;
 use webrtc::track::track_local::track_local_static_sample::TrackLocalStaticSample;
 use webrtc::track::track_local::TrackLocal;
 
+use super::windows_audio::run_wasapi_loopback_loop;
 use super::windows_capture::{probe_display_hardware, DxgiCapturer};
 use super::windows_encoder::MfH264Encoder;
 use super::windows_input::{apply_input_command, ControlCommand};
+use super::wol::{detect_primary_mac_address, send_wol_magic_packet};
 use super::{StreamHostInfo, StreamHostStartRequest, StreamIceServerConfig};
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -56,6 +58,10 @@ struct SignalEnvelope {
     #[serde(skip_serializing_if = "Option::is_none")]
     refresh_rate: Option<u32>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    monitor_count: Option<u32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    mac_address: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     local_ips: Option<Vec<String>>,
     #[serde(skip_serializing_if = "Option::is_none")]
     access_code: Option<String>,
@@ -73,6 +79,32 @@ struct SignalEnvelope {
     message: Option<String>,
 }
 
+impl SignalEnvelope {
+    fn new(msg_type: &str) -> Self {
+        Self {
+            msg_type: msg_type.to_string(),
+            session_id: None,
+            device_id: None,
+            name: None,
+            os_type: None,
+            gpu_name: None,
+            width: None,
+            height: None,
+            refresh_rate: None,
+            monitor_count: None,
+            mac_address: None,
+            local_ips: None,
+            access_code: None,
+            sdp: None,
+            candidate: None,
+            target_fps: None,
+            max_bitrate_mbps: None,
+            code: None,
+            message: None,
+        }
+    }
+}
+
 struct SharedState {
     device_id: String,
     name: Mutex<String>,
@@ -80,6 +112,8 @@ struct SharedState {
     width: u32,
     height: u32,
     refresh_rate: u32,
+    monitor_count: u32,
+    mac_address: String,
     running: AtomicBool,
     connected: AtomicBool,
     active_sessions: AtomicUsize,
@@ -99,57 +133,15 @@ pub struct WindowsStreamHost {
 
 impl WindowsStreamHost {
     pub fn new() -> Self {
-        let hw = probe_display_hardware();
-        let device_id = load_or_create_device_id();
-        let default_name = std::env::var("COMPUTERNAME")
-            .ok()
-            .filter(|s| !s.trim().is_empty())
-            .unwrap_or_else(|| "Windows-PC".to_string());
         Self {
-            shared: Arc::new(SharedState {
-                device_id,
-                name: Mutex::new(default_name),
-                gpu_name: hw.gpu_name,
-                width: hw.width,
-                height: hw.height,
-                refresh_rate: hw.refresh_rate,
-                running: AtomicBool::new(false),
-                connected: AtomicBool::new(false),
-                active_sessions: AtomicUsize::new(0),
-                last_error: Mutex::new(None),
-            }),
+            shared: Arc::new(build_shared_state(None)),
             stop_tx: None,
             task: None,
         }
     }
 
     pub fn info(&self) -> StreamHostInfo {
-        let name = self
-            .shared
-            .name
-            .try_lock()
-            .map(|g| g.clone())
-            .unwrap_or_else(|_| "Windows-PC".to_string());
-        let last_error = self
-            .shared
-            .last_error
-            .try_lock()
-            .ok()
-            .and_then(|g| g.clone());
-        StreamHostInfo {
-            supported: true,
-            device_id: self.shared.device_id.clone(),
-            name,
-            os_type: "windows".to_string(),
-            gpu_name: self.shared.gpu_name.clone(),
-            width: self.shared.width,
-            height: self.shared.height,
-            refresh_rate: self.shared.refresh_rate,
-            running: self.shared.running.load(Ordering::Relaxed),
-            connected: self.shared.connected.load(Ordering::Relaxed),
-            active_sessions: self.shared.active_sessions.load(Ordering::Relaxed),
-            last_error,
-        }
+        snapshot_info(&self.shared)
     }
 
     pub async fn start(
@@ -180,7 +172,16 @@ impl WindowsStreamHost {
         let ice_servers = req.ice_servers.unwrap_or_default();
 
         let handle = tauri::async_runtime::spawn(async move {
-            run_host_loop(app, shared, server_url, token, access_code, ice_servers, stop_rx).await;
+            run_host_loop(
+                Some(app),
+                shared,
+                server_url,
+                token,
+                access_code,
+                ice_servers,
+                stop_rx,
+            )
+            .await;
         });
         self.task = Some(handle);
         Ok(self.info())
@@ -196,6 +197,90 @@ impl WindowsStreamHost {
         self.shared.running.store(false, Ordering::Relaxed);
         self.shared.connected.store(false, Ordering::Relaxed);
         self.shared.active_sessions.store(0, Ordering::Relaxed);
+    }
+}
+
+/// Entrypoint for standalone headless `issh-agent.exe` binary.
+pub async fn run_standalone(
+    server_url: String,
+    token: String,
+    name: Option<String>,
+    access_code: Option<String>,
+) -> Result<(), String> {
+    let server_url = server_url.trim().trim_end_matches('/').to_string();
+    if server_url.is_empty() || token.trim().is_empty() {
+        return Err("必须提供 --server 和 --token 参数".to_string());
+    }
+    let shared = Arc::new(build_shared_state(name));
+    shared.running.store(true, Ordering::Relaxed);
+    let (stop_tx, stop_rx) = tokio::sync::watch::channel(false);
+
+    println!(
+        "[ISSH-Agent] Starting host: deviceId={} gpu={} ({}x{}@{}Hz, {} monitor(s)) mac={}",
+        shared.device_id,
+        shared.gpu_name,
+        shared.width,
+        shared.height,
+        shared.refresh_rate,
+        shared.monitor_count,
+        shared.mac_address
+    );
+
+    let ctrl_c = tokio::spawn(async move {
+        let _ = tokio::signal::ctrl_c().await;
+        let _ = stop_tx.send(true);
+    });
+
+    run_host_loop(None, shared, server_url, token, access_code, Vec::new(), stop_rx).await;
+    ctrl_c.abort();
+    Ok(())
+}
+
+fn build_shared_state(custom_name: Option<String>) -> SharedState {
+    let hw = probe_display_hardware();
+    let device_id = load_or_create_device_id();
+    let default_name = custom_name
+        .filter(|s| !s.trim().is_empty())
+        .or_else(|| std::env::var("COMPUTERNAME").ok().filter(|s| !s.trim().is_empty()))
+        .unwrap_or_else(|| "Windows-PC".to_string());
+    SharedState {
+        device_id,
+        name: Mutex::new(default_name),
+        gpu_name: hw.gpu_name,
+        width: hw.width,
+        height: hw.height,
+        refresh_rate: hw.refresh_rate,
+        monitor_count: hw.monitor_count,
+        mac_address: detect_primary_mac_address(),
+        running: AtomicBool::new(false),
+        connected: AtomicBool::new(false),
+        active_sessions: AtomicUsize::new(0),
+        last_error: Mutex::new(None),
+    }
+}
+
+fn snapshot_info(shared: &SharedState) -> StreamHostInfo {
+    let name = shared
+        .name
+        .try_lock()
+        .map(|g| g.clone())
+        .unwrap_or_else(|_| "Windows-PC".to_string());
+    let last_error = shared.last_error.try_lock().ok().and_then(|g| g.clone());
+    StreamHostInfo {
+        supported: true,
+        device_id: shared.device_id.clone(),
+        name,
+        os_type: "windows".to_string(),
+        gpu_name: shared.gpu_name.clone(),
+        width: shared.width,
+        height: shared.height,
+        refresh_rate: shared.refresh_rate,
+        monitor_count: shared.monitor_count,
+        mac_address: shared.mac_address.clone(),
+        running: shared.running.load(Ordering::Relaxed),
+        connected: shared.connected.load(Ordering::Relaxed),
+        active_sessions: shared.active_sessions.load(Ordering::Relaxed),
+        last_error,
     }
 }
 
@@ -215,32 +300,14 @@ fn build_ws_url(server_url: &str, token: &str, device_id: &str) -> String {
     )
 }
 
-fn emit_status(app: &AppHandle, shared: &SharedState) {
-    let name = shared
-        .name
-        .try_lock()
-        .map(|g| g.clone())
-        .unwrap_or_else(|_| "Windows-PC".to_string());
-    let last_error = shared.last_error.try_lock().ok().and_then(|g| g.clone());
-    let info = StreamHostInfo {
-        supported: true,
-        device_id: shared.device_id.clone(),
-        name,
-        os_type: "windows".to_string(),
-        gpu_name: shared.gpu_name.clone(),
-        width: shared.width,
-        height: shared.height,
-        refresh_rate: shared.refresh_rate,
-        running: shared.running.load(Ordering::Relaxed),
-        connected: shared.connected.load(Ordering::Relaxed),
-        active_sessions: shared.active_sessions.load(Ordering::Relaxed),
-        last_error,
-    };
-    let _ = app.emit("stream-host-status", info);
+fn emit_status(app: &Option<AppHandle>, shared: &SharedState) {
+    if let Some(a) = app {
+        let _ = a.emit("stream-host-status", snapshot_info(shared));
+    }
 }
 
 async fn run_host_loop(
-    app: AppHandle,
+    app: Option<AppHandle>,
     shared: Arc<SharedState>,
     server_url: String,
     token: String,
@@ -260,27 +327,21 @@ async fn run_host_loop(
                 let (mut ws_sink, mut ws_read) = ws_stream.split();
                 let (out_tx, mut out_rx) = mpsc::unbounded_channel::<String>();
 
-                // Register device immediately
                 let name = shared.name.lock().await.clone();
-                let reg = SignalEnvelope {
-                    msg_type: "register".to_string(),
-                    session_id: None,
-                    device_id: Some(shared.device_id.clone()),
-                    name: Some(name),
-                    os_type: Some("windows".to_string()),
-                    gpu_name: Some(shared.gpu_name.clone()),
-                    width: Some(shared.width),
-                    height: Some(shared.height),
-                    refresh_rate: Some(shared.refresh_rate),
-                    local_ips: Some(detect_local_ips()),
-                    access_code: access_code.clone(),
-                    sdp: None,
-                    candidate: None,
-                    target_fps: None,
-                    max_bitrate_mbps: None,
-                    code: None,
-                    message: None,
-                };
+                let mut reg = SignalEnvelope::new("register");
+                reg.device_id = Some(shared.device_id.clone());
+                reg.name = Some(name);
+                reg.os_type = Some("windows".to_string());
+                reg.gpu_name = Some(shared.gpu_name.clone());
+                reg.width = Some(shared.width);
+                reg.height = Some(shared.height);
+                reg.refresh_rate = Some(shared.refresh_rate);
+                reg.monitor_count = Some(shared.monitor_count);
+                if !shared.mac_address.is_empty() {
+                    reg.mac_address = Some(shared.mac_address.clone());
+                }
+                reg.local_ips = Some(detect_local_ips());
+                reg.access_code = access_code.clone();
                 if let Ok(json) = serde_json::to_string(&reg) {
                     let _ = out_tx.send(json);
                 }
@@ -333,7 +394,6 @@ async fn run_host_loop(
                     }
                 }
 
-                // Tear down all active peers on disconnect/stop
                 {
                     let mut map = peers.lock().await;
                     for (_, peer) in map.drain() {
@@ -368,7 +428,7 @@ async fn run_host_loop(
 }
 
 async fn handle_signal_message(
-    app: &AppHandle,
+    app: &Option<AppHandle>,
     shared: &Arc<SharedState>,
     peers: &Arc<Mutex<HashMap<String, ActivePeer>>>,
     out_tx: &mpsc::UnboundedSender<String>,
@@ -376,6 +436,11 @@ async fn handle_signal_message(
     env: SignalEnvelope,
 ) {
     match env.msg_type.as_str() {
+        "wol" => {
+            if let Some(mac) = env.mac_address {
+                let _ = send_wol_magic_packet(&mac);
+            }
+        }
         "offer" => {
             let Some(session_id) = env.session_id.clone() else {
                 return;
@@ -400,49 +465,20 @@ async fn handle_signal_message(
             .await
             {
                 Ok(answer_sdp) => {
-                    let reply = SignalEnvelope {
-                        msg_type: "answer".to_string(),
-                        session_id: Some(session_id),
-                        device_id: Some(shared.device_id.clone()),
-                        name: None,
-                        os_type: None,
-                        gpu_name: None,
-                        width: None,
-                        height: None,
-                        refresh_rate: None,
-                        local_ips: None,
-                        access_code: None,
-                        sdp: Some(answer_sdp),
-                        candidate: None,
-                        target_fps: None,
-                        max_bitrate_mbps: None,
-                        code: None,
-                        message: None,
-                    };
+                    let mut reply = SignalEnvelope::new("answer");
+                    reply.session_id = Some(session_id);
+                    reply.device_id = Some(shared.device_id.clone());
+                    reply.sdp = Some(answer_sdp);
                     if let Ok(json) = serde_json::to_string(&reply) {
                         let _ = out_tx.send(json);
                     }
                 }
                 Err(err) => {
-                    let reply = SignalEnvelope {
-                        msg_type: "error".to_string(),
-                        session_id: Some(session_id),
-                        device_id: Some(shared.device_id.clone()),
-                        name: None,
-                        os_type: None,
-                        gpu_name: None,
-                        width: None,
-                        height: None,
-                        refresh_rate: None,
-                        local_ips: None,
-                        access_code: None,
-                        sdp: None,
-                        candidate: None,
-                        target_fps: None,
-                        max_bitrate_mbps: None,
-                        code: Some("PEER_INIT_FAILED".to_string()),
-                        message: Some(err),
-                    };
+                    let mut reply = SignalEnvelope::new("error");
+                    reply.session_id = Some(session_id);
+                    reply.device_id = Some(shared.device_id.clone());
+                    reply.code = Some("PEER_INIT_FAILED".to_string());
+                    reply.message = Some(err);
                     if let Ok(json) = serde_json::to_string(&reply) {
                         let _ = out_tx.send(json);
                     }
@@ -474,7 +510,7 @@ async fn handle_signal_message(
 
 #[allow(clippy::too_many_arguments)]
 async fn create_peer_session(
-    app: AppHandle,
+    app: Option<AppHandle>,
     shared: Arc<SharedState>,
     peers: Arc<Mutex<HashMap<String, ActivePeer>>>,
     out_tx: mpsc::UnboundedSender<String>,
@@ -544,7 +580,6 @@ async fn create_peer_session(
         .await
         .map_err(|e| format!("add_track: {e}"))?;
 
-    // Relay local ICE candidates to signaling server
     let out_tx_ice = out_tx.clone();
     let sid_ice = session_id.clone();
     let dev_ice = shared.device_id.clone();
@@ -555,25 +590,10 @@ async fn create_peer_session(
         Box::pin(async move {
             if let Some(c) = cand {
                 if let Ok(init) = c.to_json() {
-                    let msg = SignalEnvelope {
-                        msg_type: "ice".to_string(),
-                        session_id: Some(sid_ice),
-                        device_id: Some(dev_ice),
-                        name: None,
-                        os_type: None,
-                        gpu_name: None,
-                        width: None,
-                        height: None,
-                        refresh_rate: None,
-                        local_ips: None,
-                        access_code: None,
-                        sdp: None,
-                        candidate: Some(init),
-                        target_fps: None,
-                        max_bitrate_mbps: None,
-                        code: None,
-                        message: None,
-                    };
+                    let mut msg = SignalEnvelope::new("ice");
+                    msg.session_id = Some(sid_ice);
+                    msg.device_id = Some(dev_ice);
+                    msg.candidate = Some(init);
                     if let Ok(json) = serde_json::to_string(&msg) {
                         let _ = out_tx_ice.send(json);
                     }
@@ -585,21 +605,139 @@ async fn create_peer_session(
     let stop_flag = Arc::new(AtomicBool::new(false));
     let desired_fps = Arc::new(AtomicU32::new(target_fps));
     let desired_bitrate = Arc::new(AtomicU32::new(bitrate_mbps));
+    let desired_monitor = Arc::new(AtomicU32::new(0));
+    let force_keyframe = Arc::new(AtomicBool::new(true));
+    let audio_enabled = Arc::new(AtomicBool::new(true));
+    let last_clipboard = Arc::new(std::sync::Mutex::new(String::new()));
 
-    // Handle control DataChannel for mouse/keyboard/quality updates
+    // Handle both `control` and `audio` DataChannels
     let fps_ctrl = desired_fps.clone();
     let br_ctrl = desired_bitrate.clone();
+    let mon_ctrl = desired_monitor.clone();
+    let kf_ctrl = force_keyframe.clone();
+    let aud_ctrl = audio_enabled.clone();
+    let stop_dc = stop_flag.clone();
+    let shared_dc = shared.clone();
+    let clip_dc = last_clipboard.clone();
+    let rt_dc = tokio::runtime::Handle::current();
+
     pc.on_data_channel(Box::new(move |dc| {
+        let label = dc.label().to_string();
         let fps_ctrl = fps_ctrl.clone();
         let br_ctrl = br_ctrl.clone();
+        let mon_ctrl = mon_ctrl.clone();
+        let kf_ctrl = kf_ctrl.clone();
+        let aud_ctrl = aud_ctrl.clone();
+        let stop_dc = stop_dc.clone();
+        let shared_dc = shared_dc.clone();
+        let clip_dc = clip_dc.clone();
+        let rt_dc = rt_dc.clone();
+
         Box::pin(async move {
+            if label == "audio" {
+                let dc_audio = dc.clone();
+                let stop_audio = stop_dc.clone();
+                let aud_flag = aud_ctrl.clone();
+                let rt_audio = rt_dc.clone();
+                dc.on_open(Box::new(move || {
+                    let dc_audio = dc_audio.clone();
+                    let stop_audio = stop_audio.clone();
+                    let aud_flag = aud_flag.clone();
+                    let rt_audio = rt_audio.clone();
+                    Box::pin(async move {
+                        let _ = std::thread::Builder::new()
+                            .name("issh-stream-audio".into())
+                            .spawn(move || {
+                                run_wasapi_loopback_loop(stop_audio, aud_flag, |chunk| {
+                                    let dc_send = dc_audio.clone();
+                                    let _ = rt_audio.block_on(async move {
+                                        let _ = dc_send.send(&Bytes::from(chunk)).await;
+                                    });
+                                });
+                            });
+                    })
+                }));
+                return;
+            }
+
+            // `control` DataChannel: send host_meta + watch clipboard on open
+            let dc_open = dc.clone();
+            let stop_clip = stop_dc.clone();
+            let clip_watch = clip_dc.clone();
+            let mon_count = shared_dc.monitor_count;
+            let host_w = shared_dc.width;
+            let host_h = shared_dc.height;
+            let host_hz = shared_dc.refresh_rate;
+            dc.on_open(Box::new(move || {
+                let dc_open = dc_open.clone();
+                let stop_clip = stop_clip.clone();
+                let clip_watch = clip_watch.clone();
+                Box::pin(async move {
+                    let meta = serde_json::json!({
+                        "type": "host_meta",
+                        "monitorCount": mon_count,
+                        "width": host_w,
+                        "height": host_h,
+                        "refreshRate": host_hz,
+                    });
+                    let _ = dc_open.send_text(meta.to_string()).await;
+
+                    // Lightweight host -> viewer clipboard sync loop
+                    tokio::spawn(async move {
+                        let mut interval = tokio::time::interval(Duration::from_millis(700));
+                        while !stop_clip.load(Ordering::Relaxed) {
+                            interval.tick().await;
+                            let current = tokio::task::spawn_blocking(|| {
+                                arboard::Clipboard::new()
+                                    .ok()
+                                    .and_then(|mut cb| cb.get_text().ok())
+                            })
+                            .await
+                            .ok()
+                            .flatten();
+
+                            if let Some(txt) = current {
+                                if !txt.is_empty() && txt.len() <= 64 * 1024 {
+                                    let changed = {
+                                        let mut guard = clip_watch.lock().unwrap();
+                                        if *guard != txt {
+                                            *guard = txt.clone();
+                                            true
+                                        } else {
+                                            false
+                                        }
+                                    };
+                                    if changed {
+                                        let payload = serde_json::json!({
+                                            "type": "clipboard_update",
+                                            "text": txt,
+                                        });
+                                        if dc_open.send_text(payload.to_string()).await.is_err() {
+                                            break;
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    });
+                })
+            }));
+
+            let clip_in = clip_dc.clone();
             dc.on_message(Box::new(move |msg: DataChannelMessage| {
                 let fps_ctrl = fps_ctrl.clone();
                 let br_ctrl = br_ctrl.clone();
+                let mon_ctrl = mon_ctrl.clone();
+                let kf_ctrl = kf_ctrl.clone();
+                let aud_ctrl = aud_ctrl.clone();
+                let clip_in = clip_in.clone();
                 Box::pin(async move {
                     if let Ok(text) = std::str::from_utf8(&msg.data) {
                         if let Ok(cmd) = serde_json::from_str::<ControlCommand>(text) {
                             match &cmd {
+                                ControlCommand::RequestKeyframe => {
+                                    kf_ctrl.store(true, Ordering::Relaxed);
+                                }
                                 ControlCommand::SetQuality { fps, bitrate_mbps } => {
                                     if let Some(f) = fps {
                                         fps_ctrl.store((*f).clamp(15, 240), Ordering::Relaxed);
@@ -607,6 +745,25 @@ async fn create_peer_session(
                                     if let Some(b) = bitrate_mbps {
                                         br_ctrl.store((*b).clamp(2, 80), Ordering::Relaxed);
                                     }
+                                    kf_ctrl.store(true, Ordering::Relaxed);
+                                }
+                                ControlCommand::SwitchMonitor { index } => {
+                                    mon_ctrl.store(*index, Ordering::Relaxed);
+                                    kf_ctrl.store(true, Ordering::Relaxed);
+                                }
+                                ControlCommand::SetAudio { enabled } => {
+                                    aud_ctrl.store(*enabled, Ordering::Relaxed);
+                                }
+                                ControlCommand::ClipboardSet { text } => {
+                                    if let Ok(mut guard) = clip_in.lock() {
+                                        *guard = text.clone();
+                                    }
+                                    let t = text.clone();
+                                    let _ = tokio::task::spawn_blocking(move || {
+                                        if let Ok(mut cb) = arboard::Clipboard::new() {
+                                            let _ = cb.set_text(t);
+                                        }
+                                    });
                                 }
                                 _ => apply_input_command(&cmd),
                             }
@@ -617,7 +774,6 @@ async fn create_peer_session(
         })
     }));
 
-    // Clean up on peer disconnect/failure
     let stop_state = stop_flag.clone();
     let peers_state = peers.clone();
     let shared_state = shared.clone();
@@ -660,7 +816,6 @@ async fn create_peer_session(
         .await
         .map_err(|e| format!("set_local_description: {e}"))?;
 
-    // Register peer and spawn dedicated DXGI capture + H.264 encode thread
     {
         let mut map = peers.lock().await;
         map.insert(
@@ -686,6 +841,8 @@ async fn create_peer_session(
                 stop_worker,
                 desired_fps,
                 desired_bitrate,
+                desired_monitor,
+                force_keyframe,
             );
         })
         .map_err(|e| format!("spawn capture thread: {e}"))?;
@@ -699,8 +856,11 @@ fn capture_and_encode_loop(
     stop: Arc<AtomicBool>,
     desired_fps: Arc<AtomicU32>,
     desired_bitrate_mbps: Arc<AtomicU32>,
+    desired_monitor: Arc<AtomicU32>,
+    force_keyframe: Arc<AtomicBool>,
 ) {
-    let mut capturer = match DxgiCapturer::new() {
+    let mut cur_mon = desired_monitor.load(Ordering::Relaxed);
+    let mut capturer = match DxgiCapturer::new_for_output(cur_mon) {
         Ok(c) => c,
         Err(_) => return,
     };
@@ -716,6 +876,15 @@ fn capture_and_encode_loop(
     };
 
     while !stop.load(Ordering::Relaxed) {
+        let target_mon = desired_monitor.load(Ordering::Relaxed);
+        if target_mon != cur_mon {
+            if let Ok(new_cap) = DxgiCapturer::new_for_output(target_mon) {
+                capturer = new_cap;
+                cur_mon = target_mon;
+                force_keyframe.store(true, Ordering::Relaxed);
+            }
+        }
+
         let target_fps = desired_fps.load(Ordering::Relaxed).clamp(15, 240);
         let target_br = desired_bitrate_mbps.load(Ordering::Relaxed).clamp(2, 80);
         let frame_interval = Duration::from_micros(1_000_000 / target_fps as u64);
@@ -734,7 +903,11 @@ fn capture_and_encode_loop(
                         cur_h = eh;
                         cur_fps = target_fps;
                         cur_br = target_br;
+                        force_keyframe.store(true, Ordering::Relaxed);
                     }
+                }
+                if force_keyframe.swap(false, Ordering::Relaxed) {
+                    encoder.force_keyframe();
                 }
                 if let Ok(Some(annexb)) = encoder.encode_bgra(bgra, w, h) {
                     let sample = Sample {
@@ -746,13 +919,12 @@ fn capture_and_encode_loop(
                     let _ = rt.block_on(async move { t.write_sample(&sample).await });
                 }
             }
-            Ok(None) => {
-                // Static desktop — no frame change
-            }
+            Ok(None) => {}
             Err(e) if e == "DXGI_ACCESS_LOST" => {
                 std::thread::sleep(Duration::from_millis(120));
-                if let Ok(c) = DxgiCapturer::new() {
+                if let Ok(c) = DxgiCapturer::new_for_output(cur_mon) {
                     capturer = c;
+                    force_keyframe.store(true, Ordering::Relaxed);
                 }
             }
             Err(_) => {

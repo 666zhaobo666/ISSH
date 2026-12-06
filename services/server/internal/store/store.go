@@ -89,21 +89,23 @@ type AdminStats struct {
 }
 
 type StreamDevice struct {
-	DeviceID    string   `json:"deviceId"`
-	UserID      string   `json:"-"`
-	Name        string   `json:"name"`
-	OSType      string   `json:"osType"`
-	GPUName     string   `json:"gpuName"`
-	Width       int      `json:"width"`
-	Height      int      `json:"height"`
-	RefreshRate int      `json:"refreshRate"`
-	LocalIPs    []string `json:"localIps"`
-	AccessHash  string   `json:"-"`
-	HasAccess   bool     `json:"hasAccessCode"`
-	Online      bool     `json:"online"`
-	LastSeenAt  int64    `json:"lastSeenAt"`
-	CreatedAt   int64    `json:"createdAt"`
-	UpdatedAt   int64    `json:"updatedAt"`
+	DeviceID     string   `json:"deviceId"`
+	UserID       string   `json:"-"`
+	Name         string   `json:"name"`
+	OSType       string   `json:"osType"`
+	GPUName      string   `json:"gpuName"`
+	Width        int      `json:"width"`
+	Height       int      `json:"height"`
+	RefreshRate  int      `json:"refreshRate"`
+	MonitorCount int      `json:"monitorCount"`
+	MacAddress   string   `json:"macAddress"`
+	LocalIPs     []string `json:"localIps"`
+	AccessHash   string   `json:"-"`
+	HasAccess    bool     `json:"hasAccessCode"`
+	Online       bool     `json:"online"`
+	LastSeenAt   int64    `json:"lastSeenAt"`
+	CreatedAt    int64    `json:"createdAt"`
+	UpdatedAt    int64    `json:"updatedAt"`
 }
 
 // Store abstracts persistence so SQLite can be swapped for PostgreSQL/MySQL later.

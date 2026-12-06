@@ -14,6 +14,7 @@ import {
   Lock,
   Play,
   Plus,
+  Power,
   Radio,
   Search,
   Server,
@@ -31,6 +32,7 @@ import {
   startStreamHost,
   stopStreamHost,
   streamPresenceHub,
+  triggerStreamWOL,
   writeStreamHostPrefs,
   type StreamHostInfo,
 } from '../transport/streamClient';
@@ -116,6 +118,29 @@ export function HostsManagerPane({
   const [hostBusy, setHostBusy] = useState(false);
   const [hostError, setHostError] = useState<string | null>(null);
   const [copiedDeviceId, setCopiedDeviceId] = useState(false);
+  const [wolMessage, setWolMessage] = useState<string | null>(null);
+
+  const handleWakeHost = async (h: HostConfig) => {
+    const devId = h.stream?.deviceId || h.host;
+    if (!devId) return;
+    setWolMessage(`正在向「${h.name}」发送 WOL 唤醒魔术包...`);
+    try {
+      const res = await triggerStreamWOL(devId);
+      const via = [
+        res.localSent ? '本机局域网' : '',
+        res.relayedTo > 0 ? `${res.relayedTo} 台在线辅助主机` : '',
+      ]
+        .filter(Boolean)
+        .join(' + ');
+      setWolMessage(
+        `已向 ${h.name} (${res.macAddress}) 发送唤醒包${via ? `（经由 ${via}）` : ''}，请等待设备开机上线`,
+      );
+      setTimeout(() => setWolMessage(null), 5000);
+    } catch (err) {
+      setWolMessage(`唤醒失败：${err instanceof Error ? err.message : String(err)}`);
+      setTimeout(() => setWolMessage(null), 5000);
+    }
+  };
 
   // Subscribe to real-time online/offline status for saved stream hosts
   useEffect(() => {
@@ -537,6 +562,20 @@ export function HostsManagerPane({
         </div>
       )}
 
+      {/* WOL feedback banner */}
+      {wolMessage && (
+        <div className="mb-2 flex items-center justify-between rounded-lg border border-sky-500/30 bg-sky-500/10 px-3 py-1.5 text-xs text-sky-200">
+          <span>{wolMessage}</span>
+          <button
+            type="button"
+            onClick={() => setWolMessage(null)}
+            className="ml-2 text-sky-300 hover:text-white"
+          >
+            ✕
+          </button>
+        </div>
+      )}
+
       {/* Host List / Cards */}
       {filtered.length === 0 ? (
         <div className="flex flex-1 flex-col items-center justify-center gap-3 rounded-xl border border-dashed border-white/10 text-slate-500">
@@ -639,14 +678,26 @@ export function HostsManagerPane({
                 >
                   <Trash2 className="h-3.5 w-3.5" />
                 </button>
-                <button
-                  type="button"
-                  onClick={() => onConnect(h)}
-                  className="jelly-press ml-1 flex shrink-0 items-center gap-1 whitespace-nowrap rounded-md border border-emerald-500/40 bg-emerald-500/20 px-2.5 py-1 text-[11px] font-medium text-emerald-300 transition hover:bg-emerald-500 hover:text-white"
-                >
-                  <Play className="h-3 w-3 shrink-0" />
-                  连接
-                </button>
+                {h.protocol === 'stream' && !streamPresence[h.stream?.deviceId || h.host] ? (
+                  <button
+                    type="button"
+                    onClick={() => void handleWakeHost(h)}
+                    className="jelly-press ml-1 flex shrink-0 items-center gap-1 whitespace-nowrap rounded-md border border-amber-500/40 bg-amber-500/15 px-2.5 py-1 text-[11px] font-medium text-amber-300 transition hover:bg-amber-500 hover:text-slate-950"
+                    title="通过 Wake-on-LAN 远程唤醒开机"
+                  >
+                    <Power className="h-3 w-3 shrink-0" />
+                    唤醒
+                  </button>
+                ) : (
+                  <button
+                    type="button"
+                    onClick={() => onConnect(h)}
+                    className="jelly-press ml-1 flex shrink-0 items-center gap-1 whitespace-nowrap rounded-md border border-emerald-500/40 bg-emerald-500/20 px-2.5 py-1 text-[11px] font-medium text-emerald-300 transition hover:bg-emerald-500 hover:text-white"
+                  >
+                    <Play className="h-3 w-3 shrink-0" />
+                    连接
+                  </button>
+                )}
               </div>
             </div>
           ))}
@@ -787,14 +838,26 @@ export function HostsManagerPane({
                   >
                     <Trash2 className="h-3.5 w-3.5" />
                   </button>
-                  <button
-                    type="button"
-                    onClick={() => onConnect(h)}
-                    className="jelly-press ml-1 flex shrink-0 items-center gap-1 whitespace-nowrap rounded-md border border-emerald-500/40 bg-emerald-500/20 px-2.5 py-1 text-[11px] font-medium text-emerald-300 transition hover:bg-emerald-500 hover:text-white"
-                  >
-                    <Play className="h-3 w-3 shrink-0" />
-                    连接
-                  </button>
+                  {h.protocol === 'stream' && !streamPresence[h.stream?.deviceId || h.host] ? (
+                    <button
+                      type="button"
+                      onClick={() => void handleWakeHost(h)}
+                      className="jelly-press ml-1 flex shrink-0 items-center gap-1 whitespace-nowrap rounded-md border border-amber-500/40 bg-amber-500/15 px-2.5 py-1 text-[11px] font-medium text-amber-300 transition hover:bg-amber-500 hover:text-slate-950"
+                      title="通过 Wake-on-LAN 远程唤醒开机"
+                    >
+                      <Power className="h-3 w-3 shrink-0" />
+                      唤醒
+                    </button>
+                  ) : (
+                    <button
+                      type="button"
+                      onClick={() => onConnect(h)}
+                      className="jelly-press ml-1 flex shrink-0 items-center gap-1 whitespace-nowrap rounded-md border border-emerald-500/40 bg-emerald-500/20 px-2.5 py-1 text-[11px] font-medium text-emerald-300 transition hover:bg-emerald-500 hover:text-white"
+                    >
+                      <Play className="h-3 w-3 shrink-0" />
+                      连接
+                    </button>
+                  )}
                 </div>
               </div>
             </div>

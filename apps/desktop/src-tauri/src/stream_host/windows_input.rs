@@ -21,6 +21,9 @@ pub enum ControlCommand {
     Combo { name: String },
     RequestKeyframe,
     SetQuality { fps: Option<u32>, bitrate_mbps: Option<u32> },
+    SwitchMonitor { index: u32 },
+    SetAudio { enabled: bool },
+    ClipboardSet { text: String },
 }
 
 fn send_inputs(inputs: &[INPUT]) {
@@ -175,7 +178,11 @@ pub fn apply_input_command(cmd: &ControlCommand) {
             }
             send_inputs(&list);
         }
-        ControlCommand::RequestKeyframe | ControlCommand::SetQuality { .. } => {}
+        ControlCommand::RequestKeyframe
+        | ControlCommand::SetQuality { .. }
+        | ControlCommand::SwitchMonitor { .. }
+        | ControlCommand::SetAudio { .. }
+        | ControlCommand::ClipboardSet { .. } => {}
     }
 }
 
