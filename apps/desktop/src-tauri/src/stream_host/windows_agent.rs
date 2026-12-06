@@ -72,6 +72,8 @@ impl WindowsStreamHost {
 
         let info_arc = Arc::clone(&self.info);
         tokio::spawn(async move {
+            // Auto-upgrade Apollo display config so virtual screen runs in exclusive 1:1 native resolution
+            let _ = tokio::task::spawn_blocking(windows_service::ensure_optimal_display_config).await;
             run_host_control_loop(Some(app), info_arc, req, stop_rx).await;
         });
 

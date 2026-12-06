@@ -50,6 +50,7 @@ interface StreamPrefs {
   muteHostAudio: boolean;
   enableGamepad: boolean;
   enableClipboard: boolean;
+  enableYuv444: boolean;
 }
 
 function loadStreamPrefs(hostId: string): StreamPrefs {
@@ -59,12 +60,13 @@ function loadStreamPrefs(hostId: string): StreamPrefs {
       return {
         resolution: 'auto',
         fps: 0,
-        bitrateMbps: 40,
+        bitrateMbps: 80,
         displayMode: 'borderless',
         enableAudio: true,
         muteHostAudio: true,
         enableGamepad: true,
         enableClipboard: true,
+        enableYuv444: false,
         ...(JSON.parse(raw) as Partial<StreamPrefs>),
       };
     }
@@ -74,12 +76,13 @@ function loadStreamPrefs(hostId: string): StreamPrefs {
   return {
     resolution: 'auto',
     fps: 0,
-    bitrateMbps: 40,
+    bitrateMbps: 80,
     displayMode: 'borderless',
     enableAudio: true,
     muteHostAudio: true,
     enableGamepad: true,
     enableClipboard: true,
+    enableYuv444: false,
   };
 }
 
@@ -217,6 +220,7 @@ export function StreamPane({ host, isMobile, onStatusChange }: StreamPaneProps) 
         enableAudio: p.enableAudio,
         muteHostAudio: p.muteHostAudio,
         enableGamepad: p.enableGamepad,
+        enableYuv444: p.enableYuv444,
       });
       setStreaming(true);
       setStatus('connected');
@@ -619,6 +623,22 @@ export function StreamPane({ host, isMobile, onStatusChange }: StreamPaneProps) 
               <JellySwitch
                 checked={prefs.enableAudio}
                 onChange={(v) => updatePrefs({ enableAudio: v })}
+              />
+            </div>
+
+            <div className="flex items-center justify-between py-2.5">
+              <div className="flex items-center gap-2.5">
+                <Monitor className="h-4 w-4 text-violet-400" />
+                <div>
+                  <div className="text-xs font-medium text-slate-200">文字超清锐利模式（无损色度 4:4:4）</div>
+                  <div className="text-[11px] text-slate-500">
+                    消除彩色小字边缘发虚，适合代码与文档办公（需双方显卡支持硬解，卡顿时可关闭）
+                  </div>
+                </div>
+              </div>
+              <JellySwitch
+                checked={prefs.enableYuv444}
+                onChange={(v) => updatePrefs({ enableYuv444: v })}
               />
             </div>
 

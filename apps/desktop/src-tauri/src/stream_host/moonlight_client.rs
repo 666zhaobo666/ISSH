@@ -441,6 +441,7 @@ pub struct StreamLaunchRequest {
     pub enable_audio: bool,
     pub mute_host_audio: bool,
     pub enable_gamepad: bool,
+    pub enable_yuv444: bool,
 }
 
 static ACTIVE_CLIENT: Mutex<Option<Child>> = Mutex::new(None);
@@ -518,6 +519,12 @@ pub fn launch_stream_session(
         args.push("--multi-controller".into());
     } else {
         args.push("--no-multi-controller".into());
+    }
+
+    if req.enable_yuv444 {
+        args.push("--yuv444".into());
+    } else {
+        args.push("--no-yuv444".into());
     }
 
     args.push("stream".into());

@@ -64,6 +64,7 @@ export interface StreamLaunchOptions {
   enableAudio: boolean;
   muteHostAudio: boolean;
   enableGamepad: boolean;
+  enableYuv444?: boolean;
 }
 
 export interface RemoteHostHandshakeMeta {

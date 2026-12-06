@@ -302,6 +302,10 @@ try {{
     'origin_web_ui_allowed' = 'pc'
     'upnp' = 'disabled'
     'gamepad' = 'auto'
+    'headless_mode' = 'enabled'
+    'dd_configuration_option' = 'ensure_only_display'
+    'dd_resolution_option' = 'auto'
+    'dd_refresh_rate_option' = 'auto'
   }}
   foreach ($k in $kv.Keys) {{
     $val = $kv[$k]
@@ -494,6 +498,48 @@ Write-Output 'PAIR_OK'
             if !stderr.is_empty() { stderr } else { stdout }
         ))
     }
+}
+
+/// Ensures existing Apollo installations have exclusive virtual display mode enabled
+/// (`dd_configuration_option = ensure_only_display`, `headless_mode = enabled`, `dd_resolution_option = auto`,
+/// `dd_refresh_rate_option = auto`) so Windows never duplicates a lower-res physical screen onto the virtual display.
+pub fn ensure_optimal_display_config() {
+    let Some(creds) = load_host_creds() else {
+        return;
+    };
+    let ps = format!(
+        r#"$ErrorActionPreference = 'SilentlyContinue'
+add-type @"
+using System.Net;
+using System.Security.Cryptography.X509Certificates;
+public class TrustAllCfgPolicy : ICertificatePolicy {{
+    public bool CheckValidationResult(ServicePoint srvPoint, X509Certificate certificate, WebRequest request, int certificateProblem) {{ return true; }}
+}}
+"@
+[System.Net.ServicePointManager]::CertificatePolicy = New-Object TrustAllCfgPolicy
+[Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12
+$loginBody = (@{{ username = '{user}'; password = '{pass}' }} | ConvertTo-Json -Compress)
+$null = Invoke-WebRequest -UseBasicParsing -Uri 'https://127.0.0.1:47990/api/login' -Method Post -ContentType 'application/json' -Body $loginBody -SessionVariable sess -TimeoutSec 5
+if (-not $sess) {{ exit 0 }}
+$cfg = Invoke-RestMethod -Uri 'https://127.0.0.1:47990/api/config' -WebSession $sess -TimeoutSec 5
+if ($cfg.dd_configuration_option -eq 'ensure_only_display' -and $cfg.headless_mode -eq 'enabled') {{ exit 0 }}
+$patch = @{{
+  headless_mode = 'enabled'
+  dd_configuration_option = 'ensure_only_display'
+  dd_resolution_option = 'auto'
+  dd_refresh_rate_option = 'auto'
+}} | ConvertTo-Json -Compress
+$null = Invoke-RestMethod -Uri 'https://127.0.0.1:47990/api/config' -Method Post -WebSession $sess -ContentType 'application/json' -Body $patch -TimeoutSec 5
+$null = Invoke-RestMethod -Uri 'https://127.0.0.1:47990/api/restart' -Method Post -WebSession $sess -TimeoutSec 5
+"#,
+        user = creds.username.replace('\'', "''"),
+        pass = creds.password.replace('\'', "''"),
+    );
+
+    let _ = std::process::Command::new("powershell")
+        .args(["-NoProfile", "-ExecutionPolicy", "Bypass", "-Command", &ps])
+        .creation_flags(CREATE_NO_WINDOW_FLAG)
+        .output();
 }
 
 /// Kept as no-op compatibility entrypoints for `--service` / `--host-worker` CLI args.

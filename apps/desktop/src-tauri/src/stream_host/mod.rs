@@ -100,6 +100,8 @@ pub struct StreamLaunchDto {
     pub enable_audio: bool,
     pub mute_host_audio: bool,
     pub enable_gamepad: bool,
+    #[serde(default)]
+    pub enable_yuv444: bool,
 }
 
 pub struct StreamHostManager {
@@ -422,6 +424,7 @@ pub async fn stream_client_launch(
             enable_audio: req.enable_audio,
             mute_host_audio: req.mute_host_audio,
             enable_gamepad: req.enable_gamepad,
+            enable_yuv444: req.enable_yuv444,
         };
         tokio::task::spawn_blocking(move || {
             moonlight_client::launch_stream_session(&app, launch_req)
