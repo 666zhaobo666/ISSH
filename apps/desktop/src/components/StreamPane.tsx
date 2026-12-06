@@ -19,7 +19,11 @@ import {
 } from 'lucide-react';
 import type { ConnectionStatus, HostConfig } from '@issh/core';
 import { isTauriRuntime } from '../transport/runtime';
-import { StreamViewerSession, type StreamStats } from '../transport/streamClient';
+import {
+  StreamViewerSession,
+  type StreamHostDiag,
+  type StreamStats,
+} from '../transport/streamClient';
 import { RdpAudioPlayer } from '../utils/rdpAudioPlayer';
 import { isTouchDevice } from '../utils/touchEnv';
 
@@ -68,6 +72,7 @@ export function StreamPane({
   const [clipboardSync, setClipboardSync] = useState<boolean>(host.stream?.clipboard !== false);
   const [monitorCount, setMonitorCount] = useState<number>(1);
   const [activeMonitor, setActiveMonitor] = useState<number>(0);
+  const [hostDiag, setHostDiag] = useState<StreamHostDiag | null>(null);
   const audioEnabledRef = useRef(audioEnabled);
   const clipboardSyncRef = useRef(clipboardSync);
   audioEnabledRef.current = audioEnabled;
@@ -162,6 +167,9 @@ export function StreamPane({
           if (!cancelled && meta.monitorCount > 0) {
             setMonitorCount(meta.monitorCount);
           }
+        },
+        onHostDiag: (diag) => {
+          if (!cancelled) setHostDiag(diag);
         },
         onClipboardUpdate: (text) => {
           if (cancelled || !clipboardSyncRef.current || !text) return;
@@ -687,6 +695,19 @@ export function StreamPane({
               : 'max-h-none max-w-none'
           }
         />
+
+        {/* Host diagnostic overlay when connected with 0 FPS */}
+        {status === 'connected' && stats.fps === 0 && (hostDiag?.error || hostDiag) && (
+          <div className="pointer-events-none absolute bottom-4 left-4 z-20 rounded-lg border border-white/15 bg-[#0d1117]/90 px-3 py-2 text-[11px] text-slate-300 backdrop-blur">
+            {hostDiag.error ? (
+              <span style={{ color: '#fda4af' }}>被控端提示：{hostDiag.error}</span>
+            ) : (
+              <span>
+                被控端抓屏模式：{hostDiag.captureMode.toUpperCase()} · {hostDiag.width}×{hostDiag.height} · 已发帧 {hostDiag.framesSent}
+              </span>
+            )}
+          </div>
+        )}
 
         {/* Connecting / Error overlay */}
         {status !== 'connected' && (

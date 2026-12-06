@@ -9,7 +9,7 @@ use windows::Win32::Graphics::Direct3D11::{
     D3D11_MAP_READ, D3D11_SDK_VERSION, D3D11_TEXTURE2D_DESC, D3D11_USAGE_STAGING,
 };
 use windows::Win32::Graphics::Dxgi::{
-    CreateDXGIFactory1, IDXGIAdapter1, IDXGIFactory1, IDXGIOutput1, IDXGIOutputDuplication,
+    CreateDXGIFactory1, IDXGIFactory1, IDXGIOutput1, IDXGIOutputDuplication,
     DXGI_ERROR_ACCESS_LOST, DXGI_ERROR_WAIT_TIMEOUT, DXGI_OUTDUPL_FRAME_INFO,
 };
 use windows::Win32::Graphics::Gdi::{
@@ -130,13 +130,24 @@ impl DxgiCapturer {
         unsafe {
             let factory: IDXGIFactory1 =
                 CreateDXGIFactory1().map_err(|e| format!("CreateDXGIFactory1: {e}"))?;
-            let adapter: IDXGIAdapter1 = factory
-                .EnumAdapters1(0)
-                .map_err(|e| format!("EnumAdapters1: {e}"))?;
-            let output = adapter
-                .EnumOutputs(output_index)
-                .or_else(|_| adapter.EnumOutputs(0))
-                .map_err(|e| format!("EnumOutputs: {e}"))?;
+
+            // Collect all (adapter, output) pairs across every GPU adapter (handles Optimus/hybrid GPUs)
+            let mut candidates = Vec::new();
+            let mut adapter_idx = 0u32;
+            while let Ok(adapter) = factory.EnumAdapters1(adapter_idx) {
+                let mut out_idx = 0u32;
+                while let Ok(output) = adapter.EnumOutputs(out_idx) {
+                    candidates.push((adapter.clone(), output));
+                    out_idx += 1;
+                }
+                adapter_idx += 1;
+            }
+            if candidates.is_empty() {
+                return Err("No DXGI display outputs found on any GPU adapter".to_string());
+            }
+
+            let target = (output_index as usize).min(candidates.len() - 1);
+            let (adapter, output) = &candidates[target];
             let output1: IDXGIOutput1 = output
                 .cast()
                 .map_err(|e| format!("Cast IDXGIOutput1: {e}"))?;
@@ -149,7 +160,7 @@ impl DxgiCapturer {
             let mut device: Option<ID3D11Device> = None;
             let mut context: Option<ID3D11DeviceContext> = None;
             D3D11CreateDevice(
-                &adapter,
+                adapter,
                 D3D_DRIVER_TYPE_UNKNOWN,
                 HMODULE::default(),
                 D3D11_CREATE_DEVICE_BGRA_SUPPORT,
@@ -256,64 +267,95 @@ impl DxgiCapturer {
         }
     }
 
-    /// Fallback GDI BitBlt capture of the primary screen for when DXGI AcquireNextFrame
-    /// has not yet seen a desktop change on an idle machine.
+    /// Fallback GDI BitBlt capture of the primary screen.
     pub fn capture_gdi_bgra(&mut self) -> Result<(&[u8], u32, u32), String> {
-        unsafe {
-            let w = GetSystemMetrics(SM_CXSCREEN).max(1) as i32;
-            let h = GetSystemMetrics(SM_CYSCREEN).max(1) as i32;
-            let hdc_screen = GetDC(None);
-            if hdc_screen.is_invalid() {
-                return Err("GetDC failed".to_string());
-            }
-            let hdc_mem = CreateCompatibleDC(Some(hdc_screen));
-            let hbmp = CreateCompatibleBitmap(hdc_screen, w, h);
-            let old = SelectObject(hdc_mem, hbmp.into());
-            let ok = BitBlt(hdc_mem, 0, 0, w, h, Some(hdc_screen), 0, 0, SRCCOPY).is_ok();
+        let (w, h) = capture_primary_gdi_into(&mut self.bgra_buf)?;
+        self.width = w;
+        self.height = h;
+        Ok((&self.bgra_buf, w, h))
+    }
+}
 
-            let uw = w as u32;
-            let uh = h as u32;
-            self.bgra_buf.resize((uw * uh * 4) as usize, 0);
+/// Standalone GDI desktop capturer used whenever DXGI Desktop Duplication is unavailable
+/// (e.g., after an RDP session, on certain hybrid-GPU states, or headless virtual displays).
+pub struct GdiCapturer {
+    pub width: u32,
+    pub height: u32,
+    bgra_buf: Vec<u8>,
+}
 
-            if ok {
-                let mut bmi = BITMAPINFO {
-                    bmiHeader: BITMAPINFOHEADER {
-                        biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32,
-                        biWidth: w,
-                        biHeight: -h, // top-down BGRA
-                        biPlanes: 1,
-                        biBitCount: 32,
-                        biCompression: BI_RGB.0,
-                        ..Default::default()
-                    },
+impl GdiCapturer {
+    pub fn new() -> Result<Self, String> {
+        let mut buf = Vec::new();
+        let (w, h) = capture_primary_gdi_into(&mut buf)?;
+        Ok(Self {
+            width: w,
+            height: h,
+            bgra_buf: buf,
+        })
+    }
+
+    pub fn capture_bgra(&mut self) -> Result<(&[u8], u32, u32), String> {
+        let (w, h) = capture_primary_gdi_into(&mut self.bgra_buf)?;
+        self.width = w;
+        self.height = h;
+        Ok((&self.bgra_buf, w, h))
+    }
+}
+
+fn capture_primary_gdi_into(buf: &mut Vec<u8>) -> Result<(u32, u32), String> {
+    unsafe {
+        let w = GetSystemMetrics(SM_CXSCREEN).max(1) as i32;
+        let h = GetSystemMetrics(SM_CYSCREEN).max(1) as i32;
+        let hdc_screen = GetDC(None);
+        if hdc_screen.is_invalid() {
+            return Err("GetDC failed".to_string());
+        }
+        let hdc_mem = CreateCompatibleDC(Some(hdc_screen));
+        let hbmp = CreateCompatibleBitmap(hdc_screen, w, h);
+        let old = SelectObject(hdc_mem, hbmp.into());
+        let ok = BitBlt(hdc_mem, 0, 0, w, h, Some(hdc_screen), 0, 0, SRCCOPY).is_ok();
+
+        let uw = w as u32;
+        let uh = h as u32;
+        buf.resize((uw * uh * 4) as usize, 0);
+
+        if ok {
+            let mut bmi = BITMAPINFO {
+                bmiHeader: BITMAPINFOHEADER {
+                    biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32,
+                    biWidth: w,
+                    biHeight: -h, // top-down BGRA
+                    biPlanes: 1,
+                    biBitCount: 32,
+                    biCompression: BI_RGB.0,
                     ..Default::default()
-                };
-                let lines = GetDIBits(
-                    hdc_mem,
-                    hbmp,
-                    0,
-                    uh,
-                    Some(self.bgra_buf.as_mut_ptr() as *mut _),
-                    &mut bmi,
-                    DIB_RGB_COLORS,
-                );
-                let _ = SelectObject(hdc_mem, old);
-                let _ = DeleteObject(hbmp.into());
-                let _ = DeleteDC(hdc_mem);
-                let _ = ReleaseDC(None, hdc_screen);
-                if lines == 0 {
-                    return Err("GetDIBits failed".to_string());
-                }
-                self.width = uw;
-                self.height = uh;
-                Ok((&self.bgra_buf, uw, uh))
-            } else {
-                let _ = SelectObject(hdc_mem, old);
-                let _ = DeleteObject(hbmp.into());
-                let _ = DeleteDC(hdc_mem);
-                let _ = ReleaseDC(None, hdc_screen);
-                Err("BitBlt failed".to_string())
+                },
+                ..Default::default()
+            };
+            let lines = GetDIBits(
+                hdc_mem,
+                hbmp,
+                0,
+                uh,
+                Some(buf.as_mut_ptr() as *mut _),
+                &mut bmi,
+                DIB_RGB_COLORS,
+            );
+            let _ = SelectObject(hdc_mem, old);
+            let _ = DeleteObject(hbmp.into());
+            let _ = DeleteDC(hdc_mem);
+            let _ = ReleaseDC(None, hdc_screen);
+            if lines == 0 {
+                return Err("GetDIBits failed".to_string());
             }
+            Ok((uw, uh))
+        } else {
+            let _ = SelectObject(hdc_mem, old);
+            let _ = DeleteObject(hbmp.into());
+            let _ = DeleteDC(hdc_mem);
+            let _ = ReleaseDC(None, hdc_screen);
+            Err("BitBlt failed".to_string())
         }
     }
 }

@@ -30,7 +30,7 @@ use webrtc::track::track_local::track_local_static_sample::TrackLocalStaticSampl
 use webrtc::track::track_local::TrackLocal;
 
 use super::windows_audio::run_wasapi_loopback_loop;
-use super::windows_capture::{probe_display_hardware, DxgiCapturer};
+use super::windows_capture::{probe_display_hardware, DxgiCapturer, GdiCapturer};
 use super::windows_encoder::MfH264Encoder;
 use super::windows_input::{apply_input_command, ControlCommand};
 use super::wol::{detect_primary_mac_address, send_wol_magic_packet};
@@ -640,6 +640,8 @@ async fn create_peer_session(
     });
     let audio_enabled = Arc::new(AtomicBool::new(true));
     let last_clipboard = Arc::new(std::sync::Mutex::new(String::new()));
+    let (diag_tx, diag_rx) = mpsc::unbounded_channel::<String>();
+    let diag_rx_holder = Arc::new(Mutex::new(Some(diag_rx)));
 
     // Handle both `control` and `audio` DataChannels
     let fps_ctrl = desired_fps.clone();
@@ -650,6 +652,7 @@ async fn create_peer_session(
     let stop_dc = stop_flag.clone();
     let shared_dc = shared.clone();
     let clip_dc = last_clipboard.clone();
+    let diag_rx_dc = diag_rx_holder.clone();
     let rt_dc = tokio::runtime::Handle::current();
 
     pc.on_data_channel(Box::new(move |dc| {
@@ -662,6 +665,7 @@ async fn create_peer_session(
         let stop_dc = stop_dc.clone();
         let shared_dc = shared_dc.clone();
         let clip_dc = clip_dc.clone();
+        let diag_rx_dc = diag_rx_dc.clone();
         let rt_dc = rt_dc.clone();
 
         Box::pin(async move {
@@ -691,16 +695,19 @@ async fn create_peer_session(
                 return;
             }
 
-            // `control` DataChannel: send host_meta + watch clipboard on open
+            // `control` DataChannel: send host_meta + forward host_diag + watch clipboard on open
             let dc_open = dc.clone();
+            let dc_diag = dc.clone();
             let stop_clip = stop_dc.clone();
             let clip_watch = clip_dc.clone();
             let mon_count = shared_dc.monitor_count;
             let host_w = shared_dc.width;
             let host_h = shared_dc.height;
             let host_hz = shared_dc.refresh_rate;
+            let diag_rx_opt = diag_rx_dc.lock().await.take();
             dc.on_open(Box::new(move || {
                 let dc_open = dc_open.clone();
+                let dc_diag = dc_diag.clone();
                 let stop_clip = stop_clip.clone();
                 let clip_watch = clip_watch.clone();
                 Box::pin(async move {
@@ -712,6 +719,16 @@ async fn create_peer_session(
                         "refreshRate": host_hz,
                     });
                     let _ = dc_open.send_text(meta.to_string()).await;
+
+                    if let Some(mut rx) = diag_rx_opt {
+                        tokio::spawn(async move {
+                            while let Some(txt) = rx.recv().await {
+                                if dc_diag.send_text(txt).await.is_err() {
+                                    break;
+                                }
+                            }
+                        });
+                    }
 
                     // Lightweight host -> viewer clipboard sync loop
                     tokio::spawn(async move {
@@ -884,11 +901,36 @@ async fn create_peer_session(
                 desired_bitrate,
                 desired_monitor,
                 force_keyframe,
+                diag_tx,
             );
         })
         .map_err(|e| format!("spawn capture thread: {e}"))?;
 
     Ok(answer_sdp)
+}
+
+enum ActiveCapturer {
+    Dxgi(DxgiCapturer),
+    Gdi(GdiCapturer),
+}
+
+fn send_diag(
+    diag_tx: &mpsc::UnboundedSender<String>,
+    mode: &str,
+    w: u32,
+    h: u32,
+    frames: u64,
+    err: Option<String>,
+) {
+    let payload = serde_json::json!({
+        "type": "host_diag",
+        "captureMode": mode,
+        "width": w,
+        "height": h,
+        "framesSent": frames,
+        "error": err,
+    });
+    let _ = diag_tx.send(payload.to_string());
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -901,9 +943,14 @@ fn capture_and_encode_loop(
     desired_bitrate_mbps: Arc<AtomicU32>,
     desired_monitor: Arc<AtomicU32>,
     force_keyframe: Arc<AtomicBool>,
+    diag_tx: mpsc::UnboundedSender<String>,
 ) {
-    // Wait until DTLS/ICE connection is established so the initial IDR keyframe is never dropped.
-    while !stop.load(Ordering::Relaxed) && !peer_connected.load(Ordering::Relaxed) {
+    // Wait up to 2s for DTLS/ICE Connected so the initial IDR keyframe is not dropped.
+    let wait_start = Instant::now();
+    while !stop.load(Ordering::Relaxed)
+        && !peer_connected.load(Ordering::Relaxed)
+        && wait_start.elapsed() < Duration::from_secs(2)
+    {
         std::thread::sleep(Duration::from_millis(20));
     }
     if stop.load(Ordering::Relaxed) {
@@ -912,22 +959,53 @@ fn capture_and_encode_loop(
 
     let mut cur_mon = desired_monitor.load(Ordering::Relaxed);
     let mut capturer = match DxgiCapturer::new_for_output(cur_mon) {
-        Ok(c) => c,
-        Err(e) => {
-            eprintln!("[ISSH-Stream] DxgiCapturer init failed: {e}");
-            return;
-        }
+        Ok(c) => ActiveCapturer::Dxgi(c),
+        Err(dxgi_err) => match GdiCapturer::new() {
+            Ok(g) => {
+                send_diag(
+                    &diag_tx,
+                    "gdi",
+                    g.width,
+                    g.height,
+                    0,
+                    Some(format!("DXGI 不可用，已切换 GDI: {dxgi_err}")),
+                );
+                ActiveCapturer::Gdi(g)
+            }
+            Err(gdi_err) => {
+                send_diag(
+                    &diag_tx,
+                    "none",
+                    0,
+                    0,
+                    0,
+                    Some(format!("抓屏初始化失败: DXGI({dxgi_err}) / GDI({gdi_err})")),
+                );
+                return;
+            }
+        },
     };
 
-    let mut cur_w = capturer.width & !1;
-    let mut cur_h = capturer.height & !1;
+    let (init_w, init_h, init_mode) = match &capturer {
+        ActiveCapturer::Dxgi(c) => (c.width, c.height, "dxgi"),
+        ActiveCapturer::Gdi(g) => (g.width, g.height, "gdi"),
+    };
+    let mut cur_w = (init_w & !1).max(2);
+    let mut cur_h = (init_h & !1).max(2);
     let mut cur_fps = desired_fps.load(Ordering::Relaxed).clamp(15, 240);
     let mut cur_br = desired_bitrate_mbps.load(Ordering::Relaxed).clamp(2, 80);
 
     let mut encoder = match MfH264Encoder::new(cur_w, cur_h, cur_fps, cur_br * 1_000_000) {
         Ok(e) => e,
         Err(e) => {
-            eprintln!("[ISSH-Stream] MfH264Encoder init failed: {e}");
+            send_diag(
+                &diag_tx,
+                init_mode,
+                cur_w,
+                cur_h,
+                0,
+                Some(format!("H.264 编码器初始化失败: {e}")),
+            );
             return;
         }
     };
@@ -936,12 +1014,13 @@ fn capture_and_encode_loop(
     let mut last_w: u32 = cur_w;
     let mut last_h: u32 = cur_h;
     let mut last_sent_at = Instant::now() - Duration::from_secs(1);
+    let mut frames_sent: u64 = 0;
 
     while !stop.load(Ordering::Relaxed) {
         let target_mon = desired_monitor.load(Ordering::Relaxed);
         if target_mon != cur_mon {
             if let Ok(new_cap) = DxgiCapturer::new_for_output(target_mon) {
-                capturer = new_cap;
+                capturer = ActiveCapturer::Dxgi(new_cap);
                 cur_mon = target_mon;
                 last_bgra.clear();
                 force_keyframe.store(true, Ordering::Relaxed);
@@ -954,46 +1033,67 @@ fn capture_and_encode_loop(
         let started = Instant::now();
 
         let mut encode_frame: Option<(u32, u32)> = None;
-        match capturer.capture_bgra(frame_interval.as_millis().clamp(4, 33) as u32) {
-            Ok(Some((bgra, w, h))) => {
-                last_bgra.resize(bgra.len(), 0);
-                last_bgra.copy_from_slice(bgra);
-                last_w = w;
-                last_h = h;
-                encode_frame = Some((w, h));
-            }
-            Ok(None) => {
-                // Static desktop: grab an initial GDI frame if we don't have one yet,
-                // or re-send cached frame on keyframe request / 500ms keepalive.
-                if last_bgra.is_empty() {
-                    if let Ok((bgra, w, h)) = capturer.capture_gdi_bgra() {
+        match &mut capturer {
+            ActiveCapturer::Dxgi(dxgi) => {
+                match dxgi.capture_bgra(frame_interval.as_millis().clamp(4, 33) as u32) {
+                    Ok(Some((bgra, w, h))) => {
                         last_bgra.resize(bgra.len(), 0);
                         last_bgra.copy_from_slice(bgra);
                         last_w = w;
                         last_h = h;
                         encode_frame = Some((w, h));
                     }
-                } else if force_keyframe.load(Ordering::Relaxed)
-                    || last_sent_at.elapsed() >= Duration::from_millis(500)
-                {
-                    encode_frame = Some((last_w, last_h));
+                    Ok(None) => {
+                        if last_bgra.is_empty() {
+                            if let Ok((bgra, w, h)) = dxgi.capture_gdi_bgra() {
+                                last_bgra.resize(bgra.len(), 0);
+                                last_bgra.copy_from_slice(bgra);
+                                last_w = w;
+                                last_h = h;
+                                encode_frame = Some((w, h));
+                            }
+                        } else if force_keyframe.load(Ordering::Relaxed)
+                            || last_sent_at.elapsed() >= Duration::from_millis(500)
+                        {
+                            encode_frame = Some((last_w, last_h));
+                        }
+                    }
+                    Err(e) if e == "DXGI_ACCESS_LOST" => {
+                        std::thread::sleep(Duration::from_millis(120));
+                        if let Ok(c) = DxgiCapturer::new_for_output(cur_mon) {
+                            capturer = ActiveCapturer::Dxgi(c);
+                            force_keyframe.store(true, Ordering::Relaxed);
+                        } else if let Ok(g) = GdiCapturer::new() {
+                            capturer = ActiveCapturer::Gdi(g);
+                            force_keyframe.store(true, Ordering::Relaxed);
+                        }
+                    }
+                    Err(_) => {
+                        if let Ok(g) = GdiCapturer::new() {
+                            capturer = ActiveCapturer::Gdi(g);
+                            force_keyframe.store(true, Ordering::Relaxed);
+                        } else {
+                            std::thread::sleep(Duration::from_millis(50));
+                        }
+                    }
                 }
             }
-            Err(e) if e == "DXGI_ACCESS_LOST" => {
-                std::thread::sleep(Duration::from_millis(120));
-                if let Ok(c) = DxgiCapturer::new_for_output(cur_mon) {
-                    capturer = c;
-                    force_keyframe.store(true, Ordering::Relaxed);
+            ActiveCapturer::Gdi(gdi) => {
+                if let Ok((bgra, w, h)) = gdi.capture_bgra() {
+                    last_bgra.resize(bgra.len(), 0);
+                    last_bgra.copy_from_slice(bgra);
+                    last_w = w;
+                    last_h = h;
+                    encode_frame = Some((w, h));
+                } else {
+                    std::thread::sleep(Duration::from_millis(33));
                 }
-            }
-            Err(_) => {
-                std::thread::sleep(Duration::from_millis(50));
             }
         }
 
         if let Some((w, h)) = encode_frame {
-            let ew = w & !1;
-            let eh = h & !1;
+            let ew = (w & !1).max(2);
+            let eh = (h & !1).max(2);
             if ew != cur_w || eh != cur_h || target_fps != cur_fps || target_br != cur_br {
                 if let Ok(new_enc) =
                     MfH264Encoder::new(ew, eh, target_fps, target_br * 1_000_000)
@@ -1009,15 +1109,53 @@ fn capture_and_encode_loop(
             if force_keyframe.swap(false, Ordering::Relaxed) {
                 encoder.force_keyframe();
             }
-            if let Ok(Some(annexb)) = encoder.encode_bgra(&last_bgra, w, h) {
-                let sample = Sample {
-                    data: Bytes::from(annexb),
-                    duration: frame_interval,
-                    ..Default::default()
-                };
-                let t = track.clone();
-                let _ = rt.block_on(async move { t.write_sample(&sample).await });
-                last_sent_at = Instant::now();
+            match encoder.encode_bgra(&last_bgra, w, h) {
+                Ok(Some(annexb)) => {
+                    let sample = Sample {
+                        data: Bytes::from(annexb),
+                        duration: frame_interval,
+                        ..Default::default()
+                    };
+                    let t = track.clone();
+                    match rt.block_on(async move { t.write_sample(&sample).await }) {
+                        Ok(()) => {
+                            frames_sent += 1;
+                            last_sent_at = Instant::now();
+                            if frames_sent == 1 {
+                                let mode = match &capturer {
+                                    ActiveCapturer::Dxgi(_) => "dxgi",
+                                    ActiveCapturer::Gdi(_) => "gdi",
+                                };
+                                send_diag(&diag_tx, mode, ew, eh, frames_sent, None);
+                            }
+                        }
+                        Err(e) => {
+                            if frames_sent == 0 {
+                                send_diag(
+                                    &diag_tx,
+                                    init_mode,
+                                    ew,
+                                    eh,
+                                    0,
+                                    Some(format!("RTP 发送失败: {e}")),
+                                );
+                            }
+                        }
+                    }
+                }
+                Ok(None) => {}
+                Err(e) => {
+                    if frames_sent == 0 {
+                        send_diag(
+                            &diag_tx,
+                            init_mode,
+                            ew,
+                            eh,
+                            0,
+                            Some(format!("H.264 编码失败: {e}")),
+                        );
+                    }
+                }
             }
         }
 

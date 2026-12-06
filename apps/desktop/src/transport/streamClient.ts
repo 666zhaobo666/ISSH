@@ -28,6 +28,14 @@ export interface StreamHostMeta {
   refreshRate: number;
 }
 
+export interface StreamHostDiag {
+  captureMode: string;
+  width: number;
+  height: number;
+  framesSent: number;
+  error?: string | null;
+}
+
 export interface StreamStats {
   fps: number;
   rttMs: number;
@@ -415,6 +423,7 @@ export interface StreamSessionCallbacks {
   onStats: (stats: StreamStats) => void;
   onAudioChunk?: (chunk: ArrayBuffer) => void;
   onHostMeta?: (meta: StreamHostMeta) => void;
+  onHostDiag?: (diag: StreamHostDiag) => void;
   onClipboardUpdate?: (text: string) => void;
 }
 
@@ -460,7 +469,21 @@ export class StreamViewerSession {
     });
     this.pc = pc;
 
-    pc.addTransceiver('video', { direction: 'recvonly' });
+    const videoTransceiver = pc.addTransceiver('video', { direction: 'recvonly' });
+    if (typeof videoTransceiver.setCodecPreferences === 'function' && typeof RTCRtpReceiver !== 'undefined') {
+      const caps = RTCRtpReceiver.getCapabilities?.('video')?.codecs ?? [];
+      if (caps.length > 0) {
+        const h264 = caps.filter((c) => c.mimeType.toLowerCase() === 'video/h264');
+        const others = caps.filter((c) => c.mimeType.toLowerCase() !== 'video/h264');
+        if (h264.length > 0) {
+          try {
+            videoTransceiver.setCodecPreferences([...h264, ...others]);
+          } catch {
+            // ignore if browser rejects subset
+          }
+        }
+      }
+    }
 
     const dc = pc.createDataChannel('control', {
       ordered: false,
@@ -476,6 +499,14 @@ export class StreamViewerSession {
             width: Number(msg.width ?? 1920),
             height: Number(msg.height ?? 1080),
             refreshRate: Number(msg.refreshRate ?? 60),
+          });
+        } else if (msg.type === 'host_diag') {
+          this.cb.onHostDiag?.({
+            captureMode: String(msg.captureMode ?? ''),
+            width: Number(msg.width ?? 0),
+            height: Number(msg.height ?? 0),
+            framesSent: Number(msg.framesSent ?? 0),
+            error: typeof msg.error === 'string' ? msg.error : null,
           });
         } else if (msg.type === 'clipboard_update' && typeof msg.text === 'string') {
           this.cb.onClipboardUpdate?.(msg.text);
