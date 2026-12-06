@@ -17,7 +17,8 @@ import {
   Upload,
   X,
 } from 'lucide-react';
-import type { AuthMethod, HostConfig, HostProtocol, SshKey } from '@issh/core';
+import type { AuthMethod, HostConfig, HostProtocol, SshKey, StreamDeviceInfo } from '@issh/core';
+import { fetchStreamDevices, streamPresenceHub } from '../transport/streamClient';
 import { JellySegmented } from './JellyControls';
 import { CustomSelect } from './CustomSelect';
 import {
@@ -73,6 +74,14 @@ export function ConnectModal({
   const [rdpMenuAnimations, setRdpMenuAnimations] = useState(false);
   const [rdpTheming, setRdpTheming] = useState(true);
   const [rdpCursorShadow, setRdpCursorShadow] = useState(true);
+  // Stream (P2P high-refresh remote) config
+  const [streamDeviceId, setStreamDeviceId] = useState('');
+  const [streamAccessCode, setStreamAccessCode] = useState('');
+  const [streamTargetFps, setStreamTargetFps] = useState<30 | 60 | 120 | 144 | 240>(60);
+  const [streamBitrateMbps, setStreamBitrateMbps] = useState<number>(15);
+  const [streamHideToolbar, setStreamHideToolbar] = useState(true);
+  const [streamDevices, setStreamDevices] = useState<StreamDeviceInfo[]>([]);
+  const [loadingStreamDevices, setLoadingStreamDevices] = useState(false);
   const [serialPortName, setSerialPortName] = useState('COM1');
   const [serialBaudRate, setSerialBaudRate] = useState(115200);
   const [serialDataBits, setSerialDataBits] = useState<5 | 6 | 7 | 8>(8);
@@ -222,6 +231,11 @@ export function ConnectModal({
       setRdpMenuAnimations(editingHost.rdp?.menuAnimations ?? false);
       setRdpTheming(editingHost.rdp?.theming ?? true);
       setRdpCursorShadow(editingHost.rdp?.cursorShadow ?? true);
+      setStreamDeviceId(editingHost.stream?.deviceId ?? (editingHost.protocol === 'stream' ? editingHost.host : ''));
+      setStreamAccessCode(editingHost.stream?.accessCode ?? '');
+      setStreamTargetFps(editingHost.stream?.targetFps ?? 60);
+      setStreamBitrateMbps(editingHost.stream?.maxBitrateMbps ?? 15);
+      setStreamHideToolbar(editingHost.stream?.hideToolbar ?? true);
       if (editingHost.serial) {
         setSerialPortName(editingHost.serial.portName);
         setSerialBaudRate(editingHost.serial.baudRate);
@@ -307,8 +321,28 @@ export function ConnectModal({
       setRdpMenuAnimations(false);
       setRdpTheming(true);
       setRdpCursorShadow(true);
+      setStreamDeviceId('');
+      setStreamAccessCode('');
+      setStreamTargetFps(60);
+      setStreamBitrateMbps(15);
+      setStreamHideToolbar(true);
     }
   }, [open, editingHost]);
+
+  useEffect(() => {
+    if (!open || protocol !== 'stream') return;
+    const snap = streamPresenceHub.getSnapshot();
+    if (snap.devices.length > 0) setStreamDevices(snap.devices);
+    const unsub = streamPresenceHub.subscribe((devs) => {
+      setStreamDevices(devs);
+    });
+    setLoadingStreamDevices(true);
+    void fetchStreamDevices()
+      .then((devs) => setStreamDevices(devs))
+      .catch(() => {})
+      .finally(() => setLoadingStreamDevices(false));
+    return unsub;
+  }, [open, protocol]);
 
   if (!open) return null;
 
@@ -337,6 +371,34 @@ export function ConnectModal({
       .filter(Boolean);
 
     const now = Date.now();
+    if (protocol === 'stream') {
+      const devId = streamDeviceId.trim();
+      return {
+        id: editingHost?.id ?? crypto.randomUUID(),
+        name: name.trim() || devId || '串流主机',
+        protocol: 'stream',
+        osType: osType || 'windows',
+        countryCode: countryCode || undefined,
+        group: group.trim() || undefined,
+        tags: tags.length > 0 ? Array.from(new Set(tags)) : undefined,
+        host: devId,
+        port: 0,
+        username: 'stream',
+        auth: { type: 'password', password: '' },
+        stream: {
+          deviceId: devId,
+          accessCode: streamAccessCode.trim() || undefined,
+          targetFps: streamTargetFps,
+          maxBitrateMbps: streamBitrateMbps,
+          codec: 'h264',
+          audio: true,
+          hideToolbar: streamHideToolbar,
+        },
+        createdAt: editingHost?.createdAt ?? now,
+        updatedAt: now,
+      };
+    }
+
     if (protocol === 'serial') {
       const pName = serialPortName.trim() || 'COM1';
       return {
@@ -436,6 +498,12 @@ export function ConnectModal({
   };
 
   const doSave = (connectNow: boolean) => {
+    if (protocol === 'stream') {
+      if (!streamDeviceId.trim()) return;
+      onSaveHost(buildConfig(), connectNow);
+      onClose();
+      return;
+    }
     if (protocol === 'serial') {
       if (!serialPortName.trim()) return;
       onSaveHost(buildConfig(), connectNow);
@@ -454,6 +522,25 @@ export function ConnectModal({
   };
 
   const handleTestConnection = async () => {
+    if (protocol === 'stream') {
+      if (!streamDeviceId.trim()) {
+        setTestResult({ ok: false, message: '请先选择或输入目标设备 ID' });
+        return;
+      }
+      const match = streamDevices.find((d) => d.deviceId === streamDeviceId.trim());
+      if (match?.online) {
+        setTestResult({
+          ok: true,
+          message: `设备「${match.name}」当前在线，可立即 P2P 打洞连接`,
+        });
+      } else {
+        setTestResult({
+          ok: false,
+          message: '设备当前未检测到在线心跳（请确认对方已开机并开启 ISSH 串流被控端）',
+        });
+      }
+      return;
+    }
     if (protocol === 'serial') {
       if (!serialPortName.trim()) {
         setTestResult({ ok: false, message: '请先选择或填写串口设备' });
@@ -567,6 +654,7 @@ export function ConnectModal({
             options={[
               { value: 'ssh', label: 'SSH' },
               { value: 'rdp', label: 'RDP' },
+              { value: 'stream', label: '串流' },
               { value: 'telnet', label: 'Telnet' },
               { value: 'serial', label: '串口' },
             ]}
@@ -650,7 +738,149 @@ export function ConnectModal({
             </div>
           </div>
 
-          {protocol === 'serial' ? (
+          {protocol === 'stream' ? (
+            <div className="space-y-3 rounded-xl border border-white/10 bg-white/[0.03] p-3">
+              <div className="flex items-center justify-between">
+                <span className="text-[11px] font-medium text-slate-300">
+                  我的在线 / 已绑定设备（跨公网自动发现）
+                </span>
+                <button
+                  type="button"
+                  onClick={() => {
+                    setLoadingStreamDevices(true);
+                    void fetchStreamDevices()
+                      .then((devs) => setStreamDevices(devs))
+                      .catch(() => {})
+                      .finally(() => setLoadingStreamDevices(false));
+                  }}
+                  className="inline-flex items-center gap-1 text-[11px] text-emerald-400 hover:underline"
+                >
+                  <RefreshCw className={`h-3 w-3 ${loadingStreamDevices ? 'animate-spin' : ''}`} />
+                  刷新
+                </button>
+              </div>
+
+              {streamDevices.length > 0 ? (
+                <div className="max-h-36 space-y-1.5 overflow-y-auto pr-0.5">
+                  {streamDevices.map((dev) => {
+                    const selected = streamDeviceId.trim() === dev.deviceId;
+                    return (
+                      <button
+                        key={dev.deviceId}
+                        type="button"
+                        onClick={() => {
+                          setStreamDeviceId(dev.deviceId);
+                          if (!name.trim()) setName(dev.name);
+                          if (!osType) setOsType(dev.osType || 'windows');
+                        }}
+                        className={`flex w-full items-center justify-between rounded-lg border px-2.5 py-2 text-left transition ${
+                          selected
+                            ? 'border-emerald-500/60 bg-emerald-500/10'
+                            : 'border-white/10 bg-[#090d14]/70 hover:border-white/20'
+                        }`}
+                      >
+                        <div className="min-w-0">
+                          <div className="flex items-center gap-2">
+                            <span
+                              className={`h-2 w-2 shrink-0 rounded-full ${
+                                dev.online ? 'bg-emerald-400' : 'bg-slate-500'
+                              }`}
+                            />
+                            <span className="truncate font-medium text-slate-100">{dev.name}</span>
+                            <span
+                              className={`rounded px-1.5 py-0.5 text-[10px] ${
+                                dev.online
+                                  ? 'bg-emerald-500/15 text-emerald-300'
+                                  : 'bg-white/5 text-slate-400'
+                              }`}
+                            >
+                              {dev.online ? '在线' : '离线'}
+                            </span>
+                          </div>
+                          <div className="mt-0.5 truncate font-mono text-[10px] text-slate-400">
+                            {dev.deviceId}
+                            {dev.gpuName ? ` · ${dev.gpuName}` : ''}
+                            {dev.width > 0 ? ` · ${dev.width}×${dev.height}` : ''}
+                          </div>
+                        </div>
+                      </button>
+                    );
+                  })}
+                </div>
+              ) : (
+                <div className="rounded-lg border border-dashed border-white/10 bg-[#090d14]/50 px-3 py-2.5 text-[11px] text-slate-400">
+                  暂无同账号已注册的串流设备。请在被控电脑的 ISSH 主机页开启「允许本机被串流控制」，或在下方手动输入设备 ID。
+                </div>
+              )}
+
+              <div className="grid grid-cols-2 gap-2.5">
+                <div>
+                  <label className="mb-1 block text-slate-400">目标设备 ID *</label>
+                  <input
+                    required
+                    value={streamDeviceId}
+                    onChange={(e) => setStreamDeviceId(e.target.value)}
+                    placeholder="例如：ISSH-A1B2C3D4E5"
+                    className="w-full rounded-lg border border-white/10 bg-[#090d14] px-3 py-2 font-mono text-slate-200 outline-none focus:border-emerald-500/60"
+                  />
+                </div>
+                <div>
+                  <label className="mb-1 block text-slate-400">访问密码（跨账号必填，同账号可空）</label>
+                  <input
+                    type="password"
+                    value={streamAccessCode}
+                    onChange={(e) => setStreamAccessCode(e.target.value)}
+                    placeholder="同账号免密直连"
+                    className="w-full rounded-lg border border-white/10 bg-[#090d14] px-3 py-2 text-slate-200 outline-none focus:border-emerald-500/60"
+                  />
+                </div>
+              </div>
+
+              <div className="grid grid-cols-2 gap-2.5">
+                <div>
+                  <label className="mb-1 block text-slate-400">目标帧率</label>
+                  <CustomSelect
+                    align="left"
+                    className="w-full py-2"
+                    value={String(streamTargetFps)}
+                    onChange={(v) => setStreamTargetFps(Number(v) as 30 | 60 | 120 | 144 | 240)}
+                    options={[
+                      { value: '30', label: '30 FPS（省流量）' },
+                      { value: '60', label: '60 FPS（流畅）' },
+                      { value: '120', label: '120 FPS（高刷）' },
+                      { value: '144', label: '144 FPS（电竞）' },
+                      { value: '240', label: '240 FPS（极限）' },
+                    ]}
+                  />
+                </div>
+                <div>
+                  <label className="mb-1 block text-slate-400">码率上限</label>
+                  <CustomSelect
+                    align="left"
+                    className="w-full py-2"
+                    value={String(streamBitrateMbps)}
+                    onChange={(v) => setStreamBitrateMbps(Number(v))}
+                    options={[
+                      { value: '8', label: '8 Mbps（移动网络）' },
+                      { value: '15', label: '15 Mbps（推荐）' },
+                      { value: '30', label: '30 Mbps（高清高刷）' },
+                      { value: '50', label: '50 Mbps（原画局域网）' },
+                    ]}
+                  />
+                </div>
+              </div>
+
+              <label className="flex cursor-pointer items-center gap-2 text-slate-300">
+                <input
+                  type="checkbox"
+                  checked={streamHideToolbar}
+                  onChange={(e) => setStreamHideToolbar(e.target.checked)}
+                  className="h-3.5 w-3.5 rounded accent-emerald-500"
+                />
+                <span>只显示远程桌面画面（鼠标移至顶部边缘自动呼出工具栏）</span>
+              </label>
+            </div>
+          ) : protocol === 'serial' ? (
             <div className="space-y-3 rounded-xl border border-white/10 bg-white/[0.03] p-3">
               <div className="grid grid-cols-5 gap-2">
                 <div className="col-span-3">

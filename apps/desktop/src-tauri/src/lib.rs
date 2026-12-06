@@ -6,6 +6,7 @@ mod protocols;
 mod rdp;
 mod sftp;
 mod ssh;
+mod stream_host;
 
 use local_pty::LocalPtyManager;
 use protocols::ProtocolManager;
@@ -176,7 +177,8 @@ pub fn run() {
         .manage(SshManager::default())
         .manage(rdp::RdpManager::default())
         .manage(LocalPtyManager::default())
-        .manage(ProtocolManager::default());
+        .manage(ProtocolManager::default())
+        .manage(stream_host::StreamHostManager::new());
 
     #[cfg(not(mobile))]
     let builder = builder
@@ -198,6 +200,8 @@ pub fn run() {
                     let app = window.app_handle().clone();
                     let rdp_mgr = app.state::<rdp::RdpManager>();
                     tauri::async_runtime::block_on(rdp_mgr.disconnect_all());
+                    let stream_mgr = app.state::<stream_host::StreamHostManager>();
+                    tauri::async_runtime::block_on(stream_mgr.stop_all());
                 }
             }
         })
@@ -251,6 +255,9 @@ pub fn run() {
             rdp::rdp_send_combo,
             rdp::rdp_set_clipboard_text,
             rdp::rdp_upload_files,
+            stream_host::stream_host_get_info,
+            stream_host::stream_host_start,
+            stream_host::stream_host_stop,
             sftp::sftp_realpath,
             sftp::sftp_list,
             sftp::sftp_read,

@@ -62,6 +62,7 @@ import { KnownHostsPane } from '../components/KnownHostsPane';
 import { SessionLogsPane } from '../components/SessionLogsPane';
 import { NotesPane } from '../components/NotesPane';
 import { RdpPane } from '../components/RdpPane';
+import { StreamPane } from '../components/StreamPane';
 import {
   TerminalKeybar,
   applyTerminalModifiers,
@@ -824,6 +825,22 @@ export function MobileShell({
                           onCloseTab={() => onCloseSessionTab(tab.tabId)}
                         />
                       </div>
+                    ) : tab.host.protocol === 'stream' ? (
+                      <div
+                        key={tab.tabId}
+                        className={
+                          tab.tabId === activeSessionTabId && activeTab === 'terminal'
+                            ? 'h-full w-full'
+                            : 'hidden'
+                        }
+                      >
+                        <StreamPane
+                          host={tab.host}
+                          active={tab.tabId === activeSessionTabId && activeTab === 'terminal'}
+                          isMobile={true}
+                          onCloseTab={() => onCloseSessionTab(tab.tabId)}
+                        />
+                      </div>
                     ) : (
                       <TerminalPane
                         key={tab.tabId}
@@ -861,7 +878,9 @@ export function MobileShell({
                   </div>
                 )}
               </div>
-              {features.commandInput && currentSessionTab?.host.protocol !== 'rdp' && (
+              {features.commandInput &&
+                currentSessionTab?.host.protocol !== 'rdp' &&
+                currentSessionTab?.host.protocol !== 'stream' && (
                 <TerminalCommandInput
                   disabled={currentSessionTab?.status !== 'connected'}
                   isMobile={true}
@@ -873,7 +892,8 @@ export function MobileShell({
                   }}
                 />
               )}
-              {currentSessionTab?.host.protocol !== 'rdp' && (
+              {currentSessionTab?.host.protocol !== 'rdp' &&
+                currentSessionTab?.host.protocol !== 'stream' && (
               <TerminalKeybar
                 disabled={currentSessionTab?.status !== 'connected'}
                 ctrlMode={ctrlMode}

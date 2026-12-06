@@ -19,6 +19,7 @@ import { HostBadgeIcon } from '../components/HostBadges';
 import { parseQuickSshTarget } from '../components/HostsManagerPane';
 import { pushBackHandler } from '../utils/backStack';
 import { useI18n } from '../i18n';
+import { streamPresenceHub } from '../transport/streamClient';
 
 interface MobileHostsViewProps {
   hosts: HostConfig[];
@@ -53,6 +54,20 @@ export function MobileHostsView({
       return false;
     }
   });
+  const [streamPresence, setStreamPresence] = useState<Record<string, boolean>>({});
+
+  useEffect(() => {
+    const streamIds = hosts
+      .filter((h) => h.protocol === 'stream')
+      .map((h) => h.stream?.deviceId || h.host)
+      .filter(Boolean);
+    if (streamIds.length > 0) {
+      streamPresenceHub.watchDevices(streamIds);
+    }
+    return streamPresenceHub.subscribe((_devs, map) => {
+      setStreamPresence(map);
+    });
+  }, [hosts]);
   const quickTarget = useMemo(() => parseQuickSshTarget(query), [query]);
   const toggleMaskIp = () => {
     setMaskIp((prev) => {
@@ -228,11 +243,33 @@ export function MobileHostsView({
                 <div className="flex min-w-0 items-center gap-3.5">
                   <HostBadgeIcon host={h} size="lg" />
                   <div className="min-w-0">
-                    <div className="truncate text-[15px] font-semibold text-white">
-                      {h.name}
+                    <div className="flex items-center gap-1.5">
+                      <span className="truncate text-[15px] font-semibold text-white">
+                        {h.name}
+                      </span>
+                      {h.protocol === 'stream' && (
+                        <span
+                          className={`inline-flex shrink-0 items-center gap-1 rounded-md px-1.5 py-0.5 text-[10px] font-medium ${
+                            streamPresence[h.stream?.deviceId || h.host]
+                              ? 'bg-emerald-500/20 text-emerald-300'
+                              : 'bg-white/5 text-slate-400'
+                          }`}
+                        >
+                          <span
+                            className={`h-1.5 w-1.5 rounded-full ${
+                              streamPresence[h.stream?.deviceId || h.host]
+                                ? 'bg-emerald-400'
+                                : 'bg-slate-500'
+                            }`}
+                          />
+                          {streamPresence[h.stream?.deviceId || h.host] ? '在线' : '离线'}
+                        </span>
+                      )}
                     </div>
                     <div className="mt-0.5 truncate font-mono text-xs text-slate-400">
-                      {h.username}@{maskIp ? '•••.•••.•••.•••' : h.host}:{h.port}
+                      {h.protocol === 'stream'
+                        ? `串流 · ${h.stream?.deviceId || h.host}`
+                        : `${h.username}@${maskIp ? '•••.•••.•••.•••' : h.host}:${h.port}`}
                     </div>
                     {h.tags && h.tags.length > 0 && (
                       <div className="mt-1.5 flex flex-wrap gap-1">

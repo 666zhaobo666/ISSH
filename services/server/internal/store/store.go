@@ -88,6 +88,24 @@ type AdminStats struct {
 	BannedIPCount   int64 `json:"bannedIpCount"`
 }
 
+type StreamDevice struct {
+	DeviceID    string   `json:"deviceId"`
+	UserID      string   `json:"-"`
+	Name        string   `json:"name"`
+	OSType      string   `json:"osType"`
+	GPUName     string   `json:"gpuName"`
+	Width       int      `json:"width"`
+	Height      int      `json:"height"`
+	RefreshRate int      `json:"refreshRate"`
+	LocalIPs    []string `json:"localIps"`
+	AccessHash  string   `json:"-"`
+	HasAccess   bool     `json:"hasAccessCode"`
+	Online      bool     `json:"online"`
+	LastSeenAt  int64    `json:"lastSeenAt"`
+	CreatedAt   int64    `json:"createdAt"`
+	UpdatedAt   int64    `json:"updatedAt"`
+}
+
 // Store abstracts persistence so SQLite can be swapped for PostgreSQL/MySQL later.
 type Store interface {
 	Close() error
@@ -136,6 +154,13 @@ type Store interface {
 	GetSetting(key string) (string, bool, error)
 	SetSetting(key, value string) error
 	GetAllSettings() (map[string]string, error)
+
+	// Stream devices (P2P remote streaming hosts)
+	UpsertStreamDevice(d *StreamDevice) error
+	GetStreamDevice(deviceID string) (*StreamDevice, error)
+	ListStreamDevicesByUser(userID string) ([]*StreamDevice, error)
+	DeleteStreamDevice(userID, deviceID string) error
+	TouchStreamDevice(deviceID string, nowMs int64) error
 
 	// Dashboard stats
 	GetAdminStats() (*AdminStats, error)

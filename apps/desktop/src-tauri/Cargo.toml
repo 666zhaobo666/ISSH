@@ -48,8 +48,22 @@ serial2 = "0.2"
 ironrdp-rdpsnd-native = { version = "0.8", default-features = false, features = ["aac"] }
 
 [target.'cfg(target_os = "windows")'.dependencies]
-windows = { version = "0.62", features = ["Win32_Foundation", "Win32_Media_MediaFoundation", "Win32_System_Com"] }
+windows = { version = "0.62", features = [
+    "Win32_Foundation",
+    "Win32_Media_MediaFoundation",
+    "Win32_System_Com",
+    "Win32_Graphics_Dxgi",
+    "Win32_Graphics_Dxgi_Common",
+    "Win32_Graphics_Direct3D",
+    "Win32_Graphics_Direct3D11",
+    "Win32_UI_Input_KeyboardAndMouse",
+    "Win32_UI_WindowsAndMessaging",
+] }
 yuv = "0.8"
+webrtc = "0.12"
+bytes = "1"
+futures-util = "0.3"
+tokio-tungstenite = { version = "0.26", features = ["rustls-tls-webpki-roots"] }
 
 # Optimize RDP pixel/codec decoding crates even in `tauri dev` so 2K/4K 60 FPS decoding
 # runs at full native speed instead of ~30x slower unoptimized debug mode.

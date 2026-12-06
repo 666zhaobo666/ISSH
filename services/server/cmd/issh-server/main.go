@@ -12,6 +12,7 @@ import (
 	icrypto "issh-server/internal/crypto"
 	"issh-server/internal/gateway"
 	"issh-server/internal/store"
+	"issh-server/internal/stream"
 )
 
 func main() {
@@ -56,6 +57,8 @@ func main() {
 
 	srv := api.NewServer(cfg, st, cipher)
 	srv.SetGatewayHandler(gateway.NewGateway(srv))
+	streamHub := stream.NewHub(srv)
+	srv.SetStreamHandler(streamHub, streamHub)
 	log.Printf("[ISSH] Server listening on %s (data: %s)", cfg.ListenAddr, cfg.DataDir)
 	if err := http.ListenAndServe(cfg.ListenAddr, srv.Handler()); err != nil {
 		log.Fatalf("http server: %v", err)

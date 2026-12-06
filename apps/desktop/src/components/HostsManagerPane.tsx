@@ -1,6 +1,7 @@
-import { useMemo, useState } from 'react';
+import { useEffect, useMemo, useState } from 'react';
 import {
   ArrowUpDown,
+  Check,
   Copy,
   Download,
   Edit2,
@@ -13,6 +14,7 @@ import {
   Lock,
   Play,
   Plus,
+  Radio,
   Search,
   Server,
   Tag,
@@ -22,6 +24,16 @@ import {
 import type { HostConfig } from '@issh/core';
 import { useDialog } from './DialogProvider';
 import { HostBadgeIcon } from './HostBadges';
+import {
+  getStreamHostInfo,
+  listenStreamHostStatus,
+  readStreamHostPrefs,
+  startStreamHost,
+  stopStreamHost,
+  streamPresenceHub,
+  writeStreamHostPrefs,
+  type StreamHostInfo,
+} from '../transport/streamClient';
 
 const VIEW_MODE_KEY = 'issh.hosts_view_mode.v1';
 const MASK_IP_KEY = 'issh.hosts_mask_ip.v1';
@@ -99,6 +111,65 @@ export function HostsManagerPane({
       return false;
     }
   });
+  const [streamPresence, setStreamPresence] = useState<Record<string, boolean>>({});
+  const [hostInfo, setHostInfo] = useState<StreamHostInfo | null>(null);
+  const [hostBusy, setHostBusy] = useState(false);
+  const [hostError, setHostError] = useState<string | null>(null);
+  const [copiedDeviceId, setCopiedDeviceId] = useState(false);
+
+  // Subscribe to real-time online/offline status for saved stream hosts
+  useEffect(() => {
+    const streamIds = hosts
+      .filter((h) => h.protocol === 'stream')
+      .map((h) => h.stream?.deviceId || h.host)
+      .filter(Boolean);
+    if (streamIds.length > 0) {
+      streamPresenceHub.watchDevices(streamIds);
+    }
+    return streamPresenceHub.subscribe((_devs, map) => {
+      setStreamPresence(map);
+    });
+  }, [hosts]);
+
+  // Query Windows controlled stream host status (safe no-op on Android/Web/macOS)
+  useEffect(() => {
+    let unlisten: (() => void) | null = null;
+    void getStreamHostInfo()
+      .then((info) => {
+        if (info.supported) setHostInfo(info);
+      })
+      .catch(() => {});
+    void listenStreamHostStatus((info) => {
+      if (info.supported) setHostInfo(info);
+    }).then((fn) => {
+      unlisten = fn;
+    });
+    return () => {
+      unlisten?.();
+    };
+  }, []);
+
+  const handleToggleStreamHost = async () => {
+    if (!hostInfo?.supported || hostBusy) return;
+    setHostBusy(true);
+    setHostError(null);
+    try {
+      const prefs = readStreamHostPrefs();
+      if (hostInfo.running) {
+        const next = await stopStreamHost();
+        setHostInfo(next);
+        writeStreamHostPrefs({ ...prefs, enabled: false });
+      } else {
+        const next = await startStreamHost({ name: prefs.name, accessCode: prefs.accessCode });
+        setHostInfo(next);
+        writeStreamHostPrefs({ ...prefs, enabled: true });
+      }
+    } catch (err) {
+      setHostError(err instanceof Error ? err.message : String(err));
+    } finally {
+      setHostBusy(false);
+    }
+  };
   const [sortBy, setSortBy] = useState<'default' | 'name' | 'group'>('default');
 
   const quickTarget = useMemo(() => parseQuickSshTarget(query), [query]);
@@ -390,6 +461,82 @@ export function HostsManagerPane({
         )}
       </div>
 
+      {/* Windows Controlled Stream Host Quick Bar */}
+      {hostInfo?.supported && (
+        <div className="mb-3 flex flex-wrap items-center justify-between gap-2 rounded-xl border border-white/10 bg-[#0e1420] px-3.5 py-2 text-xs">
+          <div className="flex min-w-0 items-center gap-2.5">
+            <Radio
+              className={`h-4 w-4 shrink-0 ${
+                hostInfo.connected
+                  ? 'text-emerald-400'
+                  : hostInfo.running
+                    ? 'animate-pulse text-amber-400'
+                    : 'text-slate-500'
+              }`}
+            />
+            <div className="min-w-0">
+              <div className="flex items-center gap-2">
+                <span className="font-medium text-slate-200">本机串流被控端</span>
+                <span
+                  className={`rounded-full px-2 py-0.5 text-[10px] font-medium ${
+                    hostInfo.connected
+                      ? 'bg-emerald-500/15 text-emerald-300'
+                      : hostInfo.running
+                        ? 'bg-amber-500/15 text-amber-300'
+                        : 'bg-white/5 text-slate-400'
+                  }`}
+                >
+                  {hostInfo.connected
+                    ? hostInfo.activeSessions > 0
+                      ? `在线 · ${hostInfo.activeSessions} 路控制中`
+                      : '在线待连'
+                    : hostInfo.running
+                      ? '连接信令中...'
+                      : '未开启'}
+                </span>
+              </div>
+              <div className="mt-0.5 flex items-center gap-2 text-[11px] text-slate-400">
+                <span className="font-mono text-slate-300">{hostInfo.deviceId}</span>
+                <button
+                  type="button"
+                  onClick={() => {
+                    void navigator.clipboard?.writeText(hostInfo.deviceId);
+                    setCopiedDeviceId(true);
+                    setTimeout(() => setCopiedDeviceId(false), 1500);
+                  }}
+                  className="inline-flex items-center gap-0.5 text-sky-400 hover:underline"
+                  title="复制设备 ID"
+                >
+                  {copiedDeviceId ? <Check className="h-3 w-3" /> : <Copy className="h-3 w-3" />}
+                  {copiedDeviceId ? '已复制' : '复制 ID'}
+                </button>
+                {hostInfo.gpuName && (
+                  <span className="hidden truncate sm:inline">· {hostInfo.gpuName}</span>
+                )}
+              </div>
+              {(hostError || hostInfo.lastError) && (
+                <div className="mt-0.5 text-[11px] text-rose-400">
+                  {hostError || hostInfo.lastError}
+                </div>
+              )}
+            </div>
+          </div>
+
+          <button
+            type="button"
+            disabled={hostBusy}
+            onClick={() => void handleToggleStreamHost()}
+            className={`jelly-press shrink-0 rounded-lg border px-3 py-1.5 text-xs font-medium transition ${
+              hostInfo.running
+                ? 'border-rose-500/40 bg-rose-500/15 text-rose-300 hover:bg-rose-500/25'
+                : 'border-emerald-500/40 bg-emerald-500/20 text-emerald-300 hover:bg-emerald-500 hover:text-slate-950'
+            }`}
+          >
+            {hostBusy ? '处理中...' : hostInfo.running ? '关闭被控' : '允许被串流控制'}
+          </button>
+        </div>
+      )}
+
       {/* Host List / Cards */}
       {filtered.length === 0 ? (
         <div className="flex flex-1 flex-col items-center justify-center gap-3 rounded-xl border border-dashed border-white/10 text-slate-500">
@@ -411,21 +558,47 @@ export function HostsManagerPane({
                   <div className="truncate text-[11px] text-slate-400">{h.username}</div>
                 </div>
                 <div className="hidden min-w-0 flex-1 truncate font-mono text-[11.5px] text-slate-300 md:block">
-                  {maskHostAddr(h.host, maskIp)}
-                  {h.port !== 22 ? `:${h.port}` : ''}
+                  {h.protocol === 'stream' ? (
+                    <span className="inline-flex items-center gap-1.5">
+                      <span
+                        className={`h-2 w-2 rounded-full ${
+                          streamPresence[h.stream?.deviceId || h.host]
+                            ? 'bg-emerald-400'
+                            : 'bg-slate-500'
+                        }`}
+                      />
+                      <span
+                        className={
+                          streamPresence[h.stream?.deviceId || h.host]
+                            ? 'text-emerald-300'
+                            : 'text-slate-500'
+                        }
+                      >
+                        {streamPresence[h.stream?.deviceId || h.host] ? '在线' : '离线'}
+                      </span>
+                      <span className="text-slate-400">· {h.stream?.deviceId || h.host}</span>
+                    </span>
+                  ) : (
+                    <>
+                      {maskHostAddr(h.host, maskIp)}
+                      {h.port !== 22 ? `:${h.port}` : ''}
+                    </>
+                  )}
                 </div>
                 <span
                   className={`hidden shrink-0 rounded px-1.5 py-0.5 font-mono text-[10px] font-semibold sm:inline-block ${
                     h.protocol === 'rdp'
                       ? 'bg-indigo-500/20 text-indigo-300'
-                      : h.protocol === 'telnet'
-                        ? 'bg-amber-500/15 text-amber-300'
-                        : h.protocol === 'serial'
-                          ? 'bg-cyan-500/15 text-cyan-300'
-                          : 'bg-sky-500/15 text-sky-300'
+                      : h.protocol === 'stream'
+                        ? 'bg-emerald-500/20 text-emerald-300'
+                        : h.protocol === 'telnet'
+                          ? 'bg-amber-500/15 text-amber-300'
+                          : h.protocol === 'serial'
+                            ? 'bg-cyan-500/15 text-cyan-300'
+                            : 'bg-sky-500/15 text-sky-300'
                   }`}
                 >
-                  {(h.protocol ?? 'ssh').toUpperCase()}
+                  {h.protocol === 'stream' ? '串流' : (h.protocol ?? 'ssh').toUpperCase()}
                 </span>
                 <span className="hidden shrink-0 rounded bg-white/5 px-1.5 py-0.5 text-[10px] text-slate-400 lg:inline-block">
                   {h.group?.trim() || '未分组'}
@@ -500,6 +673,29 @@ export function HostsManagerPane({
                             RDP
                           </span>
                         )}
+                        {h.protocol === 'stream' && (
+                          <>
+                            <span className="shrink-0 rounded bg-emerald-500/20 px-1.5 py-0.5 text-[9.5px] font-semibold text-emerald-300">
+                              串流
+                            </span>
+                            <span
+                              className={`inline-flex shrink-0 items-center gap-1 rounded px-1.5 py-0.5 text-[9.5px] font-medium ${
+                                streamPresence[h.stream?.deviceId || h.host]
+                                  ? 'bg-emerald-500/15 text-emerald-300'
+                                  : 'bg-white/5 text-slate-400'
+                              }`}
+                            >
+                              <span
+                                className={`h-1.5 w-1.5 rounded-full ${
+                                  streamPresence[h.stream?.deviceId || h.host]
+                                    ? 'bg-emerald-400'
+                                    : 'bg-slate-500'
+                                }`}
+                              />
+                              {streamPresence[h.stream?.deviceId || h.host] ? '在线' : '离线'}
+                            </span>
+                          </>
+                        )}
                         {h.protocol === 'telnet' && (
                           <span className="shrink-0 rounded bg-amber-500/15 px-1.5 py-0.5 font-mono text-[9.5px] font-semibold text-amber-300">
                             TELNET
@@ -512,7 +708,9 @@ export function HostsManagerPane({
                         )}
                       </div>
                       <div className="truncate font-mono text-[11px] text-slate-400">
-                        {h.username}@{maskHostAddr(h.host, maskIp)}:{h.port}
+                        {h.protocol === 'stream'
+                          ? `${h.stream?.deviceId || h.host} · ${h.stream?.targetFps ?? 60}Hz`
+                          : `${h.username}@${maskHostAddr(h.host, maskIp)}:${h.port}`}
                       </div>
                     </div>
                   </div>

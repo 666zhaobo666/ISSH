@@ -17,9 +17,13 @@ type Config struct {
 	WebDistDir    string
 	MasterKey     []byte // 32 bytes for AES-256-GCM
 	JWTSecret     []byte
-	AdminEmail    string
-	AdminPassword string
-	CORSOrigin    string
+	AdminEmail     string
+	AdminPassword  string
+	CORSOrigin     string
+	StreamStunURLs string
+	StreamTurnURL  string
+	StreamTurnUser string
+	StreamTurnPass string
 }
 
 func Load() (*Config, error) {
@@ -62,9 +66,13 @@ func Load() (*Config, error) {
 		WebDistDir:    getEnv("ISSH_WEB_DIST", "../../apps/desktop/dist"),
 		MasterKey:     sum[:],
 		JWTSecret:     jwtSum[:],
-		AdminEmail:    getEnv("ISSH_ADMIN_EMAIL", "admin@issh.local"),
-		AdminPassword: getEnv("ISSH_ADMIN_PASSWORD", "admin123456"),
-		CORSOrigin:    getEnv("ISSH_CORS_ORIGIN", "*"),
+		AdminEmail:     getEnv("ISSH_ADMIN_EMAIL", "admin@issh.local"),
+		AdminPassword:  getEnv("ISSH_ADMIN_PASSWORD", "admin123456"),
+		CORSOrigin:     getEnv("ISSH_CORS_ORIGIN", "*"),
+		StreamStunURLs: getEnv("ISSH_STREAM_STUN_URLS", "stun:stun.miwifi.com:3478,stun:stun.qq.com:3478,stun:stun.cloudflare.com:3478,stun:stun.l.google.com:19302"),
+		StreamTurnURL:  os.Getenv("ISSH_STREAM_TURN_URL"),
+		StreamTurnUser: os.Getenv("ISSH_STREAM_TURN_USER"),
+		StreamTurnPass: os.Getenv("ISSH_STREAM_TURN_PASS"),
 	}, nil
 }
 
