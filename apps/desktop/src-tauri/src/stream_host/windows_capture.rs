@@ -13,9 +13,10 @@ use windows::Win32::Graphics::Dxgi::{
     DXGI_ERROR_ACCESS_LOST, DXGI_ERROR_WAIT_TIMEOUT, DXGI_OUTDUPL_FRAME_INFO,
 };
 use windows::Win32::Graphics::Gdi::{
-    BitBlt, CreateCompatibleBitmap, CreateCompatibleDC, DeleteDC, DeleteObject,
-    EnumDisplaySettingsW, GetDC, GetDIBits, ReleaseDC, SelectObject, BITMAPINFO,
-    BITMAPINFOHEADER, BI_RGB, DEVMODEW, DIB_RGB_COLORS, ENUM_CURRENT_SETTINGS, SRCCOPY,
+    BitBlt, ChangeDisplaySettingsExW, CreateCompatibleBitmap, CreateCompatibleDC, DeleteDC,
+    DeleteObject, EnumDisplaySettingsW, GetDC, GetDIBits, ReleaseDC, SelectObject, BITMAPINFO,
+    BITMAPINFOHEADER, BI_RGB, CDS_TYPE, DEVMODEW, DIB_RGB_COLORS, DISP_CHANGE_SUCCESSFUL,
+    DM_DISPLAYFREQUENCY, DM_PELSHEIGHT, DM_PELSWIDTH, ENUM_CURRENT_SETTINGS, SRCCOPY,
 };
 use windows::Win32::UI::WindowsAndMessaging::{GetSystemMetrics, SM_CXSCREEN, SM_CYSCREEN};
 
@@ -273,6 +274,108 @@ impl DxgiCapturer {
         self.width = w;
         self.height = h;
         Ok((&self.bgra_buf, w, h))
+    }
+}
+
+fn find_dxgi_device_name(output_index: u32) -> Option<Vec<u16>> {
+    unsafe {
+        let factory: IDXGIFactory1 = CreateDXGIFactory1().ok()?;
+        let mut names: Vec<Vec<u16>> = Vec::new();
+        let mut adapter_idx = 0u32;
+        while let Ok(adapter) = factory.EnumAdapters1(adapter_idx) {
+            let mut out_idx = 0u32;
+            while let Ok(output) = adapter.EnumOutputs(out_idx) {
+                if let Ok(desc) = output.GetDesc() {
+                    let len = desc
+                        .DeviceName
+                        .iter()
+                        .position(|&c| c == 0)
+                        .unwrap_or(desc.DeviceName.len());
+                    let mut wide = desc.DeviceName[..len].to_vec();
+                    wide.push(0);
+                    names.push(wide);
+                }
+                out_idx += 1;
+            }
+            adapter_idx += 1;
+        }
+        if names.is_empty() {
+            return None;
+        }
+        let target = (output_index as usize).min(names.len() - 1);
+        Some(names.swap_remove(target))
+    }
+}
+
+/// Switches the target display output to `width x height` (preferring `refresh_rate` or highest available).
+/// Works on both physical monitors and Virtual Display Driver (MttVDD) monitors (e.g. 2K 144Hz / 4K 120Hz).
+pub fn set_display_resolution(
+    output_index: u32,
+    width: u32,
+    height: u32,
+    refresh_rate: Option<u32>,
+) -> Result<(), String> {
+    use windows::core::PCWSTR;
+    let dev_name = find_dxgi_device_name(output_index);
+    let dev_ptr = dev_name
+        .as_ref()
+        .map(|v| PCWSTR(v.as_ptr()))
+        .unwrap_or(PCWSTR::null());
+
+    unsafe {
+        let mut best: Option<DEVMODEW> = None;
+        let mut mode_idx = 0u32;
+        loop {
+            let mut dm = DEVMODEW {
+                dmSize: std::mem::size_of::<DEVMODEW>() as u16,
+                ..Default::default()
+            };
+            if !EnumDisplaySettingsW(dev_ptr, windows::Win32::Graphics::Gdi::ENUM_DISPLAY_SETTINGS_MODE(mode_idx), &mut dm).as_bool() {
+                break;
+            }
+            if dm.dmPelsWidth == width && dm.dmPelsHeight == height {
+                let better = match best {
+                    None => true,
+                    Some(prev) => {
+                        if let Some(want_hz) = refresh_rate {
+                            let cur_diff = dm.dmDisplayFrequency.abs_diff(want_hz);
+                            let prev_diff = prev.dmDisplayFrequency.abs_diff(want_hz);
+                            cur_diff < prev_diff
+                        } else {
+                            dm.dmDisplayFrequency > prev.dmDisplayFrequency
+                        }
+                    }
+                };
+                if better {
+                    best = Some(dm);
+                }
+            }
+            mode_idx += 1;
+        }
+
+        let Some(mut chosen) = best else {
+            return Err(format!(
+                "当前显示器不支持 {width}×{height}（若目标为 1080p 物理屏，请在被控端「设置 → 系统与串流」一键安装虚拟显示器驱动并切换到虚拟屏）"
+            ));
+        };
+        chosen.dmFields = DM_PELSWIDTH | DM_PELSHEIGHT | DM_DISPLAYFREQUENCY;
+        let ret = ChangeDisplaySettingsExW(dev_ptr, Some(&chosen), None, CDS_TYPE(0), None);
+        if ret != DISP_CHANGE_SUCCESSFUL {
+            return Err(format!("切换分辨率 {width}×{height} 失败 (code={})", ret.0));
+        }
+        Ok(())
+    }
+}
+
+pub fn restore_display_resolution(output_index: u32) {
+    use windows::core::PCWSTR;
+    let dev_name = find_dxgi_device_name(output_index);
+    let dev_ptr = dev_name
+        .as_ref()
+        .map(|v| PCWSTR(v.as_ptr()))
+        .unwrap_or(PCWSTR::null());
+    unsafe {
+        let _ = ChangeDisplaySettingsExW(dev_ptr, None, None, CDS_TYPE(0), None);
     }
 }
 

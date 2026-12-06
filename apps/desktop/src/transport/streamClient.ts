@@ -227,6 +227,51 @@ export async function listenStreamHostStatus(
   return listen<StreamHostInfo>('stream-host-status', (ev) => handler(ev.payload));
 }
 
+export interface StreamSystemInfraStatus {
+  supported: boolean;
+  serviceInstalled: boolean;
+  serviceRunning: boolean;
+  vddInstalled: boolean;
+  vddName: string;
+  hasServiceConfig: boolean;
+}
+
+export async function getStreamSystemInfra(): Promise<StreamSystemInfraStatus> {
+  if (!isTauriRuntime()) {
+    return {
+      supported: false,
+      serviceInstalled: false,
+      serviceRunning: false,
+      vddInstalled: false,
+      vddName: '',
+      hasServiceConfig: false,
+    };
+  }
+  return invoke<StreamSystemInfraStatus>('stream_get_system_infra');
+}
+
+export async function installStreamService(opts?: {
+  name?: string;
+  accessCode?: string;
+}): Promise<StreamSystemInfraStatus> {
+  const token = getCloudToken();
+  if (!token) throw new Error('请先登录 ISSH 云端账号');
+  return invoke<StreamSystemInfraStatus>('stream_install_service', {
+    serverUrl: getCloudServerUrl(),
+    token,
+    name: opts?.name?.trim() || null,
+    accessCode: opts?.accessCode?.trim() || null,
+  });
+}
+
+export async function uninstallStreamService(): Promise<StreamSystemInfraStatus> {
+  return invoke<StreamSystemInfraStatus>('stream_uninstall_service');
+}
+
+export async function installStreamVdd(): Promise<StreamSystemInfraStatus> {
+  return invoke<StreamSystemInfraStatus>('stream_install_vdd');
+}
+
 // ── Singleton Presence & Signaling WebSocket Hub (PC & Android) ──
 
 type PresenceListener = (
@@ -530,6 +575,17 @@ export class StreamViewerSession {
     this.audioDc = audioDc;
 
     pc.ontrack = (ev) => {
+      // Minimize Chromium WebRTC jitter buffer (default ~100ms -> ~5-15ms for interactive remote desktop)
+      const receiver = ev.receiver as RTCRtpReceiver & {
+        playoutDelayHint?: number;
+        jitterBufferTarget?: number;
+      };
+      try {
+        if ('playoutDelayHint' in receiver) receiver.playoutDelayHint = 0;
+        if ('jitterBufferTarget' in receiver) receiver.jitterBufferTarget = 0;
+      } catch {
+        // ignore if unsupported
+      }
       const stream = ev.streams[0] ?? new MediaStream([ev.track]);
       this.cb.onStream(stream);
     };
@@ -737,6 +793,15 @@ export class StreamViewerSession {
 
   switchMonitor(index: number) {
     this.sendControl({ type: 'switch_monitor', index });
+  }
+
+  setResolution(width: number, height: number, refreshRate?: number) {
+    this.sendControl({
+      type: 'set_resolution',
+      width,
+      height,
+      refresh_rate: refreshRate ?? null,
+    });
   }
 
   setAudioEnabled(enabled: boolean) {

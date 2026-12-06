@@ -12,6 +12,8 @@ mod windows_capture;
 mod windows_encoder;
 #[cfg(target_os = "windows")]
 mod windows_input;
+#[cfg(target_os = "windows")]
+pub mod windows_service;
 pub mod wol;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -152,6 +154,160 @@ pub async fn stream_host_stop(
 #[tauri::command]
 pub fn stream_send_wol(mac_address: String) -> Result<(), String> {
     wol::send_wol_magic_packet(&mac_address)
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SystemInfraStatusDto {
+    pub supported: bool,
+    pub service_installed: bool,
+    pub service_running: bool,
+    pub vdd_installed: bool,
+    pub vdd_name: String,
+    pub has_service_config: bool,
+}
+
+#[tauri::command]
+pub async fn stream_get_system_infra() -> Result<SystemInfraStatusDto, String> {
+    #[cfg(target_os = "windows")]
+    {
+        let st = tokio::task::spawn_blocking(windows_service::query_system_infra_status)
+            .await
+            .map_err(|e| e.to_string())?;
+        Ok(SystemInfraStatusDto {
+            supported: st.supported,
+            service_installed: st.service_installed,
+            service_running: st.service_running,
+            vdd_installed: st.vdd_installed,
+            vdd_name: st.vdd_name,
+            has_service_config: st.has_service_config,
+        })
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        Ok(SystemInfraStatusDto {
+            supported: false,
+            service_installed: false,
+            service_running: false,
+            vdd_installed: false,
+            vdd_name: String::new(),
+            has_service_config: false,
+        })
+    }
+}
+
+#[tauri::command]
+pub async fn stream_install_service(
+    mgr: tauri::State<'_, StreamHostManager>,
+    server_url: String,
+    token: String,
+    name: Option<String>,
+    access_code: Option<String>,
+) -> Result<SystemInfraStatusDto, String> {
+    #[cfg(target_os = "windows")]
+    {
+        if server_url.trim().is_empty() || token.trim().is_empty() {
+            return Err("请先登录 ISSH 云端账号后再安装系统服务".to_string());
+        }
+        let device_id = {
+            let mut guard = mgr.inner.lock().await;
+            // Stop in-process user host if running so the SYSTEM service owns the deviceId cleanly
+            guard.stop().await;
+            guard.info().device_id
+        };
+        let cfg = windows_service::ServiceConfig {
+            server_url: server_url.trim().trim_end_matches('/').to_string(),
+            token,
+            device_id,
+            name: name.filter(|s| !s.trim().is_empty()),
+            access_code: access_code.filter(|s| !s.trim().is_empty()),
+        };
+        let st = tokio::task::spawn_blocking(move || windows_service::install_system_service(&cfg))
+            .await
+            .map_err(|e| e.to_string())??;
+        Ok(SystemInfraStatusDto {
+            supported: st.supported,
+            service_installed: st.service_installed,
+            service_running: st.service_running,
+            vdd_installed: st.vdd_installed,
+            vdd_name: st.vdd_name,
+            has_service_config: st.has_service_config,
+        })
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        let _ = (mgr, server_url, token, name, access_code);
+        Err("仅 Windows 支持系统服务安装".to_string())
+    }
+}
+
+#[tauri::command]
+pub async fn stream_uninstall_service() -> Result<SystemInfraStatusDto, String> {
+    #[cfg(target_os = "windows")]
+    {
+        let st = tokio::task::spawn_blocking(windows_service::uninstall_system_service)
+            .await
+            .map_err(|e| e.to_string())??;
+        Ok(SystemInfraStatusDto {
+            supported: st.supported,
+            service_installed: st.service_installed,
+            service_running: st.service_running,
+            vdd_installed: st.vdd_installed,
+            vdd_name: st.vdd_name,
+            has_service_config: st.has_service_config,
+        })
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        Err("仅 Windows 支持".to_string())
+    }
+}
+
+#[tauri::command]
+pub async fn stream_install_vdd() -> Result<SystemInfraStatusDto, String> {
+    #[cfg(target_os = "windows")]
+    {
+        let st = tokio::task::spawn_blocking(windows_service::install_virtual_display_driver)
+            .await
+            .map_err(|e| e.to_string())??;
+        Ok(SystemInfraStatusDto {
+            supported: st.supported,
+            service_installed: st.service_installed,
+            service_running: st.service_running,
+            vdd_installed: st.vdd_installed,
+            vdd_name: st.vdd_name,
+            has_service_config: st.has_service_config,
+        })
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        Err("仅 Windows 支持虚拟显示器驱动".to_string())
+    }
+}
+
+#[cfg(target_os = "windows")]
+pub fn run_service_entrypoint() {
+    windows_service::run_windows_service_main();
+}
+
+#[cfg(target_os = "windows")]
+pub fn run_host_worker_entrypoint() {
+    let _ = rustls::crypto::ring::default_provider().install_default();
+    let Some(cfg) = windows_service::load_service_config() else {
+        return;
+    };
+    let Ok(rt) = tokio::runtime::Runtime::new() else {
+        return;
+    };
+    rt.block_on(async move {
+        let _ = windows_agent::run_standalone(
+            cfg.server_url,
+            cfg.token,
+            cfg.name,
+            cfg.access_code,
+        )
+        .await;
+    });
 }
 
 #[cfg(target_os = "windows")]

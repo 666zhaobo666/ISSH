@@ -22,6 +22,7 @@ pub enum ControlCommand {
     RequestKeyframe,
     SetQuality { fps: Option<u32>, bitrate_mbps: Option<u32> },
     SwitchMonitor { index: u32 },
+    SetResolution { width: u32, height: u32, refresh_rate: Option<u32> },
     SetAudio { enabled: bool },
     ClipboardSet { text: String },
 }
@@ -74,6 +75,7 @@ fn make_key_scancode(scancode: u16, extended: bool, pressed: bool) -> INPUT {
 }
 
 pub fn apply_input_command(cmd: &ControlCommand) {
+    super::windows_service::attach_thread_to_active_input_desktop();
     match cmd {
         ControlCommand::MouseMove { x, y } => {
             let nx = (x.clamp(0.0, 1.0) * 65535.0).round() as i32;
@@ -181,6 +183,7 @@ pub fn apply_input_command(cmd: &ControlCommand) {
         ControlCommand::RequestKeyframe
         | ControlCommand::SetQuality { .. }
         | ControlCommand::SwitchMonitor { .. }
+        | ControlCommand::SetResolution { .. }
         | ControlCommand::SetAudio { .. }
         | ControlCommand::ClipboardSet { .. } => {}
     }

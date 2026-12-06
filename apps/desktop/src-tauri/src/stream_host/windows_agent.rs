@@ -30,9 +30,13 @@ use webrtc::track::track_local::track_local_static_sample::TrackLocalStaticSampl
 use webrtc::track::track_local::TrackLocal;
 
 use super::windows_audio::run_wasapi_loopback_loop;
-use super::windows_capture::{probe_display_hardware, DxgiCapturer, GdiCapturer};
+use super::windows_capture::{
+    probe_display_hardware, restore_display_resolution, set_display_resolution, DxgiCapturer,
+    GdiCapturer,
+};
 use super::windows_encoder::MfH264Encoder;
 use super::windows_input::{apply_input_command, ControlCommand};
+use super::windows_service::{attach_thread_to_active_input_desktop, load_service_config};
 use super::wol::{detect_primary_mac_address, send_wol_magic_packet};
 use super::{StreamHostInfo, StreamHostStartRequest, StreamIceServerConfig};
 
@@ -618,6 +622,7 @@ async fn create_peer_session(
     let desired_fps = Arc::new(AtomicU32::new(target_fps));
     let desired_bitrate = Arc::new(AtomicU32::new(bitrate_mbps));
     let desired_monitor = Arc::new(AtomicU32::new(0));
+    let resolution_changed = Arc::new(AtomicBool::new(false));
     let force_keyframe = Arc::new(AtomicBool::new(true));
 
     // Listen for RTCP PLI / feedback from the viewer so keyframes are sent on demand
@@ -653,6 +658,8 @@ async fn create_peer_session(
     let shared_dc = shared.clone();
     let clip_dc = last_clipboard.clone();
     let diag_rx_dc = diag_rx_holder.clone();
+    let diag_tx_dc = diag_tx.clone();
+    let res_changed_dc = resolution_changed.clone();
     let rt_dc = tokio::runtime::Handle::current();
 
     pc.on_data_channel(Box::new(move |dc| {
@@ -666,6 +673,8 @@ async fn create_peer_session(
         let shared_dc = shared_dc.clone();
         let clip_dc = clip_dc.clone();
         let diag_rx_dc = diag_rx_dc.clone();
+        let diag_tx_dc = diag_tx_dc.clone();
+        let res_changed_dc = res_changed_dc.clone();
         let rt_dc = rt_dc.clone();
 
         Box::pin(async move {
@@ -772,6 +781,8 @@ async fn create_peer_session(
             }));
 
             let clip_in = clip_dc.clone();
+            let diag_tx_in = diag_tx_dc.clone();
+            let res_changed_in = res_changed_dc.clone();
             dc.on_message(Box::new(move |msg: DataChannelMessage| {
                 let fps_ctrl = fps_ctrl.clone();
                 let br_ctrl = br_ctrl.clone();
@@ -779,6 +790,8 @@ async fn create_peer_session(
                 let kf_ctrl = kf_ctrl.clone();
                 let aud_ctrl = aud_ctrl.clone();
                 let clip_in = clip_in.clone();
+                let diag_tx_in = diag_tx_in.clone();
+                let res_changed_in = res_changed_in.clone();
                 Box::pin(async move {
                     if let Ok(text) = std::str::from_utf8(&msg.data) {
                         if let Ok(cmd) = serde_json::from_str::<ControlCommand>(text) {
@@ -798,6 +811,23 @@ async fn create_peer_session(
                                 ControlCommand::SwitchMonitor { index } => {
                                     mon_ctrl.store(*index, Ordering::Relaxed);
                                     kf_ctrl.store(true, Ordering::Relaxed);
+                                }
+                                ControlCommand::SetResolution {
+                                    width,
+                                    height,
+                                    refresh_rate,
+                                } => {
+                                    let mon = mon_ctrl.load(Ordering::Relaxed);
+                                    match set_display_resolution(mon, *width, *height, *refresh_rate) {
+                                        Ok(()) => {
+                                            res_changed_in.store(true, Ordering::Relaxed);
+                                            kf_ctrl.store(true, Ordering::Relaxed);
+                                            send_diag(&diag_tx_in, "dxgi", *width, *height, 1, None);
+                                        }
+                                        Err(e) => {
+                                            send_diag(&diag_tx_in, "dxgi", 0, 0, 0, Some(e));
+                                        }
+                                    }
                                 }
                                 ControlCommand::SetAudio { enabled } => {
                                     aud_ctrl.store(*enabled, Ordering::Relaxed);
@@ -900,6 +930,7 @@ async fn create_peer_session(
                 desired_fps,
                 desired_bitrate,
                 desired_monitor,
+                resolution_changed,
                 force_keyframe,
                 diag_tx,
             );
@@ -942,6 +973,7 @@ fn capture_and_encode_loop(
     desired_fps: Arc<AtomicU32>,
     desired_bitrate_mbps: Arc<AtomicU32>,
     desired_monitor: Arc<AtomicU32>,
+    resolution_changed: Arc<AtomicBool>,
     force_keyframe: Arc<AtomicBool>,
     diag_tx: mpsc::UnboundedSender<String>,
 ) {
@@ -958,6 +990,7 @@ fn capture_and_encode_loop(
     }
 
     let mut cur_mon = desired_monitor.load(Ordering::Relaxed);
+    attach_thread_to_active_input_desktop();
     let mut capturer = match DxgiCapturer::new_for_output(cur_mon) {
         Ok(c) => ActiveCapturer::Dxgi(c),
         Err(dxgi_err) => match GdiCapturer::new() {
@@ -1059,6 +1092,7 @@ fn capture_and_encode_loop(
                         }
                     }
                     Err(e) if e == "DXGI_ACCESS_LOST" => {
+                        attach_thread_to_active_input_desktop();
                         std::thread::sleep(Duration::from_millis(120));
                         if let Ok(c) = DxgiCapturer::new_for_output(cur_mon) {
                             capturer = ActiveCapturer::Dxgi(c);
@@ -1079,6 +1113,7 @@ fn capture_and_encode_loop(
                 }
             }
             ActiveCapturer::Gdi(gdi) => {
+                attach_thread_to_active_input_desktop();
                 if let Ok((bgra, w, h)) = gdi.capture_bgra() {
                     last_bgra.resize(bgra.len(), 0);
                     last_bgra.copy_from_slice(bgra);
@@ -1161,12 +1196,26 @@ fn capture_and_encode_loop(
 
         let elapsed = started.elapsed();
         if elapsed < frame_interval {
-            std::thread::sleep(frame_interval - elapsed);
+            let rem = frame_interval - elapsed;
+            // Avoid Windows 15.6ms default sleep quantization on high-refresh (>60Hz) streams
+            if rem >= Duration::from_millis(16) {
+                std::thread::sleep(rem);
+            }
         }
+    }
+
+    if resolution_changed.swap(false, Ordering::Relaxed) {
+        restore_display_resolution(cur_mon);
     }
 }
 
 fn load_or_create_device_id() -> String {
+    if let Some(cfg) = load_service_config() {
+        let trimmed = cfg.device_id.trim();
+        if trimmed.len() >= 8 {
+            return trimmed.to_string();
+        }
+    }
     let dir = std::env::var("APPDATA")
         .map(PathBuf::from)
         .unwrap_or_else(|_| PathBuf::from("."))

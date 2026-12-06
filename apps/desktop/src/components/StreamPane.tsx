@@ -79,7 +79,7 @@ export function StreamPane({
   clipboardSyncRef.current = clipboardSync;
   const [showQualityMenu, setShowQualityMenu] = useState(false);
   const [showComboMenu, setShowComboMenu] = useState(false);
-  const [toolbarHovered, setToolbarHovered] = useState(false);
+  const [toolbarOpen, setToolbarOpen] = useState(false);
   const [reconnectSeq, setReconnectSeq] = useState(0);
 
   // Android / Touch state
@@ -106,8 +106,8 @@ export function StreamPane({
     startTime: 0,
   });
 
-  const hideToolbarByDefault = host.stream?.hideToolbar ?? true;
-  const showFloatingBar = !hideToolbarByDefault || toolbarHovered || showQualityMenu || showComboMenu;
+  const useFloatingToolButton = isFullscreen || (host.stream?.hideToolbar ?? true);
+  const showFullToolbar = !useFloatingToolButton || toolbarOpen;
 
   const updateStatus = useCallback(
     (next: ConnectionStatus, err?: string) => {
@@ -278,7 +278,7 @@ export function StreamPane({
   const handleMouseMove = (e: React.MouseEvent) => {
     if (status !== 'connected' || isTouch) return;
     const now = performance.now();
-    if (now - lastMoveSentRef.current < 8) return; // ~125Hz cap
+    if (now - lastMoveSentRef.current < 4) return; // ~250Hz low-latency polling
     lastMoveSentRef.current = now;
     const pt = getNormalizedCoords(e.clientX, e.clientY);
     if (pt) {
@@ -293,6 +293,7 @@ export function StreamPane({
     audioPlayerRef.current?.resume();
     setShowQualityMenu(false);
     setShowComboMenu(false);
+    if (useFloatingToolButton && toolbarOpen) setToolbarOpen(false);
     const pt = getNormalizedCoords(e.clientX, e.clientY);
     if (pt) {
       cursorPosRef.current = pt;
@@ -429,22 +430,28 @@ export function StreamPane({
       className="relative flex h-full w-full flex-col overflow-hidden bg-black select-none"
       onContextMenu={(e) => e.preventDefault()}
     >
-      {/* Top hover hotzone to reveal minimal floating bar in pure full-window mode */}
-      {!isTouch && hideToolbarByDefault && (
-        <div
-          className="absolute top-0 left-0 right-0 z-20 h-3"
-          onMouseEnter={() => setToolbarHovered(true)}
-        />
+      {/* Compact floating tool button in fullscreen / pure mode (never blocks top desktop UI) */}
+      {!isTouch && useFloatingToolButton && !toolbarOpen && (
+        <button
+          type="button"
+          onClick={() => setToolbarOpen(true)}
+          className="absolute right-3 top-2.5 z-30 flex items-center gap-1.5 rounded-full border border-white/15 bg-[#0d1117]/75 px-2.5 py-1 text-[11px] text-slate-200 opacity-50 shadow-lg backdrop-blur-md transition hover:opacity-100"
+          title="展开串流工具栏"
+        >
+          <SlidersHorizontal className="h-3 w-3 text-emerald-400" />
+          <span>工具</span>
+          {status === 'connected' && stats.fps > 0 && (
+            <span className="text-[10px] text-slate-400">
+              {stats.fps}fps · {stats.rttMs}ms
+            </span>
+          )}
+        </button>
       )}
 
-      {/* Minimal floating control bar (hidden by default for pure desktop view) */}
-      {!isTouch && showFloatingBar && (
+      {/* Control bar (expanded on click when in fullscreen/pure mode, or pinned when toolbar visible) */}
+      {!isTouch && showFullToolbar && (
         <div
-          className="absolute top-0 left-0 right-0 z-30 flex h-9 items-center justify-between border-b border-white/10 bg-[#0d1117]/90 px-3 text-xs text-slate-200 backdrop-blur-md transition-opacity"
-          onMouseEnter={() => setToolbarHovered(true)}
-          onMouseLeave={() => {
-            if (!showQualityMenu && !showComboMenu) setToolbarHovered(false);
-          }}
+          className="absolute top-0 left-0 right-0 z-30 flex h-9 items-center justify-between border-b border-white/10 bg-[#0d1117]/92 px-3 text-xs text-slate-200 backdrop-blur-md"
         >
           <div className="flex items-center gap-2.5 min-w-0">
             <span
@@ -584,6 +591,35 @@ export function StreamPane({
                       ))}
                     </div>
                   </div>
+                  <div>
+                    <div className="mb-1.5 text-[11px] text-slate-400">
+                      远程分辨率（2K/4K 需目标屏或虚拟显示器支持）
+                    </div>
+                    <div className="grid grid-cols-2 gap-1">
+                      {[
+                        {
+                          label: '跟随本机屏',
+                          w: Math.round(window.screen.width * (window.devicePixelRatio || 1)),
+                          h: Math.round(window.screen.height * (window.devicePixelRatio || 1)),
+                        },
+                        { label: '1920×1080', w: 1920, h: 1080 },
+                        { label: '2560×1440 (2K)', w: 2560, h: 1440 },
+                        { label: '3840×2160 (4K)', w: 3840, h: 2160 },
+                      ].map((res) => (
+                        <button
+                          key={res.label}
+                          type="button"
+                          onClick={() => {
+                            sessionRef.current?.setResolution(res.w, res.h, targetFps);
+                            setShowQualityMenu(false);
+                          }}
+                          className="rounded bg-white/5 px-2 py-1 text-[11px] text-slate-200 hover:bg-white/15"
+                        >
+                          {res.label}
+                        </button>
+                      ))}
+                    </div>
+                  </div>
                 </div>
               )}
             </div>
@@ -658,6 +694,21 @@ export function StreamPane({
               <RefreshCw className="h-3.5 w-3.5" />
             </button>
 
+            {useFloatingToolButton && (
+              <button
+                type="button"
+                onClick={() => {
+                  setToolbarOpen(false);
+                  setShowQualityMenu(false);
+                  setShowComboMenu(false);
+                }}
+                className="rounded bg-white/10 px-2 py-1 text-[11px] text-slate-200 hover:bg-white/20"
+                title="收起工具栏"
+              >
+                收起
+              </button>
+            )}
+
             {onCloseTab && (
               <button
                 type="button"
@@ -696,16 +747,16 @@ export function StreamPane({
           }
         />
 
-        {/* Host diagnostic overlay when connected with 0 FPS */}
-        {status === 'connected' && stats.fps === 0 && (hostDiag?.error || hostDiag) && (
-          <div className="pointer-events-none absolute bottom-4 left-4 z-20 rounded-lg border border-white/15 bg-[#0d1117]/90 px-3 py-2 text-[11px] text-slate-300 backdrop-blur">
-            {hostDiag.error ? (
+        {/* Host diagnostic overlay when connected with error or 0 FPS */}
+        {status === 'connected' && (hostDiag?.error || (stats.fps === 0 && hostDiag)) && (
+          <div className="pointer-events-none absolute bottom-4 left-4 z-20 max-w-lg rounded-lg border border-white/15 bg-[#0d1117]/90 px-3 py-2 text-[11px] text-slate-300 backdrop-blur">
+            {hostDiag?.error ? (
               <span style={{ color: '#fda4af' }}>被控端提示：{hostDiag.error}</span>
-            ) : (
+            ) : hostDiag ? (
               <span>
                 被控端抓屏模式：{hostDiag.captureMode.toUpperCase()} · {hostDiag.width}×{hostDiag.height} · 已发帧 {hostDiag.framesSent}
               </span>
-            )}
+            ) : null}
           </div>
         )}
 
@@ -861,7 +912,22 @@ export function StreamPane({
                 >
                   Alt+Tab
                 </button>
-                {onCloseTab && (
+                {useFloatingToolButton && (
+              <button
+                type="button"
+                onClick={() => {
+                  setToolbarOpen(false);
+                  setShowQualityMenu(false);
+                  setShowComboMenu(false);
+                }}
+                className="rounded bg-white/10 px-2 py-1 text-[11px] text-slate-200 hover:bg-white/20"
+                title="收起工具栏"
+              >
+                收起
+              </button>
+            )}
+
+            {onCloseTab && (
                   <button
                     type="button"
                     onClick={onCloseTab}

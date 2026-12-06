@@ -66,6 +66,7 @@ import { RdpPane } from './components/RdpPane';
 import { StreamPane } from './components/StreamPane';
 import {
   getStreamHostInfo,
+  getStreamSystemInfra,
   readStreamHostPrefs,
   startStreamHost,
   streamPresenceHub,
@@ -1845,9 +1846,9 @@ export function App() {
     streamPresenceHub.start();
     const prefs = readStreamHostPrefs();
     if (prefs.enabled) {
-      void getStreamHostInfo()
-        .then((info) => {
-          if (info.supported && !info.running) {
+      void Promise.all([getStreamHostInfo(), getStreamSystemInfra()])
+        .then(([info, infra]) => {
+          if (info.supported && !info.running && !infra.serviceRunning) {
             return startStreamHost({ name: prefs.name, accessCode: prefs.accessCode });
           }
         })
