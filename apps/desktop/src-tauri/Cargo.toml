@@ -1,6 +1,6 @@
 [package]
 name = "issh-desktop"
-version = "0.1.43"
+version = "0.1.44"
 description = "ISSH — Modern AI SSH Workspace"
 authors = ["ISSH"]
 edition = "2021"
@@ -28,10 +28,15 @@ ironrdp-graphics = "0.11"
 ironrdp-input = "0.9"
 ironrdp-pdu = "0.11"
 ironrdp-svc = "0.10"
+ironrdp-dvc = "0.10"
+ironrdp-displaycontrol = "0.10"
+ironrdp-egfx = { version = "0.5", features = ["openh264-bundled"] }
 ironrdp-cliprdr = "0.9"
+ironrdp-rdpsnd = "0.11"
 ironrdp-tokio = "0.12"
 ironrdp-tls = { version = "0.3", features = ["rustls-ring"] }
 rustls = { version = "0.23", default-features = false, features = ["ring"] }
+sha2 = "0.10"
 
 [target.'cfg(not(any(target_os = "android", target_os = "ios")))'.dependencies]
 tauri-plugin-single-instance = "2"
@@ -40,3 +45,52 @@ window-vibrancy = "0.6"
 arboard = "3"
 portable-pty = "0.9"
 serial2 = "0.2"
+ironrdp-rdpsnd-native = { version = "0.8", default-features = false, features = ["aac"] }
+
+[target.'cfg(target_os = "windows")'.dependencies]
+windows = { version = "0.62", features = ["Win32_Foundation", "Win32_Media_MediaFoundation", "Win32_System_Com"] }
+yuv = "0.8"
+
+# Optimize RDP pixel/codec decoding crates even in `tauri dev` so 2K/4K 60 FPS decoding
+# runs at full native speed instead of ~30x slower unoptimized debug mode.
+[profile.dev]
+opt-level = 1
+
+[profile.dev.package.ironrdp-graphics]
+opt-level = 3
+
+[profile.dev.package.ironrdp-egfx]
+opt-level = 3
+
+[profile.dev.package.ironrdp-session]
+opt-level = 3
+
+[profile.dev.package.ironrdp-bulk]
+opt-level = 3
+
+[profile.dev.package.ironrdp-pdu]
+opt-level = 3
+
+[profile.dev.package.ironrdp-dvc]
+opt-level = 3
+
+[profile.dev.package.ironrdp-svc]
+opt-level = 3
+
+[profile.dev.package.ironrdp-core]
+opt-level = 3
+
+[profile.dev.package.openh264]
+opt-level = 3
+
+[profile.dev.package.openh264-sys2]
+opt-level = 3
+
+[profile.dev.package.yuv]
+opt-level = 3
+
+[profile.dev.package.rayon]
+opt-level = 3
+
+[patch.crates-io]
+ironrdp-graphics = { path = "vendor/ironrdp-graphics" }

@@ -57,9 +57,22 @@ export function ConnectModal({
   const [jumpHostId, setJumpHostId] = useState('');
   const [rdpDomain, setRdpDomain] = useState('');
   const [rdpResolution, setRdpResolution] = useState('auto');
-  const [rdpScaleFactor, setRdpScaleFactor] = useState<number>(100);
+  const [rdpScaleMode, setRdpScaleMode] = useState<'auto' | '100'>('auto');
+  const [rdpColorDepth, setRdpColorDepth] = useState<16 | 24 | 32>(32);
+  const [rdpAudioPlayback, setRdpAudioPlayback] = useState<'local' | 'remote' | 'none'>('local');
   const [rdpClipboard, setRdpClipboard] = useState(true);
   const [rdpSwapMouseButtons, setRdpSwapMouseButtons] = useState(false);
+  const [rdpHideToolbar, setRdpHideToolbar] = useState(false);
+  const [rdpEnableH264, setRdpEnableH264] = useState(true);
+  const [rdpTlsOnly, setRdpTlsOnly] = useState(false);
+  const [rdpStandardSecurity, setRdpStandardSecurity] = useState(false);
+  const [rdpWallpaper, setRdpWallpaper] = useState(true);
+  const [rdpFontSmoothing, setRdpFontSmoothing] = useState(true);
+  const [rdpComposition, setRdpComposition] = useState(false);
+  const [rdpFullWindowDrag, setRdpFullWindowDrag] = useState(false);
+  const [rdpMenuAnimations, setRdpMenuAnimations] = useState(false);
+  const [rdpTheming, setRdpTheming] = useState(true);
+  const [rdpCursorShadow, setRdpCursorShadow] = useState(true);
   const [serialPortName, setSerialPortName] = useState('COM1');
   const [serialBaudRate, setSerialBaudRate] = useState(115200);
   const [serialDataBits, setSerialDataBits] = useState<5 | 6 | 7 | 8>(8);
@@ -189,9 +202,26 @@ export function ConnectModal({
       setUsername(editingHost.username);
       setRdpDomain(editingHost.rdp?.domain ?? '');
       setRdpResolution(editingHost.rdp?.resolution ?? 'auto');
-      setRdpScaleFactor(editingHost.rdp?.scaleFactor ?? 100);
+      setRdpScaleMode(editingHost.rdp?.scaleMode === '100' ? '100' : 'auto');
+      setRdpColorDepth(
+        editingHost.rdp?.colorDepth === 16 || editingHost.rdp?.colorDepth === 24
+          ? editingHost.rdp.colorDepth
+          : 32
+      );
+      setRdpAudioPlayback(editingHost.rdp?.audioPlayback ?? 'local');
       setRdpClipboard(editingHost.rdp?.clipboard ?? true);
       setRdpSwapMouseButtons(editingHost.rdp?.swapMouseButtons ?? false);
+      setRdpHideToolbar(editingHost.rdp?.hideToolbar ?? false);
+      setRdpEnableH264(editingHost.rdp?.enableH264 ?? true);
+      setRdpTlsOnly(editingHost.rdp?.tlsOnly ?? false);
+      setRdpStandardSecurity(editingHost.rdp?.standardSecurity ?? false);
+      setRdpWallpaper(editingHost.rdp?.wallpaper ?? true);
+      setRdpFontSmoothing(editingHost.rdp?.fontSmoothing ?? true);
+      setRdpComposition(editingHost.rdp?.composition ?? false);
+      setRdpFullWindowDrag(editingHost.rdp?.fullWindowDrag ?? false);
+      setRdpMenuAnimations(editingHost.rdp?.menuAnimations ?? false);
+      setRdpTheming(editingHost.rdp?.theming ?? true);
+      setRdpCursorShadow(editingHost.rdp?.cursorShadow ?? true);
       if (editingHost.serial) {
         setSerialPortName(editingHost.serial.portName);
         setSerialBaudRate(editingHost.serial.baudRate);
@@ -261,9 +291,22 @@ export function ConnectModal({
       setKeyError(null);
       setRdpDomain('');
       setRdpResolution('auto');
-      setRdpScaleFactor(100);
+      setRdpScaleMode('auto');
+      setRdpColorDepth(32);
+      setRdpAudioPlayback('local');
       setRdpClipboard(true);
       setRdpSwapMouseButtons(false);
+      setRdpHideToolbar(false);
+      setRdpEnableH264(true);
+      setRdpTlsOnly(false);
+      setRdpStandardSecurity(false);
+      setRdpWallpaper(true);
+      setRdpFontSmoothing(true);
+      setRdpComposition(false);
+      setRdpFullWindowDrag(false);
+      setRdpMenuAnimations(false);
+      setRdpTheming(true);
+      setRdpCursorShadow(true);
     }
   }, [open, editingHost]);
 
@@ -350,9 +393,22 @@ export function ConnectModal({
           ? {
               domain: rdpDomain.trim() || undefined,
               resolution: rdpResolution || 'auto',
-              scaleFactor: rdpScaleFactor,
+              scaleMode: rdpScaleMode,
+              colorDepth: rdpColorDepth,
+              audioPlayback: rdpAudioPlayback,
               clipboard: rdpClipboard,
               swapMouseButtons: rdpSwapMouseButtons || undefined,
+              hideToolbar: rdpHideToolbar || undefined,
+              enableH264: rdpEnableH264,
+              tlsOnly: rdpTlsOnly || undefined,
+              standardSecurity: rdpStandardSecurity || undefined,
+              wallpaper: rdpWallpaper,
+              fontSmoothing: rdpFontSmoothing,
+              composition: rdpComposition,
+              fullWindowDrag: rdpFullWindowDrag,
+              menuAnimations: rdpMenuAnimations,
+              theming: rdpTheming,
+              cursorShadow: rdpCursorShadow,
             }
           : undefined,
       jumpHostId: protocol === 'ssh' ? jumpHostId || undefined : undefined,
@@ -792,59 +848,165 @@ export function ConnectModal({
                       />
                     </div>
                     <div>
-                      <label className="mb-1 block text-slate-400">分辨率</label>
+                      <label className="mb-1 block text-slate-400">远程分辨率</label>
                       <CustomSelect
                         align="left"
                         className="w-full py-2"
                         value={rdpResolution}
                         onChange={setRdpResolution}
                         options={[
-                          { value: 'auto', label: '跟随设备分辨率' },
-                          { value: '2560x1440', label: '2560 × 1440 (2K)' },
-                          { value: '1920x1080', label: '1920 × 1080 (1080p)' },
+                          { value: 'auto', label: '自动（跟随窗口）' },
+                          { value: '1280x720', label: '1280 × 720' },
                           { value: '1600x900', label: '1600 × 900' },
-                          { value: '1280x720', label: '1280 × 720 (720p)' },
-                          { value: '1024x768', label: '1024 × 768' },
+                          { value: '1920x1080', label: '1920 × 1080' },
+                          { value: '2560x1440', label: '2560 × 1440' },
+                          { value: '3840x2160', label: '3840 × 2160' },
                         ]}
                       />
                     </div>
                   </div>
-                  <div className="grid grid-cols-2 gap-2.5">
+
+                  {/* Motty-style Core RDP Feature & Security Switches */}
+                  <div className="space-y-1.5 pt-1">
+                    <label className="flex cursor-pointer items-center gap-2 text-xs text-slate-200">
+                      <input
+                        type="checkbox"
+                        checked={rdpClipboard}
+                        onChange={(e) => setRdpClipboard(e.target.checked)}
+                        className="h-3.5 w-3.5 accent-emerald-500"
+                      />
+                      <span>与远程桌面共享剪贴板（含文件拖拽/复制粘贴）</span>
+                    </label>
+                    <label className="flex cursor-pointer items-center gap-2 text-xs text-slate-200">
+                      <input
+                        type="checkbox"
+                        checked={rdpHideToolbar}
+                        onChange={(e) => setRdpHideToolbar(e.target.checked)}
+                        className="h-3.5 w-3.5 accent-emerald-500"
+                      />
+                      <span>只显示画面（隐藏 RDP 顶栏）</span>
+                    </label>
+                    <label className="flex cursor-pointer items-center gap-2 text-xs text-slate-200">
+                      <input
+                        type="checkbox"
+                        checked={rdpEnableH264}
+                        onChange={(e) => setRdpEnableH264(e.target.checked)}
+                        className="h-3.5 w-3.5 accent-emerald-500"
+                      />
+                      <span>H.264 视频编码（Media Foundation 低延迟硬解）</span>
+                    </label>
+                    <label className="flex cursor-pointer items-center gap-2 text-xs text-slate-200">
+                      <input
+                        type="checkbox"
+                        checked={rdpSwapMouseButtons}
+                        onChange={(e) => setRdpSwapMouseButtons(e.target.checked)}
+                        className="h-3.5 w-3.5 accent-emerald-500"
+                      />
+                      <span>交换鼠标左右键</span>
+                    </label>
+                    <label className="flex cursor-pointer items-center gap-2 text-xs text-slate-200">
+                      <input
+                        type="checkbox"
+                        checked={rdpTlsOnly}
+                        onChange={(e) => {
+                          setRdpTlsOnly(e.target.checked);
+                          if (e.target.checked) setRdpStandardSecurity(false);
+                        }}
+                        className="h-3.5 w-3.5 accent-emerald-500"
+                      />
+                      <span>使用 TLS（不启用 NLA）</span>
+                    </label>
+                    <label className="flex cursor-pointer items-center gap-2 text-xs text-slate-200">
+                      <input
+                        type="checkbox"
+                        checked={rdpStandardSecurity}
+                        onChange={(e) => {
+                          setRdpStandardSecurity(e.target.checked);
+                          if (e.target.checked) setRdpTlsOnly(false);
+                        }}
+                        className="h-3.5 w-3.5 accent-emerald-500"
+                      />
+                      <span>使用标准 RDP 安全层（不使用 TLS/NLA）</span>
+                    </label>
+                  </div>
+
+                  {/* 画质与带宽 (Motty-style) */}
+                  <div className="space-y-2.5 border-t border-white/10 pt-2.5">
+                    <div className="text-[11px] font-medium text-slate-400">画质与带宽</div>
+                    <div className="grid grid-cols-2 gap-2.5">
+                      <div>
+                        <label className="mb-1 block text-slate-400">色深</label>
+                        <CustomSelect
+                          align="left"
+                          className="w-full py-2"
+                          value={String(rdpColorDepth)}
+                          onChange={(v) =>
+                            setRdpColorDepth(v === '16' ? 16 : v === '24' ? 24 : 32)
+                          }
+                          options={[
+                            { value: '32', label: '32 位色（默认）' },
+                            { value: '24', label: '24 位色' },
+                            { value: '16', label: '16 位色' },
+                          ]}
+                        />
+                      </div>
+                      <div>
+                        <label className="mb-1 block text-slate-400">扬声器</label>
+                        <CustomSelect
+                          align="left"
+                          className="w-full py-2"
+                          value={rdpAudioPlayback}
+                          onChange={(v) =>
+                            setRdpAudioPlayback(
+                              v === 'remote' || v === 'none' ? v : 'local'
+                            )
+                          }
+                          options={[
+                            { value: 'local', label: '在此计算机上播放' },
+                            { value: 'remote', label: '在远程计算机上播放' },
+                            { value: 'none', label: '不播放' },
+                          ]}
+                        />
+                      </div>
+                    </div>
                     <div>
-                      <label className="mb-1 block text-slate-400">显示缩放</label>
+                      <label className="mb-1 block text-slate-400">远程界面缩放</label>
                       <CustomSelect
                         align="left"
                         className="w-full py-2"
-                        value={String(rdpScaleFactor)}
-                        onChange={(v) => setRdpScaleFactor(Number(v) || 100)}
+                        value={rdpScaleMode}
+                        onChange={(v) => setRdpScaleMode(v === '100' ? '100' : 'auto')}
                         options={[
-                          { value: '100', label: '100% 缩放' },
-                          { value: '125', label: '125% 缩放' },
-                          { value: '150', label: '150% 缩放' },
-                          { value: '175', label: '175% 缩放' },
-                          { value: '200', label: '200% 缩放' },
+                          { value: 'auto', label: '跟随本机显示器（默认）' },
+                          { value: '100', label: '100%' },
                         ]}
                       />
                     </div>
-                    <div className="flex flex-col justify-end gap-1.5 pb-0.5">
-                      <label className="flex cursor-pointer items-center justify-between rounded-lg border border-white/10 bg-white/5 px-2.5 py-1.5 text-[11px] text-slate-200">
-                        <span>剪贴板与文件传输</span>
-                        <input
-                          type="checkbox"
-                          checked={rdpClipboard}
-                          onChange={(e) => setRdpClipboard(e.target.checked)}
-                          className="h-3.5 w-3.5 accent-emerald-500"
-                        />
-                      </label>
-                      <label className="flex cursor-pointer items-center justify-between rounded-lg border border-white/10 bg-white/5 px-2.5 py-1.5 text-[11px] text-slate-200">
-                        <span>交换鼠标左右键</span>
-                        <input
-                          type="checkbox"
-                          checked={rdpSwapMouseButtons}
-                          onChange={(e) => setRdpSwapMouseButtons(e.target.checked)}
-                          className="h-3.5 w-3.5 accent-emerald-500"
-                        />
-                      </label>
+                    <div className="grid grid-cols-2 gap-x-3 gap-y-1.5 pt-0.5">
+                      {(
+                        [
+                          [rdpWallpaper, setRdpWallpaper, '桌面背景'],
+                          [rdpFontSmoothing, setRdpFontSmoothing, '字体平滑'],
+                          [rdpComposition, setRdpComposition, '桌面合成'],
+                          [rdpFullWindowDrag, setRdpFullWindowDrag, '拖动时显示窗口内容'],
+                          [rdpMenuAnimations, setRdpMenuAnimations, '菜单与窗口动画'],
+                          [rdpTheming, setRdpTheming, '视觉样式（主题）'],
+                          [rdpCursorShadow, setRdpCursorShadow, '指针阴影'],
+                        ] as Array<[boolean, (v: boolean) => void, string]>
+                      ).map(([val, setter, label]) => (
+                        <label
+                          key={label}
+                          className="flex cursor-pointer items-center gap-2 text-[11.5px] text-slate-200"
+                        >
+                          <input
+                            type="checkbox"
+                            checked={val}
+                            onChange={(e) => setter(e.target.checked)}
+                            className="h-3.5 w-3.5 accent-emerald-500"
+                          />
+                          <span>{label}</span>
+                        </label>
+                      ))}
                     </div>
                   </div>
                 </div>

@@ -1,15 +1,39 @@
 export type HostProtocol = 'ssh' | 'rdp' | 'telnet' | 'serial';
 
+export type RdpAudioPlayback = 'local' | 'remote' | 'none';
+
 export interface RdpConfig {
   domain?: string;
-  /** Preferred resolution preset ('auto' | '2560x1440' | '1920x1080' | '1600x900' | '1280x720' | '1024x768') */
+  /** Preferred resolution preset ('auto' = hot follow window | '3840x2160' | '2560x1440' | '1920x1080' | '1600x900' | '1280x720' | 'custom') */
   resolution?: string;
   /** Desktop DPI scale factor percent (100 | 125 | 150 | 175 | 200, default 100) */
   scaleFactor?: number;
+  /** Remote UI scaling mode: 'auto' (follow local display) or '100' */
+  scaleMode?: 'auto' | '100';
+  /** Color depth: 32 (default, EGFX), 24, or 16 */
+  colorDepth?: 16 | 24 | 32;
+  /** Remote audio playback mode: 'local' (play here), 'remote' (leave on remote PC), 'none' (mute) */
+  audioPlayback?: RdpAudioPlayback;
   /** Enable clipboard & drag-and-drop file transfer (default true) */
   clipboard?: boolean;
   /** Swap left and right mouse buttons (left-handed mode) */
   swapMouseButtons?: boolean;
+  /** Display only the remote desktop canvas (hide RDP top bar) */
+  hideToolbar?: boolean;
+  /** Enable H.264 / AVC video encoding (default true) */
+  enableH264?: boolean;
+  /** Use TLS without NLA (CredSSP) */
+  tlsOnly?: boolean;
+  /** Use legacy standard RDP security (no TLS/NLA) */
+  standardSecurity?: boolean;
+  /** Visual effects & bandwidth switches */
+  wallpaper?: boolean;
+  fontSmoothing?: boolean;
+  composition?: boolean;
+  fullWindowDrag?: boolean;
+  menuAnimations?: boolean;
+  theming?: boolean;
+  cursorShadow?: boolean;
 }
 
 export interface SerialConfig {

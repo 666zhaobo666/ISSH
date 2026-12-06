@@ -1,9 +1,8 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { getCurrentWebview } from '@tauri-apps/api/webview';
 import {
+  Check,
   ChevronDown,
-  ChevronUp,
-  ClipboardCopy,
   Command,
   Eye,
   Gauge,
@@ -25,9 +24,11 @@ import {
   codeToRdpScancode,
   listenRdpClipboard,
   listenRdpFileProgress,
+  listenRdpResize,
   listenRdpStatus,
   rdpConnect,
   rdpDisconnect,
+  rdpResize,
   rdpSendCombo,
   rdpSendKey,
   rdpSendMouse as rdpSendMouseRaw,
@@ -42,18 +43,12 @@ import {
 } from '../transport/rdpClient';
 import {
   RdpGpuRenderer,
-  detectDeviceMaxRefreshRate,
-  getCachedDeviceMaxHz,
-  getSelectableRdpFps,
   readRdpShowFpsOverlay,
-  readRdpTargetFpsPref,
   readRdpTouchMode,
-  resolveEffectiveRdpFps,
   writeRdpShowFpsOverlay,
-  writeRdpTargetFpsPref,
   writeRdpTouchMode,
-  type RdpFpsPref,
 } from '../utils/rdpGpuRenderer';
+import { RdpAudioPlayer } from '../utils/rdpAudioPlayer';
 import { isTouchDevice } from '../utils/touchEnv';
 
 interface RdpPaneProps {
@@ -64,19 +59,103 @@ interface RdpPaneProps {
   onCloseTab?: () => void;
 }
 
+const RDP_QUALITY_STORAGE_KEY = 'issh.rdp_quality.v1';
+
+interface RdpQualityPrefs {
+  colorDepth: 16 | 24 | 32;
+  scaleMode: 'auto' | '100';
+  wallpaper: boolean;
+  fontSmoothing: boolean;
+  composition: boolean;
+  fullWindowDrag: boolean;
+  menuAnimations: boolean;
+  theming: boolean;
+  cursorShadow: boolean;
+}
+
+const DEFAULT_RDP_QUALITY: RdpQualityPrefs = {
+  colorDepth: 32,
+  scaleMode: 'auto',
+  wallpaper: true,
+  fontSmoothing: true,
+  composition: false,
+  fullWindowDrag: false,
+  menuAnimations: false,
+  theming: true,
+  cursorShadow: true,
+};
+
+function loadRdpQualityPrefs(): RdpQualityPrefs {
+  try {
+    const raw = localStorage.getItem(RDP_QUALITY_STORAGE_KEY);
+    if (!raw) return DEFAULT_RDP_QUALITY;
+    const parsed = JSON.parse(raw) as Partial<RdpQualityPrefs>;
+    return {
+      colorDepth: parsed.colorDepth === 16 || parsed.colorDepth === 24 ? parsed.colorDepth : 32,
+      scaleMode: parsed.scaleMode === '100' ? '100' : 'auto',
+      wallpaper: Boolean(parsed.wallpaper ?? DEFAULT_RDP_QUALITY.wallpaper),
+      fontSmoothing: Boolean(parsed.fontSmoothing ?? DEFAULT_RDP_QUALITY.fontSmoothing),
+      composition: Boolean(parsed.composition ?? DEFAULT_RDP_QUALITY.composition),
+      fullWindowDrag: Boolean(parsed.fullWindowDrag ?? DEFAULT_RDP_QUALITY.fullWindowDrag),
+      menuAnimations: Boolean(parsed.menuAnimations ?? DEFAULT_RDP_QUALITY.menuAnimations),
+      theming: Boolean(parsed.theming ?? DEFAULT_RDP_QUALITY.theming),
+      cursorShadow: Boolean(parsed.cursorShadow ?? DEFAULT_RDP_QUALITY.cursorShadow),
+    };
+  } catch {
+    return DEFAULT_RDP_QUALITY;
+  }
+}
+
+function saveRdpQualityPrefs(prefs: RdpQualityPrefs): void {
+  try {
+    localStorage.setItem(RDP_QUALITY_STORAGE_KEY, JSON.stringify(prefs));
+  } catch {
+    // ignore
+  }
+}
+
+const WINDOWS_SCALE_LEVELS = [100, 125, 150, 175, 200, 225, 250, 300, 350, 400];
+
+function resolveScaleFactor(scaleMode: 'auto' | '100', explicitScale?: number): number {
+  if (scaleMode === '100') return 100;
+  if (explicitScale && explicitScale >= 100 && explicitScale <= 500) return explicitScale;
+  const wanted = (window.devicePixelRatio || 1) * 100;
+  let nearest = 100;
+  let bestDiff = Infinity;
+  for (const level of WINDOWS_SCALE_LEVELS) {
+    const diff = Math.abs(level - wanted);
+    if (diff < bestDiff) {
+      bestDiff = diff;
+      nearest = level;
+    }
+  }
+  return nearest;
+}
+
 function parseResolution(
   preset: string | undefined,
-  containerW: number,
-  containerH: number
+  isMobileEnv: boolean,
+  containerW?: number,
+  containerH?: number
 ): { width: number; height: number } {
-  if (preset && preset !== 'auto') {
+  const maxW = isMobileEnv ? 2560 : 3840;
+  const maxH = isMobileEnv ? 1600 : 2160;
+
+  if (preset && preset !== 'auto' && preset !== 'window') {
     const [w, h] = preset.split('x').map(Number);
-    if (w >= 640 && h >= 480) return { width: w & ~1, height: h & ~1 };
+    if (w >= 640 && h >= 480) return { width: Math.min(maxW, w) & ~1, height: Math.min(maxH, h) & ~1 };
   }
-  const dpr = Math.min(window.devicePixelRatio || 1, 1.5);
-  const w = Math.max(800, Math.min(2560, Math.round(containerW * dpr))) & ~1;
-  const h = Math.max(600, Math.min(1600, Math.round(containerH * dpr))) & ~1;
-  return { width: w || 1280, height: h || 720 };
+
+  // 'auto' (自动跟随窗口): use exact CSS logical viewport dimensions (like motty: e.g. 1400x807 -> 1:1 large crisp icons, 0% shrinking!)
+  if (containerW && containerH && containerW >= 200 && containerH >= 200) {
+    const w = Math.max(640, Math.min(maxW, Math.round(containerW))) & ~1;
+    const h = Math.max(480, Math.min(maxH, Math.round(containerH))) & ~1;
+    return { width: w, height: h };
+  }
+
+  const w = Math.max(800, Math.min(maxW, Math.round(window.innerWidth || 1600))) & ~1;
+  const h = Math.max(600, Math.min(maxH, Math.round(window.innerHeight || 900))) & ~1;
+  return { width: w || 1600, height: h || 900 };
 }
 
 function fileToBase64(file: File): Promise<string> {
@@ -103,6 +182,7 @@ export function RdpPane({
   const viewportRef = useRef<HTMLDivElement>(null);
   const canvasRef = useRef<HTMLCanvasElement>(null);
   const gpuRendererRef = useRef<RdpGpuRenderer | null>(null);
+  const audioPlayerRef = useRef<RdpAudioPlayer | null>(null);
   const desktopSizeRef = useRef<{ width: number; height: number }>({ width: 1280, height: 720 });
   const fileInputRef = useRef<HTMLInputElement>(null);
   const imeInputRef = useRef<HTMLInputElement>(null);
@@ -119,23 +199,46 @@ export function RdpPane({
     width: 1280,
     height: 720,
   });
-  const [deviceMaxHz, setDeviceMaxHz] = useState<number>(getCachedDeviceMaxHz);
-  const [fpsPref, setFpsPref] = useState<RdpFpsPref>(readRdpTargetFpsPref);
-  const [fpsMenuOpen, setFpsMenuOpen] = useState(false);
   const [showFpsOverlay, setShowFpsOverlay] = useState<boolean>(readRdpShowFpsOverlay);
   const [liveFps, setLiveFps] = useState<number>(0);
   const fpsFrameCountRef = useRef<number>(0);
   const [viewOnly, setViewOnly] = useState<boolean>(false);
   const viewOnlyRef = useRef<boolean>(false);
   viewOnlyRef.current = viewOnly;
-  const effectiveFps = resolveEffectiveRdpFps(fpsPref, deviceMaxHz);
-  const effectiveFpsRef = useRef(effectiveFps);
-  effectiveFpsRef.current = effectiveFps;
-  const selectableFps = getSelectableRdpFps(deviceMaxHz);
-  const [toolbarCollapsed, setToolbarCollapsed] = useState(false);
   const [comboOpen, setComboOpen] = useState(false);
+  const [resMenuOpen, setResMenuOpen] = useState(false);
+  const [qualityMenuOpen, setQualityMenuOpen] = useState(false);
+  const [customResOpen, setCustomResOpen] = useState(false);
+  const [customW, setCustomW] = useState('1920');
+  const [customH, setCustomH] = useState('1080');
+  const [qualityPrefs, setQualityPrefs] = useState<RdpQualityPrefs>(() => {
+    const base = loadRdpQualityPrefs();
+    const r = host.rdp;
+    return {
+      colorDepth: r?.colorDepth ?? base.colorDepth,
+      scaleMode: r?.scaleMode ?? base.scaleMode,
+      wallpaper: r?.wallpaper ?? base.wallpaper,
+      fontSmoothing: r?.fontSmoothing ?? base.fontSmoothing,
+      composition: r?.composition ?? base.composition,
+      fullWindowDrag: r?.fullWindowDrag ?? base.fullWindowDrag,
+      menuAnimations: r?.menuAnimations ?? base.menuAnimations,
+      theming: r?.theming ?? base.theming,
+      cursorShadow: r?.cursorShadow ?? base.cursorShadow,
+    };
+  });
+  const [activeResPreset, setActiveResPreset] = useState<string>(() => {
+    if (host.rdp?.resolution) return host.rdp.resolution;
+    try {
+      const saved = localStorage.getItem(`issh.rdp_res.${host.id}`);
+      if (saved) return saved;
+    } catch {
+      // ignore
+    }
+    return 'auto';
+  });
   const [isFullscreen, setIsFullscreen] = useState(false);
   const [fitMode, setFitMode] = useState<'fit' | 'actual'>('fit');
+  const [viewportDims, setViewportDims] = useState<{ width: number; height: number }>({ width: 0, height: 0 });
   const [draggingFiles, setDraggingFiles] = useState(false);
   const [transferToast, setTransferToast] = useState<RdpFileProgressPayload | null>(null);
   const [infoToast, setInfoToast] = useState<string | null>(null);
@@ -210,32 +313,16 @@ export function RdpPane({
     }, 2400);
   }, []);
 
-  const updateStatus = useCallback(
-    (next: ConnectionStatus, err?: string) => {
-      setStatus(next);
-      setErrorMsg(err ?? null);
-      onStatusChange?.(next, err);
-    },
-    [onStatusChange]
-  );
+  const hostRef = useRef(host);
+  hostRef.current = host;
+  const onStatusChangeRef = useRef(onStatusChange);
+  onStatusChangeRef.current = onStatusChange;
 
-  // Probe device's native max refresh rate (60 / 90 / 120 / 144 / 165 / 240 Hz)
-  useEffect(() => {
-    let alive = true;
-    void detectDeviceMaxRefreshRate().then((hz) => {
-      if (alive) setDeviceMaxHz(hz);
-    });
-    return () => {
-      alive = false;
-    };
+  const updateStatus = useCallback((next: ConnectionStatus, err?: string) => {
+    setStatus(next);
+    setErrorMsg(err ?? null);
+    onStatusChangeRef.current?.(next, err);
   }, []);
-
-  // Push updated target FPS to active Rust RDP session live
-  useEffect(() => {
-    if (sessionIdRef.current) {
-      rdpSetTargetFps(sessionIdRef.current, effectiveFps);
-    }
-  }, [effectiveFps]);
 
   // Measure live received/rendered FPS once per second only when the FPS overlay is enabled
   useEffect(() => {
@@ -268,100 +355,198 @@ export function RdpPane({
     });
   };
 
-  const handleSelectFps = (next: RdpFpsPref) => {
-    setFpsPref(next);
-    writeRdpTargetFpsPref(next);
-    setFpsMenuOpen(false);
-    const resolved = resolveEffectiveRdpFps(next, deviceMaxHz);
-    if (sessionIdRef.current) {
-      rdpSetTargetFps(sessionIdRef.current, resolved);
-    }
-    showToast(
-      next === 'auto'
-        ? `刷新率已设为自动 (${resolved}Hz)`
-        : `刷新率已切换至 ${resolved}Hz`
-    );
+  // Connect RDP session (strictly keyed on primitive connection fields so parent re-renders never trigger reconnect loops)
+  const rdpHostAddr = host.host;
+  const rdpPort = host.port || 3389;
+  const rdpUsername = host.username || 'Administrator';
+  const rdpPassword =
+    host.auth.type === 'password'
+      ? host.auth.password
+      : host.auth.type === 'auto'
+        ? host.auth.password ?? ''
+        : '';
+  const rdpDomain = host.rdp?.domain;
+  const rdpResolution = activeResPreset;
+  const rdpScaleFactor = resolveScaleFactor(qualityPrefs.scaleMode, host.rdp?.scaleFactor);
+  const rdpAudioPlayback = host.rdp?.audioPlayback ?? 'local';
+  const rdpClipboard = host.rdp?.clipboard ?? true;
+  const rdpHideToolbar = host.rdp?.hideToolbar ?? false;
+  const rdpEnableH264 = host.rdp?.enableH264 ?? true;
+  const rdpTlsOnly = host.rdp?.tlsOnly ?? false;
+  const rdpStandardSecurity = host.rdp?.standardSecurity ?? false;
+
+  const updateQuality = (patch: Partial<RdpQualityPrefs>) => {
+    setQualityPrefs((prev) => {
+      const next = { ...prev, ...patch };
+      saveRdpQualityPrefs(next);
+      return next;
+    });
   };
 
-  // Connect RDP session
+  useEffect(() => {
+    if (host.rdp?.resolution) {
+      setActiveResPreset(host.rdp.resolution);
+      return;
+    }
+    try {
+      const saved = localStorage.getItem(`issh.rdp_res.${host.id}`);
+      if (saved) {
+        setActiveResPreset(saved);
+        return;
+      }
+    } catch {
+      // ignore
+    }
+    setActiveResPreset('auto');
+  }, [host.id, host.rdp?.resolution]);
+
+  const handleHotSwitchResolution = (preset: string) => {
+    setResMenuOpen(false);
+    setCustomResOpen(false);
+    try {
+      localStorage.setItem(`issh.rdp_res.${host.id}`, preset);
+    } catch {
+      // ignore
+    }
+    if (preset === activeResPreset) {
+      if (preset === 'auto' && sessionIdRef.current && status === 'connected') {
+        const rect = viewportRef.current?.getBoundingClientRect();
+        if (rect && rect.width >= 200 && rect.height >= 200) {
+          const { width: w, height: h } = parseResolution('auto', touchModeEnv, rect.width, rect.height);
+          rdpResize(sessionIdRef.current, w, h, 100);
+        }
+      }
+      return;
+    }
+    setActiveResPreset(preset);
+    const label = preset === 'auto' ? '自动（跟随窗口）' : preset.replace('x', ' × ');
+    showToast(`正在切换分辨率至 ${label}...`);
+  };
+
   useEffect(() => {
     let cancelled = false;
-    const rect = containerRef.current?.getBoundingClientRect();
-    const { width, height } = parseResolution(
-      host.rdp?.resolution,
-      rect?.width || window.innerWidth,
-      rect?.height || window.innerHeight
-    );
-
-    const password =
-      host.auth.type === 'password'
-        ? host.auth.password
-        : host.auth.type === 'auto'
-          ? host.auth.password ?? ''
-          : '';
+    const rect = viewportRef.current?.getBoundingClientRect() ?? containerRef.current?.getBoundingClientRect();
+    const { width, height } = parseResolution(rdpResolution, touchModeEnv, rect?.width, rect?.height);
 
     desktopSizeRef.current = { width, height };
     updateStatus('connecting');
 
-    void rdpConnect(
-      {
-        host: host.host,
-        port: host.port || 3389,
-        username: host.username || 'Administrator',
-        password,
-        domain: host.rdp?.domain,
-        width,
-        height,
-        scaleFactor: host.rdp?.scaleFactor ?? 100,
-        clipboard: host.rdp?.clipboard ?? true,
-        active: activeRef.current,
-        targetFps: effectiveFpsRef.current,
-      },
-      (frame) => {
-        if (cancelled) return;
-        fpsFrameCountRef.current += 1;
-        const canvas = canvasRef.current;
-        if (!canvas) return;
-        let renderer = gpuRendererRef.current;
-        if (!renderer) {
-          const sz = desktopSizeRef.current;
-          renderer = new RdpGpuRenderer(canvas, sz.width, sz.height);
-          gpuRendererRef.current = renderer;
-        }
-        renderer.uploadDirtyRect(frame.x, frame.y, frame.width, frame.height, frame.rgba);
+    if (rdpAudioPlayback === 'local') {
+      audioPlayerRef.current?.dispose();
+      audioPlayerRef.current = new RdpAudioPlayer();
+    } else {
+      audioPlayerRef.current?.dispose();
+      audioPlayerRef.current = null;
+    }
+
+    const onBeforeUnload = () => {
+      const sid = sessionIdRef.current;
+      if (sid) {
+        sessionIdRef.current = null;
+        void rdpDisconnect(sid);
       }
-    )
-      .then((res) => {
-        if (cancelled) {
-          void rdpDisconnect(res.sessionId);
-          return;
-        }
-        sessionIdRef.current = res.sessionId;
-        desktopSizeRef.current = { width: res.width, height: res.height };
-        setDesktopSize({ width: res.width, height: res.height });
-        const canvas = canvasRef.current;
-        if (canvas) {
-          if (!gpuRendererRef.current) {
-            gpuRendererRef.current = new RdpGpuRenderer(canvas, res.width, res.height);
-          } else {
-            gpuRendererRef.current.resize(res.width, res.height);
+    };
+    window.addEventListener('beforeunload', onBeforeUnload);
+
+    // Defer by one macrotask so React StrictMode's immediate unmount cancels the first
+    // mount before any IPC rdp_connect is dispatched (prevents out-of-order preemption races).
+    const startTimer = window.setTimeout(() => {
+      if (cancelled) return;
+      void rdpConnect(
+        {
+          host: rdpHostAddr,
+          port: rdpPort,
+          username: rdpUsername,
+          password: rdpPassword,
+          domain: rdpDomain,
+          width,
+          height,
+          scaleFactor: rdpResolution === 'auto' ? 100 : rdpScaleFactor,
+          audioPlayback: rdpAudioPlayback,
+          clipboard: rdpClipboard,
+          active: activeRef.current,
+          targetFps: 60,
+          colorDepth: qualityPrefs.colorDepth,
+          wallpaper: qualityPrefs.wallpaper,
+          fontSmoothing: qualityPrefs.fontSmoothing,
+          composition: qualityPrefs.composition,
+          fullWindowDrag: qualityPrefs.fullWindowDrag,
+          menuAnimations: qualityPrefs.menuAnimations,
+          theming: qualityPrefs.theming,
+          cursorShadow: qualityPrefs.cursorShadow,
+          enableH264: rdpEnableH264,
+          tlsOnly: rdpTlsOnly,
+          standardSecurity: rdpStandardSecurity,
+        },
+        (frame) => {
+          if (cancelled) return;
+          const canvas = canvasRef.current;
+          if (!canvas) return;
+          let renderer = gpuRendererRef.current;
+          if (!renderer) {
+            const sz = desktopSizeRef.current;
+            renderer = new RdpGpuRenderer(canvas, sz.width, sz.height, () => {
+              fpsFrameCountRef.current += 1;
+            });
+            gpuRendererRef.current = renderer;
           }
+          // Synchronously resize WebGL texture on hot MS-RDPEDISP resolution change (zero race!)
+          if (
+            frame.desktopWidth &&
+            frame.desktopHeight &&
+            (frame.desktopWidth !== desktopSizeRef.current.width ||
+              frame.desktopHeight !== desktopSizeRef.current.height)
+          ) {
+            desktopSizeRef.current = { width: frame.desktopWidth, height: frame.desktopHeight };
+            setDesktopSize({ width: frame.desktopWidth, height: frame.desktopHeight });
+            renderer.resize(frame.desktopWidth, frame.desktopHeight);
+          }
+          renderer.uploadDirtyRect(frame.x, frame.y, frame.width, frame.height, frame.rgba);
+        },
+        (audioChunk) => {
+          if (cancelled) return;
+          audioPlayerRef.current?.feedBinaryChunk(audioChunk);
         }
-        const cx = Math.round(res.width / 2);
-        const cy = Math.round(res.height / 2);
-        virtualCursorRef.current = { x: cx, y: cy };
-        setVirtualCursor({ x: cx, y: cy });
-        rdpSetActive(res.sessionId, activeRef.current);
-        rdpSetTargetFps(res.sessionId, effectiveFpsRef.current);
-        updateStatus('connected');
-      })
-      .catch((err) => {
-        if (cancelled) return;
-        updateStatus('error', err instanceof Error ? err.message : String(err));
-      });
+      )
+        .then((res) => {
+          if (cancelled) {
+            void rdpDisconnect(res.sessionId);
+            return;
+          }
+          sessionIdRef.current = res.sessionId;
+          desktopSizeRef.current = { width: res.width, height: res.height };
+          setDesktopSize({ width: res.width, height: res.height });
+          const canvas = canvasRef.current;
+          if (canvas) {
+            if (!gpuRendererRef.current) {
+              gpuRendererRef.current = new RdpGpuRenderer(canvas, res.width, res.height, () => {
+                fpsFrameCountRef.current += 1;
+              });
+            } else {
+              gpuRendererRef.current.resize(res.width, res.height);
+            }
+          }
+          const cx = Math.round(res.width / 2);
+          const cy = Math.round(res.height / 2);
+          virtualCursorRef.current = { x: cx, y: cy };
+          setVirtualCursor({ x: cx, y: cy });
+          rdpSetActive(res.sessionId, activeRef.current);
+          rdpSetTargetFps(res.sessionId, 60);
+          updateStatus('connected');
+        })
+        .catch((err) => {
+          if (cancelled) return;
+          const msg = err instanceof Error ? err.message : String(err);
+          // Silently ignore preemption sentinel so a superseded handshake never flashes an error
+          if (msg.includes('__PREEMPTED__')) return;
+          updateStatus('error', msg);
+        });
+    }, 0);
 
     return () => {
       cancelled = true;
+      window.clearTimeout(startTimer);
+      window.removeEventListener('beforeunload', onBeforeUnload);
       if (mouseMoveRafRef.current !== null) {
         window.cancelAnimationFrame(mouseMoveRafRef.current);
         mouseMoveRafRef.current = null;
@@ -369,13 +554,86 @@ export function RdpPane({
       pendingMouseMoveRef.current = null;
       gpuRendererRef.current?.dispose();
       gpuRendererRef.current = null;
+      audioPlayerRef.current?.dispose();
+      audioPlayerRef.current = null;
       const sid = sessionIdRef.current;
       sessionIdRef.current = null;
       if (sid) {
         void rdpDisconnect(sid);
       }
     };
-  }, [host, connectSeq, updateStatus]);
+  }, [
+    host.id,
+    rdpHostAddr,
+    rdpPort,
+    rdpUsername,
+    rdpPassword,
+    rdpDomain,
+    rdpResolution,
+    rdpScaleFactor,
+    rdpAudioPlayback,
+    rdpClipboard,
+    qualityPrefs.colorDepth,
+    qualityPrefs.scaleMode,
+    qualityPrefs.wallpaper,
+    qualityPrefs.fontSmoothing,
+    qualityPrefs.composition,
+    qualityPrefs.fullWindowDrag,
+    qualityPrefs.menuAnimations,
+    qualityPrefs.theming,
+    qualityPrefs.cursorShadow,
+    rdpEnableH264,
+    rdpTlsOnly,
+    rdpStandardSecurity,
+    touchModeEnv,
+    connectSeq,
+    updateStatus,
+  ]);
+
+  // Hot window-follow resolution via MS-RDPEDISP (DisplayControl DVC) without reconnecting!
+  useEffect(() => {
+    const vp = viewportRef.current;
+    if (!vp || typeof ResizeObserver === 'undefined') return;
+    let timer: number | null = null;
+    const ro = new ResizeObserver((entries) => {
+      const box = entries[0]?.contentRect;
+      if (!box || box.width < 200 || box.height < 200) return;
+      setViewportDims({ width: Math.round(box.width), height: Math.round(box.height) });
+      if (activeResPreset !== 'auto' || status !== 'connected' || !sessionIdRef.current) return;
+      if (timer !== null) window.clearTimeout(timer);
+      timer = window.setTimeout(() => {
+        timer = null;
+        const sid = sessionIdRef.current;
+        if (!sid) return;
+        const { width: w, height: h } = parseResolution('auto', touchModeEnv, box.width, box.height);
+        const cur = desktopSizeRef.current;
+        if (Math.abs(w - cur.width) >= 4 || Math.abs(h - cur.height) >= 4) {
+          rdpResize(sid, w, h, 100);
+        }
+      }, 220);
+    });
+    ro.observe(vp);
+    return () => {
+      ro.disconnect();
+      if (timer !== null) window.clearTimeout(timer);
+    };
+  }, [activeResPreset, status, touchModeEnv, qualityPrefs.scaleMode, rdpScaleFactor]);
+
+  // Listen for server-confirmed hot display resize (ResetGraphics)
+  useEffect(() => {
+    let unlisten: (() => void) | null = null;
+    void listenRdpResize((payload) => {
+      if (payload.sessionId !== sessionIdRef.current) return;
+      desktopSizeRef.current = { width: payload.width, height: payload.height };
+      setDesktopSize({ width: payload.width, height: payload.height });
+      gpuRendererRef.current?.resize(payload.width, payload.height);
+    }).then((fn) => {
+      unlisten = fn;
+    });
+    return () => {
+      unlisten?.();
+    };
+  }, []);
 
   // Pause IPC frame streaming when this RDP tab is in the background; resume with instant full refresh
   useEffect(() => {
@@ -383,6 +641,28 @@ export function RdpPane({
       rdpSetActive(sessionIdRef.current, active);
     }
   }, [active]);
+
+  // Auto-sync local text clipboard to remote RDP session whenever the window regains focus
+  const lastSyncedClipRef = useRef<string>('');
+  useEffect(() => {
+    if (!active || status !== 'connected' || !(host.rdp?.clipboard ?? true)) return;
+    const syncClipboard = () => {
+      const sid = sessionIdRef.current;
+      if (!sid) return;
+      void navigator.clipboard
+        ?.readText()
+        .then((txt) => {
+          if (txt && txt !== lastSyncedClipRef.current && sessionIdRef.current === sid) {
+            lastSyncedClipRef.current = txt;
+            rdpSetClipboardText(sid, txt);
+          }
+        })
+        .catch(() => {});
+    };
+    syncClipboard();
+    window.addEventListener('focus', syncClipboard);
+    return () => window.removeEventListener('focus', syncClipboard);
+  }, [active, status, host.rdp?.clipboard]);
 
   // Listen to RDP status, clipboard & file progress
   useEffect(() => {
@@ -498,21 +778,35 @@ export function RdpPane({
     rdpSendMouseRaw(sid, kind, x, y, mappedBtn, wheelDelta);
   };
 
-  // PC Mouse handlers (coalesce high-polling-rate mousemove to display VSync)
+  // PC Mouse handlers (leading-edge 8ms throttle = 0ms initial latency, up to 125Hz responsive tracking)
+  const lastMouseMoveSentRef = useRef<number>(0);
   const flushPendingMouseMove = () => {
     mouseMoveRafRef.current = null;
     const pt = pendingMouseMoveRef.current;
     pendingMouseMoveRef.current = null;
     if (pt && sessionIdRef.current && status === 'connected') {
+      lastMouseMoveSentRef.current = performance.now();
       rdpSendMouse(sessionIdRef.current, 'move', pt.x, pt.y);
     }
   };
 
   const handleMouseMove = (e: React.MouseEvent<HTMLCanvasElement>) => {
     if (touchModeEnv || viewOnlyRef.current || !sessionIdRef.current || status !== 'connected') return;
-    pendingMouseMoveRef.current = clientToDesktop(e.clientX, e.clientY);
-    if (mouseMoveRafRef.current === null) {
-      mouseMoveRafRef.current = window.requestAnimationFrame(flushPendingMouseMove);
+    const pt = clientToDesktop(e.clientX, e.clientY);
+    const now = performance.now();
+    if (now - lastMouseMoveSentRef.current >= 8) {
+      lastMouseMoveSentRef.current = now;
+      pendingMouseMoveRef.current = null;
+      if (mouseMoveRafRef.current !== null) {
+        window.cancelAnimationFrame(mouseMoveRafRef.current);
+        mouseMoveRafRef.current = null;
+      }
+      rdpSendMouse(sessionIdRef.current, 'move', pt.x, pt.y);
+    } else {
+      pendingMouseMoveRef.current = pt;
+      if (mouseMoveRafRef.current === null) {
+        mouseMoveRafRef.current = window.requestAnimationFrame(flushPendingMouseMove);
+      }
     }
   };
 
@@ -826,15 +1120,38 @@ export function RdpPane({
     const fileList = e.target.files;
     e.target.value = '';
     if (!fileList || fileList.length === 0 || !sessionIdRef.current) return;
+    const files = Array.from(fileList);
+    const label = files.length === 1 ? files[0].name : `${files[0].name} 等 ${files.length} 个文件`;
+    const totalBytes = files.reduce((acc, f) => acc + Math.max(1, f.size), 0);
+    setTransferToast({
+      sessionId: sessionIdRef.current,
+      fileName: label,
+      transferred: 0,
+      total: totalBytes,
+      done: false,
+    });
     try {
       const items: RdpUploadFileItem[] = [];
-      for (const f of Array.from(fileList)) {
+      let loaded = 0;
+      for (const f of files) {
         const dataB64 = await fileToBase64(f);
         items.push({ name: f.name, dataB64, size: f.size });
+        loaded += Math.max(1, f.size);
+        setTransferToast({
+          sessionId: sessionIdRef.current,
+          fileName: label,
+          transferred: Math.round(loaded * 0.5),
+          total: totalBytes,
+          done: false,
+        });
       }
       await rdpUploadFiles(sessionIdRef.current, items, true);
-      showToast(`已发送 ${items.length} 个文件`);
+      showToast(`已发送 ${items.length} 个文件（若未自动粘贴，可在远程文件夹按 Ctrl+V）`);
+      window.setTimeout(() => {
+        setTransferToast((cur) => (cur?.fileName === label && !cur.done ? null : cur));
+      }, 4500);
     } catch (err) {
+      setTransferToast(null);
       showToast(err instanceof Error ? err.message : '文件发送失败');
     }
   };
@@ -905,6 +1222,7 @@ export function RdpPane({
     <div
       ref={containerRef}
       tabIndex={0}
+      onPointerDown={() => audioPlayerRef.current?.resume()}
       onKeyDown={handleKeyDown}
       onKeyUp={handleKeyUp}
       onDragOver={(e) => {
@@ -923,246 +1241,410 @@ export function RdpPane({
         onChange={(e) => void handleFilePickerChange(e)}
       />
 
-      {/* PC Floating Top Control Pill (Windows App / UU 远程 style) */}
-      {!touchModeEnv && (
-        <div className="pointer-events-none absolute inset-x-0 top-2 z-30 flex justify-center">
-          {toolbarCollapsed ? (
-            <button
-              type="button"
-              onClick={() => setToolbarCollapsed(false)}
-              className="pointer-events-auto flex items-center gap-1.5 rounded-full border border-white/15 bg-[#101622]/85 px-3 py-1 text-[11px] text-slate-300 shadow-lg backdrop-blur-md hover:text-white"
-            >
+      {/* Motty-style Slim Top RDP Sub-Header Bar (never blocks remote desktop tabs/titlebar) */}
+      {!touchModeEnv && !rdpHideToolbar && (
+        <div
+          className="relative z-30 flex h-9 shrink-0 items-center justify-between border-b border-white/10 bg-[#0d111a] px-3 text-[11.5px] select-none"
+          style={{ color: '#cbd5e1' }}
+        >
+          {/* Left: Status dot + Host name + Live resolution & zoom */}
+          <div className="flex min-w-0 items-center gap-2">
+            <span
+              className={`h-2 w-2 shrink-0 rounded-full ${
+                status === 'connected'
+                  ? 'bg-emerald-400'
+                  : status === 'connecting'
+                    ? 'bg-amber-400 animate-pulse'
+                    : 'bg-rose-400'
+              }`}
+            />
+            <span className="max-w-[180px] truncate font-medium" style={{ color: '#f1f5f9' }}>
+              {host.name}
+            </span>
+            <span className="font-mono text-[10.5px]" style={{ color: '#64748b' }}>
+              {desktopSize.width} × {desktopSize.height}
+              {fitMode === 'fit' && viewportDims.width > 0 && desktopSize.width > 0
+                ? ` · ${Math.min(
+                    100,
+                    Math.round(
+                      Math.min(
+                        viewportDims.width / desktopSize.width,
+                        viewportDims.height / desktopSize.height
+                      ) * 100
+                    )
+                  )}%`
+                : ''}
+            </span>
+            {showFpsOverlay && status === 'connected' && (
               <span
-                className={`h-2 w-2 rounded-full ${
-                  status === 'connected'
-                    ? 'bg-emerald-400'
-                    : status === 'connecting'
-                      ? 'bg-amber-400 animate-pulse'
-                      : 'bg-rose-400'
-                }`}
-              />
-              <span>{host.name}</span>
-              <ChevronDown className="h-3 w-3" />
-            </button>
-          ) : (
-            <div className="pointer-events-auto flex items-center gap-1 rounded-full border border-white/15 bg-[#101622]/90 px-2.5 py-1 text-[11px] text-slate-200 shadow-2xl backdrop-blur-md">
-              <span
-                className={`h-2 w-2 rounded-full ${
-                  status === 'connected'
-                    ? 'bg-emerald-400'
-                    : status === 'connecting'
-                      ? 'bg-amber-400 animate-pulse'
-                      : 'bg-rose-400'
-                }`}
-              />
-              <span className="max-w-[140px] truncate px-1 font-medium">{host.name}</span>
-              <span className="hidden font-mono text-[10px] text-slate-400 sm:inline">
-                {desktopSize.width}×{desktopSize.height}
+                className="rounded px-1.5 py-0.5 font-mono text-[10px] font-medium"
+                style={{ backgroundColor: 'rgba(16,185,129,0.16)', color: '#6ee7b7' }}
+              >
+                {liveFps} FPS
               </span>
-              <div className="mx-1 h-3.5 w-px bg-white/15" />
+            )}
+          </div>
 
-              {/* Shortcuts Menu */}
-              <div className="relative">
-                <button
-                  type="button"
-                  onClick={() => setComboOpen((v) => !v)}
-                  className="flex items-center gap-1 rounded-full px-2 py-1 text-slate-300 hover:bg-white/10 hover:text-white"
-                  title="发送快捷键"
-                >
-                  <Command className="h-3.5 w-3.5" />
-                  <span>快捷键</span>
-                </button>
-                {comboOpen && (
-                  <>
-                    <div className="fixed inset-0 z-40" onClick={() => setComboOpen(false)} />
-                    <div className="jelly-modal-enter absolute left-0 top-full z-50 mt-2 w-40 rounded-xl border border-white/15 bg-[#121826] p-1 shadow-2xl">
-                      {(
-                        [
-                          ['ctrl_alt_del', 'Ctrl + Alt + Del'],
-                          ['ctrl_shift_esc', '任务管理器'],
-                          ['win', 'Win 开始菜单'],
-                          ['win_d', 'Win + D 桌面'],
-                          ['win_r', 'Win + R 运行'],
-                          ['alt_tab', 'Alt + Tab 切换'],
-                          ['alt_f4', 'Alt + F4 关闭'],
-                        ] as Array<[RdpKeyCombo, string]>
-                      ).map(([id, label]) => (
-                        <button
-                          key={id}
-                          type="button"
-                          onClick={() => sendCombo(id)}
-                          className="flex w-full items-center rounded-lg px-2.5 py-1.5 text-left text-[11px] text-slate-200 hover:bg-white/10"
-                        >
-                          {label}
-                        </button>
-                      ))}
-                    </div>
-                  </>
-                )}
-              </div>
-
+          {/* Right: Motty-style controls (Ctrl+Alt+Del | 适应 | 100% | 分辨率 | 全屏 | 画质 | tools) */}
+          <div className="flex items-center gap-1">
+            {/* Ctrl+Alt+Del + extra combos dropdown */}
+            <div className="relative flex items-center">
               <button
                 type="button"
-                onClick={() => fileInputRef.current?.click()}
-                className="flex items-center gap-1 rounded-full px-2 py-1 text-slate-300 hover:bg-white/10 hover:text-white"
-                title="发送文件（也支持直接拖入画面）"
+                onClick={() => sendCombo('ctrl_alt_del')}
+                className="rounded-l-md px-2 py-1 text-[11px] font-medium transition hover:bg-white/10"
+                style={{ color: '#e2e8f0' }}
+                title="发送 Ctrl + Alt + Del"
               >
-                <Upload className="h-3.5 w-3.5 text-emerald-400" />
-                <span>传文件</span>
+                Ctrl+Alt+Del
               </button>
-
               <button
                 type="button"
                 onClick={() => {
-                  void navigator.clipboard
-                    ?.readText()
-                    .then((txt) => {
-                      if (txt && sessionIdRef.current) {
-                        rdpSetClipboardText(sessionIdRef.current, txt);
-                        showToast('已同步本地剪贴板到远程');
-                      }
-                    })
-                    .catch(() => {});
+                  setComboOpen((v) => !v);
+                  setResMenuOpen(false);
+                  setQualityMenuOpen(false);
                 }}
-                className="rounded-full p-1.5 text-slate-300 hover:bg-white/10 hover:text-white"
-                title="同步剪贴板"
+                className="rounded-r-md px-1 py-1 transition hover:bg-white/10"
+                style={{ color: '#94a3b8' }}
+                title="更多快捷键"
               >
-                <ClipboardCopy className="h-3.5 w-3.5" />
+                <ChevronDown className="h-3 w-3" />
               </button>
-
-              {/* Refresh Rate & Live FPS Display Toggle Menu (clean, no GPU label) */}
-              <div className="relative">
-                <button
-                  type="button"
-                  onClick={() => setFpsMenuOpen((v) => !v)}
-                  className="flex items-center gap-1 rounded-full px-2 py-1 font-mono text-[10.5px] text-sky-300 hover:bg-white/10 hover:text-sky-200"
-                  title="刷新率与实时帧率显示"
-                >
-                  <Gauge className="h-3.5 w-3.5" />
-                  <span>{effectiveFps}Hz</span>
-                </button>
-                {fpsMenuOpen && (
-                  <>
-                    <div className="fixed inset-0 z-40" onClick={() => setFpsMenuOpen(false)} />
-                    <div className="jelly-modal-enter absolute right-0 top-full z-50 mt-2 w-44 rounded-xl border border-white/15 bg-[#121826] p-1.5 shadow-2xl">
+              {comboOpen && (
+                <>
+                  <div className="fixed inset-0 z-40" onClick={() => setComboOpen(false)} />
+                  <div
+                    className="jelly-modal-enter absolute right-0 top-full z-50 mt-1.5 w-40 rounded-xl border border-white/15 p-1 shadow-2xl"
+                    style={{ backgroundColor: '#151c28', color: '#e2e8f0' }}
+                  >
+                    {(
+                      [
+                        ['ctrl_alt_del', 'Ctrl + Alt + Del'],
+                        ['ctrl_shift_esc', '任务管理器'],
+                        ['win', 'Win 开始菜单'],
+                        ['win_d', 'Win + D 桌面'],
+                        ['win_r', 'Win + R 运行'],
+                        ['alt_tab', 'Alt + Tab 切换'],
+                        ['alt_f4', 'Alt + F4 关闭'],
+                      ] as Array<[RdpKeyCombo, string]>
+                    ).map(([id, label]) => (
                       <button
+                        key={id}
                         type="button"
-                        onClick={toggleShowFpsOverlay}
-                        className="mb-1 flex w-full items-center justify-between rounded-lg px-2.5 py-1.5 text-left text-[11px] text-slate-200 hover:bg-white/10"
+                        onClick={() => sendCombo(id)}
+                        className="flex w-full items-center rounded-lg px-2.5 py-1.5 text-left text-[11.5px] transition hover:bg-white/10"
+                        style={{ color: '#e2e8f0' }}
                       >
-                        <span>显示实时帧率</span>
-                        <span
-                          className={`rounded-full px-1.5 py-0.5 text-[10px] font-medium ${
-                            showFpsOverlay
-                              ? 'bg-emerald-500/20 text-emerald-300'
-                              : 'bg-white/10 text-slate-400'
-                          }`}
-                        >
-                          {showFpsOverlay ? '开' : '关'}
-                        </span>
+                        {label}
                       </button>
-                      <div className="my-1 h-px bg-white/10" />
-                      <div className="px-2.5 py-0.5 text-[10px] text-slate-400">
-                        刷新率上限（设备最高 {deviceMaxHz}Hz）
-                      </div>
-                      {selectableFps.map((opt) => {
-                        const isCur = fpsPref === opt;
-                        const label =
-                          opt === 'auto' ? `自动 (${deviceMaxHz}Hz)` : `${opt} Hz`;
-                        return (
-                          <button
-                            key={String(opt)}
-                            type="button"
-                            onClick={() => handleSelectFps(opt)}
-                            className={`flex w-full items-center justify-between rounded-lg px-2.5 py-1.5 text-left text-[11px] transition ${
-                              isCur
-                                ? 'bg-sky-500/20 font-medium text-sky-300'
-                                : 'text-slate-200 hover:bg-white/10'
-                            }`}
-                          >
-                            <span>{label}</span>
-                            {isCur && <span className="h-1.5 w-1.5 rounded-full bg-sky-400" />}
-                          </button>
-                        );
-                      })}
-                    </div>
-                  </>
-                )}
-              </div>
-
-              <button
-                type="button"
-                onClick={toggleViewOnly}
-                className={`rounded-full p-1.5 transition ${
-                  viewOnly
-                    ? 'bg-amber-500/25 text-amber-300'
-                    : 'text-slate-300 hover:bg-white/10 hover:text-white'
-                }`}
-                title={viewOnly ? '观看模式（点击恢复控制）' : '切换观看模式（只读）'}
-              >
-                <Eye className="h-3.5 w-3.5" />
-              </button>
-
-              <button
-                type="button"
-                onClick={() => setFitMode((m) => (m === 'fit' ? 'actual' : 'fit'))}
-                className="rounded-full px-2 py-1 font-mono text-[10.5px] text-slate-300 hover:bg-white/10 hover:text-white"
-                title="自适应 / 1:1"
-              >
-                {fitMode === 'fit' ? '自适应' : '1:1'}
-              </button>
-
-              <button
-                type="button"
-                onClick={toggleFullscreen}
-                className="rounded-full p-1.5 text-slate-300 hover:bg-white/10 hover:text-white"
-                title="全屏"
-              >
-                {isFullscreen ? (
-                  <Minimize2 className="h-3.5 w-3.5" />
-                ) : (
-                  <Maximize2 className="h-3.5 w-3.5" />
-                )}
-              </button>
-
-              <button
-                type="button"
-                onClick={() => setConnectSeq((n) => n + 1)}
-                className="rounded-full p-1.5 text-slate-300 hover:bg-white/10 hover:text-white"
-                title="重新连接"
-              >
-                <RefreshCw className="h-3.5 w-3.5" />
-              </button>
-
-              {onCloseTab && (
-                <button
-                  type="button"
-                  onClick={onCloseTab}
-                  className="rounded-full p-1.5 text-rose-400 hover:bg-rose-500/20"
-                  title="断开连接"
-                >
-                  <Unplug className="h-3.5 w-3.5" />
-                </button>
+                    ))}
+                  </div>
+                </>
               )}
+            </div>
 
+            {/* 适应 / 100% Segmented Buttons */}
+            <div className="flex items-center rounded-md bg-white/[0.06] p-0.5">
               <button
                 type="button"
-                onClick={() => setToolbarCollapsed(true)}
-                className="rounded-full p-1 text-slate-400 hover:bg-white/10 hover:text-white"
-                title="收起工具栏"
+                onClick={() => setFitMode('fit')}
+                className="rounded px-2 py-0.5 text-[11px] font-medium transition"
+                style={
+                  fitMode === 'fit'
+                    ? { backgroundColor: '#334155', color: '#ffffff' }
+                    : { color: '#94a3b8' }
+                }
               >
-                <ChevronUp className="h-3.5 w-3.5" />
+                适应
+              </button>
+              <button
+                type="button"
+                onClick={() => setFitMode('actual')}
+                className="rounded px-2 py-0.5 text-[11px] font-medium transition"
+                style={
+                  fitMode === 'actual'
+                    ? { backgroundColor: '#334155', color: '#ffffff' }
+                    : { color: '#94a3b8' }
+                }
+              >
+                100%
               </button>
             </div>
-          )}
-        </div>
-      )}
 
-      {/* Live FPS Overlay Pill (optional, toggleable off for a clean screen, no GPU text) */}
-      {showFpsOverlay && status === 'connected' && (
-        <div className="pointer-events-none absolute left-3 top-2.5 z-20 flex items-center gap-1.5 rounded-full border border-white/10 bg-[#0b0f17]/75 px-2.5 py-0.5 font-mono text-[11px] font-medium text-emerald-300 shadow backdrop-blur-sm">
-          <span className="h-1.5 w-1.5 rounded-full bg-emerald-400" />
-          <span>{liveFps} FPS</span>
+            {/* 分辨率 Dropdown (Hot Window-Follow + Presets + Custom) */}
+            <div className="relative">
+              <button
+                type="button"
+                onClick={() => {
+                  setResMenuOpen((v) => !v);
+                  setQualityMenuOpen(false);
+                  setComboOpen(false);
+                }}
+                className="rounded-md px-2 py-1 text-[11px] font-medium transition hover:bg-white/10"
+                style={{ color: resMenuOpen ? '#ffffff' : '#cbd5e1' }}
+              >
+                分辨率
+              </button>
+              {resMenuOpen && (
+                <>
+                  <div
+                    className="fixed inset-0 z-40"
+                    onClick={() => {
+                      setResMenuOpen(false);
+                      setCustomResOpen(false);
+                    }}
+                  />
+                  <div
+                    className="jelly-modal-enter absolute right-0 top-full z-50 mt-1.5 w-52 rounded-xl border border-white/15 p-1.5 shadow-2xl"
+                    style={{ backgroundColor: '#151c28', color: '#e2e8f0' }}
+                  >
+                    <div className="px-2.5 py-1 text-[10.5px]" style={{ color: '#94a3b8' }}>
+                      自动模式热跟随窗口，固定分辨率将重连
+                    </div>
+                    {(
+                      [
+                        ['auto', '自动（跟随窗口）'],
+                        ['1280x720', '1280 × 720'],
+                        ['1600x900', '1600 × 900'],
+                        ['1920x1080', '1920 × 1080'],
+                        ['2560x1440', '2560 × 1440'],
+                        ['3840x2160', '3840 × 2160'],
+                      ] as Array<[string, string]>
+                    ).map(([val, label]) => {
+                      const selected = activeResPreset === val;
+                      return (
+                        <button
+                          key={val}
+                          type="button"
+                          onClick={() => handleHotSwitchResolution(val)}
+                          className="flex w-full items-center justify-between rounded-lg px-2.5 py-1.5 text-left text-[12px] transition hover:bg-white/10"
+                          style={{ color: selected ? '#ffffff' : '#cbd5e1' }}
+                        >
+                          <span>{label}</span>
+                          {selected && <Check className="h-3.5 w-3.5 text-emerald-400" />}
+                        </button>
+                      );
+                    })}
+                    <div className="my-1 h-px bg-white/10" />
+                    {!customResOpen ? (
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setCustomW(String(desktopSize.width));
+                          setCustomH(String(desktopSize.height));
+                          setCustomResOpen(true);
+                        }}
+                        className="flex w-full items-center justify-between rounded-lg px-2.5 py-1.5 text-left text-[12px] transition hover:bg-white/10"
+                        style={{ color: '#cbd5e1' }}
+                      >
+                        <span>自定义...</span>
+                      </button>
+                    ) : (
+                      <div className="flex items-center gap-1 px-1.5 py-1">
+                        <input
+                          type="number"
+                          value={customW}
+                          onChange={(e) => setCustomW(e.target.value)}
+                          className="w-16 rounded border border-white/15 bg-black/40 px-1.5 py-1 font-mono text-[11px] text-white outline-none"
+                          placeholder="宽"
+                        />
+                        <span className="text-[11px] text-slate-400">×</span>
+                        <input
+                          type="number"
+                          value={customH}
+                          onChange={(e) => setCustomH(e.target.value)}
+                          className="w-16 rounded border border-white/15 bg-black/40 px-1.5 py-1 font-mono text-[11px] text-white outline-none"
+                          placeholder="高"
+                        />
+                        <button
+                          type="button"
+                          onClick={() => {
+                            const w = Math.max(640, Math.min(3840, Number(customW) || 1920)) & ~1;
+                            const h = Math.max(480, Math.min(2160, Number(customH) || 1080)) & ~1;
+                            handleHotSwitchResolution(`${w}x${h}`);
+                          }}
+                          className="rounded bg-emerald-600 px-2 py-1 text-[11px] font-medium text-white hover:bg-emerald-500"
+                        >
+                          应用
+                        </button>
+                      </div>
+                    )}
+                  </div>
+                </>
+              )}
+            </div>
+
+            {/* 全屏 */}
+            <button
+              type="button"
+              onClick={toggleFullscreen}
+              className="rounded-md px-2 py-1 text-[11px] font-medium transition hover:bg-white/10"
+              style={{ color: isFullscreen ? '#6ee7b7' : '#cbd5e1' }}
+            >
+              {isFullscreen ? '退出全屏' : '全屏'}
+            </button>
+
+            {/* 画质 Dropdown (Motty-exact Color Depth + Scale + 7 Visual Effects) */}
+            <div className="relative">
+              <button
+                type="button"
+                onClick={() => {
+                  setQualityMenuOpen((v) => !v);
+                  setResMenuOpen(false);
+                  setComboOpen(false);
+                }}
+                className="rounded-md px-2 py-1 text-[11px] font-medium transition hover:bg-white/10"
+                style={{ color: qualityMenuOpen ? '#ffffff' : '#cbd5e1' }}
+              >
+                画质
+              </button>
+              {qualityMenuOpen && (
+                <>
+                  <div className="fixed inset-0 z-40" onClick={() => setQualityMenuOpen(false)} />
+                  <div
+                    className="jelly-modal-enter absolute right-0 top-full z-50 mt-1.5 w-56 rounded-xl border border-white/15 p-1.5 shadow-2xl"
+                    style={{ backgroundColor: '#151c28', color: '#e2e8f0' }}
+                  >
+                    <div className="px-2.5 py-1 text-[10.5px]" style={{ color: '#94a3b8' }}>
+                      更改后将重新连接此会话
+                    </div>
+                    <div className="px-2.5 pt-1 text-[10.5px] font-medium" style={{ color: '#64748b' }}>
+                      色深
+                    </div>
+                    {(
+                      [
+                        [32, '32 位色（默认）'],
+                        [24, '24 位色'],
+                        [16, '16 位色'],
+                      ] as Array<[16 | 24 | 32, string]>
+                    ).map(([depth, label]) => (
+                      <button
+                        key={depth}
+                        type="button"
+                        onClick={() => updateQuality({ colorDepth: depth })}
+                        className="flex w-full items-center justify-between rounded-lg px-2.5 py-1.5 text-left text-[12px] transition hover:bg-white/10"
+                        style={{ color: qualityPrefs.colorDepth === depth ? '#ffffff' : '#cbd5e1' }}
+                      >
+                        <span>{label}</span>
+                        {qualityPrefs.colorDepth === depth && (
+                          <Check className="h-3.5 w-3.5 text-emerald-400" />
+                        )}
+                      </button>
+                    ))}
+
+                    <div className="my-1.5 h-px bg-white/10" />
+                    <div className="px-2.5 pb-0.5 text-[10.5px] font-medium" style={{ color: '#64748b' }}>
+                      远程界面缩放
+                    </div>
+                    {(
+                      [
+                        ['100', '100%'],
+                        ['auto', '跟随本机显示器（默认）'],
+                      ] as Array<['100' | 'auto', string]>
+                    ).map(([mode, label]) => (
+                      <button
+                        key={mode}
+                        type="button"
+                        onClick={() => updateQuality({ scaleMode: mode })}
+                        className="flex w-full items-center justify-between rounded-lg px-2.5 py-1.5 text-left text-[12px] transition hover:bg-white/10"
+                        style={{ color: qualityPrefs.scaleMode === mode ? '#ffffff' : '#cbd5e1' }}
+                      >
+                        <span>{label}</span>
+                        {qualityPrefs.scaleMode === mode && (
+                          <Check className="h-3.5 w-3.5 text-emerald-400" />
+                        )}
+                      </button>
+                    ))}
+
+                    <div className="my-1.5 h-px bg-white/10" />
+                    <div className="px-2.5 pb-0.5 text-[10.5px] font-medium" style={{ color: '#64748b' }}>
+                      画质与带宽
+                    </div>
+                    {(
+                      [
+                        ['wallpaper', '桌面背景'],
+                        ['fontSmoothing', '字体平滑'],
+                        ['composition', '桌面合成'],
+                        ['fullWindowDrag', '拖动时显示窗口内容'],
+                        ['menuAnimations', '菜单与窗口动画'],
+                        ['theming', '视觉样式（主题）'],
+                        ['cursorShadow', '指针阴影'],
+                      ] as Array<[keyof RdpQualityPrefs, string]>
+                    ).map(([key, label]) => {
+                      const on = Boolean(qualityPrefs[key]);
+                      return (
+                        <button
+                          key={key}
+                          type="button"
+                          onClick={() => updateQuality({ [key]: !on })}
+                          className="flex w-full items-center justify-between rounded-lg px-2.5 py-1.5 text-left text-[12px] transition hover:bg-white/10"
+                          style={{ color: on ? '#ffffff' : '#cbd5e1' }}
+                        >
+                          <span>{label}</span>
+                          {on && <Check className="h-3.5 w-3.5 text-emerald-400" />}
+                        </button>
+                      );
+                    })}
+                  </div>
+                </>
+              )}
+            </div>
+
+            <div className="mx-1 h-3.5 w-px bg-white/15" />
+
+            <button
+              type="button"
+              onClick={() => fileInputRef.current?.click()}
+              className="rounded-md p-1.5 transition hover:bg-white/10"
+              style={{ color: '#34d399' }}
+              title="传文件（也支持直接拖入画面或 Ctrl+C/V）"
+            >
+              <Upload className="h-3.5 w-3.5" />
+            </button>
+
+            <button
+              type="button"
+              onClick={toggleShowFpsOverlay}
+              className="rounded-md p-1.5 transition hover:bg-white/10"
+              style={{ color: showFpsOverlay ? '#6ee7b7' : '#94a3b8' }}
+              title={showFpsOverlay ? '隐藏实时帧率' : '显示实时帧率'}
+            >
+              <Gauge className="h-3.5 w-3.5" />
+            </button>
+
+            <button
+              type="button"
+              onClick={toggleViewOnly}
+              className="rounded-md p-1.5 transition hover:bg-white/10"
+              style={{ color: viewOnly ? '#fbbf24' : '#94a3b8' }}
+              title={viewOnly ? '观看模式（点击恢复控制）' : '切换观看模式（只读）'}
+            >
+              <Eye className="h-3.5 w-3.5" />
+            </button>
+
+            <button
+              type="button"
+              onClick={() => setConnectSeq((n) => n + 1)}
+              className="rounded-md p-1.5 transition hover:bg-white/10"
+              style={{ color: '#94a3b8' }}
+              title="重新连接"
+            >
+              <RefreshCw className="h-3.5 w-3.5" />
+            </button>
+
+            {onCloseTab && (
+              <button
+                type="button"
+                onClick={onCloseTab}
+                className="rounded-md p-1.5 transition hover:bg-rose-500/20"
+                style={{ color: '#fb7185' }}
+                title="断开连接"
+              >
+                <Unplug className="h-3.5 w-3.5" />
+              </button>
+            )}
+          </div>
         </div>
       )}
 
@@ -1277,11 +1759,14 @@ export function RdpPane({
 
         {/* Connecting / Error Overlay */}
         {status !== 'connected' && (
-          <div className="absolute inset-0 z-20 flex flex-col items-center justify-center gap-3 bg-[#080c14]/90 p-6 text-center backdrop-blur-sm">
-            <div className="flex h-12 w-12 items-center justify-center rounded-2xl bg-indigo-500/18 text-indigo-400">
+          <div
+            className="absolute inset-0 z-20 flex flex-col items-center justify-center gap-3 p-6 text-center backdrop-blur-sm"
+            style={{ backgroundColor: 'rgba(8, 12, 20, 0.92)' }}
+          >
+            <div className="flex h-12 w-12 items-center justify-center rounded-2xl bg-indigo-500/20 text-indigo-400">
               <Monitor className={`h-6 w-6 ${status === 'connecting' ? 'animate-pulse' : ''}`} />
             </div>
-            <div className="text-sm font-semibold text-white">
+            <div className="text-sm font-semibold" style={{ color: '#f8fafc' }}>
               {status === 'connecting'
                 ? `正在连接 ${host.name}...`
                 : status === 'error'
@@ -1289,13 +1774,16 @@ export function RdpPane({
                   : 'RDP 会话已断开'}
             </div>
             {errorMsg && (
-              <p className="max-w-md break-words text-xs text-rose-300">{errorMsg}</p>
+              <p className="max-w-md break-words text-xs" style={{ color: '#fda4af' }}>
+                {errorMsg}
+              </p>
             )}
             {status !== 'connecting' && (
               <button
                 type="button"
                 onClick={() => setConnectSeq((n) => n + 1)}
-                className="jelly-press mt-1 flex items-center gap-1.5 rounded-lg bg-emerald-500 px-4 py-2 text-xs font-medium text-white hover:bg-emerald-400"
+                className="jelly-press mt-1 flex items-center gap-1.5 rounded-lg bg-emerald-500 px-4 py-2 text-xs font-medium hover:bg-emerald-400"
+                style={{ color: '#ffffff' }}
               >
                 <RefreshCw className="h-3.5 w-3.5" />
                 <span>重新连接</span>
@@ -1308,7 +1796,9 @@ export function RdpPane({
         {draggingFiles && status === 'connected' && (
           <div className="pointer-events-none absolute inset-3 z-40 flex flex-col items-center justify-center gap-2 rounded-2xl border-2 border-dashed border-emerald-400 bg-emerald-500/12 backdrop-blur-[2px]">
             <Upload className="h-8 w-8 text-emerald-300" />
-            <div className="text-sm font-semibold text-emerald-200">松开即可传输到远程桌面</div>
+            <div className="text-sm font-semibold" style={{ color: '#a7f3d0' }}>
+              松开即可传输到远程桌面
+            </div>
           </div>
         )}
       </div>
@@ -1317,16 +1807,25 @@ export function RdpPane({
       {(transferToast || infoToast) && (
         <div className="pointer-events-none absolute bottom-16 right-4 z-40 flex flex-col items-end gap-2">
           {transferToast && (
-            <div className="w-64 rounded-xl border border-emerald-500/35 bg-[#101622]/95 p-3 text-xs text-slate-200 shadow-2xl backdrop-blur-md">
+            <div
+              className="w-72 rounded-xl border p-3 text-xs shadow-2xl backdrop-blur-md"
+              style={{
+                backgroundColor: 'rgba(15, 23, 42, 0.95)',
+                borderColor: 'rgba(52, 211, 153, 0.45)',
+                color: '#f8fafc',
+              }}
+            >
               <div className="flex items-center justify-between gap-2">
-                <span className="truncate font-medium">{transferToast.fileName}</span>
-                <span className="shrink-0 font-mono text-[10.5px] text-emerald-400">
+                <span className="truncate font-medium" style={{ color: '#f8fafc' }}>
+                  {transferToast.fileName}
+                </span>
+                <span className="shrink-0 font-mono text-[10.5px]" style={{ color: '#34d399' }}>
                   {transferToast.done
                     ? '完成'
                     : `${Math.round((transferToast.transferred / Math.max(1, transferToast.total)) * 100)}%`}
                 </span>
               </div>
-              <div className="mt-1.5 h-1.5 overflow-hidden rounded-full bg-white/10">
+              <div className="mt-1.5 h-1.5 overflow-hidden rounded-full bg-white/15">
                 <div
                   className="h-full bg-emerald-400 transition-all"
                   style={{
@@ -1340,7 +1839,14 @@ export function RdpPane({
             </div>
           )}
           {infoToast && (
-            <div className="rounded-lg border border-white/15 bg-[#101622]/95 px-3 py-1.5 text-xs text-slate-200 shadow-xl">
+            <div
+              className="rounded-lg border px-3 py-1.5 text-xs shadow-xl backdrop-blur-md"
+              style={{
+                backgroundColor: 'rgba(15, 23, 42, 0.95)',
+                borderColor: 'rgba(255, 255, 255, 0.18)',
+                color: '#f8fafc',
+              }}
+            >
               {infoToast}
             </div>
           )}
@@ -1449,41 +1955,6 @@ export function RdpPane({
             </div>
           )}
 
-          {/* Mobile Refresh Rate & Live FPS Display Picker Strip */}
-          {fpsMenuOpen && (
-            <div className="pointer-events-auto flex max-w-full items-center gap-1 overflow-x-auto rounded-2xl border border-white/15 bg-[#101622]/95 px-2 py-1.5 text-[11px] font-medium text-slate-200 shadow-2xl backdrop-blur-md">
-              <button
-                type="button"
-                onClick={toggleShowFpsOverlay}
-                className={`shrink-0 rounded-lg px-2.5 py-1.5 transition ${
-                  showFpsOverlay
-                    ? 'bg-emerald-500/25 text-emerald-300 ring-1 ring-emerald-400/50'
-                    : 'bg-white/8 text-slate-400 active:bg-white/15'
-                }`}
-              >
-                {showFpsOverlay ? '帧率显示: 开' : '帧率显示: 关'}
-              </button>
-              <div className="mx-0.5 h-4 w-px shrink-0 bg-white/15" />
-              {selectableFps.map((opt) => {
-                const isCur = fpsPref === opt;
-                return (
-                  <button
-                    key={String(opt)}
-                    type="button"
-                    onClick={() => handleSelectFps(opt)}
-                    className={`shrink-0 rounded-lg px-2.5 py-1.5 font-mono transition ${
-                      isCur
-                        ? 'bg-sky-500/30 text-sky-200 ring-1 ring-sky-400/50'
-                        : 'bg-white/8 text-slate-300 active:bg-white/15'
-                    }`}
-                  >
-                    {opt === 'auto' ? `自动(${deviceMaxHz})` : `${opt}Hz`}
-                  </button>
-                );
-              })}
-            </div>
-          )}
-
           {/* Compact Floating Control Dock */}
           {mobileDockCollapsed ? (
             <button
@@ -1570,14 +2041,13 @@ export function RdpPane({
 
               <button
                 type="button"
-                onClick={() => setFpsMenuOpen((v) => !v)}
-                className={`flex items-center gap-1 rounded-full px-2 py-1.5 font-mono text-[10.5px] transition ${
-                  fpsMenuOpen ? 'bg-sky-500/25 text-sky-300' : 'text-sky-300 active:bg-white/10'
+                onClick={toggleShowFpsOverlay}
+                className={`rounded-full p-2 transition ${
+                  showFpsOverlay ? 'bg-emerald-500/25 text-emerald-300' : 'text-slate-300 active:bg-white/10'
                 }`}
-                title={`${effectiveFps}Hz`}
+                title={showFpsOverlay ? '隐藏实时帧率' : '显示实时帧率'}
               >
-                <Gauge className="h-3.5 w-3.5" />
-                <span>{effectiveFps}Hz</span>
+                <Gauge className="h-4 w-4" />
               </button>
 
               <button

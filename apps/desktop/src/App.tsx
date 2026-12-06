@@ -245,6 +245,8 @@ export function App() {
   const [activeTabId, setActiveTabId] = useState<string | null>(null);
   const [connectModalOpen, setConnectModalOpen] = useState(false);
   const [editingHost, setEditingHost] = useState<HostConfig | null>(null);
+  const [newTabMenuPos, setNewTabMenuPos] = useState<{ left: number; top: number } | null>(null);
+  const [newTabQuery, setNewTabQuery] = useState('');
   const [ptySize, setPtySize] = useState<PtySize>({ cols: 100, rows: 30 });
   const [metrics, setMetrics] = useState<SystemMetrics | null>(null);
   const termContextMapRef = useRef<Map<string, TerminalContextHandle>>(new Map());
@@ -1686,7 +1688,97 @@ export function App() {
           />
         )}
 
-        <ConnectModal
+        {/* New Tab Existing-Host Picker Popover (rendered outside header stacking context) */}
+      {newTabMenuPos && (
+        <>
+          <div className="fixed inset-0 z-[110]" onClick={() => setNewTabMenuPos(null)} />
+          <div
+            className="jelly-modal-enter fixed z-[120] w-72 overflow-hidden rounded-xl border border-white/15 bg-[#121826] shadow-2xl"
+            style={{ left: newTabMenuPos.left, top: newTabMenuPos.top }}
+          >
+            <div className="border-b border-white/10 p-2">
+              <input
+                type="text"
+                autoFocus
+                value={newTabQuery}
+                onChange={(e) => setNewTabQuery(e.target.value)}
+                placeholder="搜索已有主机以打开新标签页..."
+                className="w-full rounded-lg border border-white/10 bg-black/20 px-2.5 py-1.5 text-xs text-slate-100 placeholder-slate-400 outline-none focus:border-emerald-500/50"
+              />
+            </div>
+            <div className="max-h-72 overflow-y-auto p-1.5">
+              {(() => {
+                const q = newTabQuery.trim().toLowerCase();
+                const filtered = hosts.filter((h) => {
+                  if (!q) return true;
+                  return (
+                    h.name.toLowerCase().includes(q) ||
+                    h.host.toLowerCase().includes(q) ||
+                    (h.group ?? '').toLowerCase().includes(q) ||
+                    (h.protocol ?? 'ssh').toLowerCase().includes(q)
+                  );
+                });
+                if (filtered.length === 0) {
+                  return (
+                    <div className="px-3 py-5 text-center text-xs text-slate-400">
+                      {hosts.length === 0 ? '暂无已保存主机' : '未找到匹配主机'}
+                    </div>
+                  );
+                }
+                return filtered.map((h) => {
+                  const proto = (h.protocol ?? 'ssh').toUpperCase();
+                  return (
+                    <button
+                      key={h.id}
+                      type="button"
+                      onClick={() => {
+                        setNewTabMenuPos(null);
+                        void handleConnect(h);
+                      }}
+                      className="flex w-full items-center justify-between gap-2 rounded-lg px-2.5 py-2 text-left transition hover:bg-white/10"
+                    >
+                      <div className="min-w-0">
+                        <div className="truncate text-xs font-medium text-slate-100">
+                          {h.name}
+                        </div>
+                        <div className="truncate font-mono text-[10.5px] text-slate-400">
+                          {h.username ? `${h.username}@` : ''}
+                          {h.host}:{h.port}
+                        </div>
+                      </div>
+                      <span
+                        className={`shrink-0 rounded px-1.5 py-0.5 font-mono text-[10px] font-medium ${
+                          proto === 'RDP'
+                            ? 'bg-sky-500/20 text-sky-300'
+                            : proto === 'VNC'
+                              ? 'bg-violet-500/20 text-violet-300'
+                              : 'bg-emerald-500/20 text-emerald-300'
+                        }`}
+                      >
+                        {proto}
+                      </span>
+                    </button>
+                  );
+                });
+              })()}
+            </div>
+            <div className="border-t border-white/10 p-1.5">
+              <button
+                type="button"
+                onClick={() => {
+                  setNewTabMenuPos(null);
+                  setActiveView('hosts');
+                }}
+                className="flex w-full items-center justify-center gap-1 rounded-lg px-2.5 py-1.5 text-[11px] text-slate-400 transition hover:bg-white/10 hover:text-slate-100"
+              >
+                <span>前往主机列表管理 / 添加新主机</span>
+              </button>
+            </div>
+          </div>
+        </>
+      )}
+
+      <ConnectModal
           open={connectModalOpen}
           editingHost={editingHost}
           existingGroups={Array.from(
@@ -1733,12 +1825,25 @@ export function App() {
     );
   }
 
+  const isRemoteDesktopActive =
+    activeView === 'terminal' && Boolean(activeTab && activeTab.host.protocol === 'rdp');
+
   return (
     <div className="flex h-screen w-screen flex-col bg-[#0b0f17] text-slate-200">
       {/* Top Tab Bar (hidden in terminal fullscreen) */}
       {!terminalFullscreen && (
       <header className="flex h-10 shrink-0 items-center justify-between border-b border-white/10 bg-[#101622]/90 px-3 backdrop-blur-md">
         <div className="flex min-w-0 items-center gap-1.5 overflow-x-auto">
+          {isRemoteDesktopActive && (
+            <button
+              type="button"
+              onClick={() => setActiveView('hosts')}
+              className="jelly-press flex h-7 w-7 shrink-0 items-center justify-center rounded-md border border-white/10 bg-white/5 text-slate-300 transition hover:border-white/20 hover:bg-white/10 hover:text-white"
+              title="返回主机列表"
+            >
+              <LayoutGrid className="h-3.5 w-3.5" />
+            </button>
+          )}
           {tabs.map((tab) => {
             const isActive = tab.tabId === activeTabId && activeView === 'terminal';
             const dotColor =
@@ -1812,15 +1917,26 @@ export function App() {
 
           <button
             type="button"
-            onClick={() => {
-              setEditingHost(null);
-              setConnectModalOpen(true);
+            onClick={(e) => {
+              if (newTabMenuPos) {
+                setNewTabMenuPos(null);
+                return;
+              }
+              const r = e.currentTarget.getBoundingClientRect();
+              setNewTabQuery('');
+              setNewTabMenuPos({
+                left: Math.min(r.left, Math.max(12, window.innerWidth - 296)),
+                top: r.bottom + 6,
+              });
             }}
-            className="jelly-press flex shrink-0 items-center gap-1 rounded-md border border-emerald-500/35 bg-emerald-500/15 px-2 py-1 text-xs font-medium text-emerald-300 transition hover:bg-emerald-500 hover:text-white"
-            title={t('app.newConnection')}
+            className={`jelly-press flex h-7 w-7 shrink-0 items-center justify-center rounded-md border transition ${
+              newTabMenuPos
+                ? 'border-white/25 bg-white/15 text-white'
+                : 'border-white/10 bg-white/5 text-slate-300 hover:border-white/20 hover:bg-white/10 hover:text-white'
+            }`}
+            title="新标签页"
           >
             <Plus className="h-3.5 w-3.5" />
-            <span>{t('hosts.addHost')}</span>
           </button>
         </div>
 
@@ -1985,8 +2101,8 @@ export function App() {
 
       {/* Main Workspace */}
       <div className="flex min-h-0 flex-1">
-        {/* Left: Motty-style Collapsible Vertical Navigation Sidebar */}
-        {!terminalFullscreen && (
+        {/* Left: Motty-style Collapsible Vertical Navigation Sidebar (auto-hidden in RDP/VNC for a pure desktop view) */}
+        {!terminalFullscreen && !isRemoteDesktopActive && (
           <aside
             className={`relative z-30 flex shrink-0 flex-col border-r border-white/10 bg-[#0d121c] transition-[width] duration-200 ease-out select-none ${
               navCollapsed ? 'w-14' : 'w-48'
@@ -2716,13 +2832,17 @@ export function App() {
                                   active={isVisible && activeView === 'terminal'}
                                   isMobile={false}
                                   onStatusChange={(st, err) => {
-                                    setTabs((prev) =>
-                                      prev.map((item) =>
+                                    setTabs((prev) => {
+                                      const existing = prev.find((item) => item.tabId === tab.tabId);
+                                      if (existing && existing.status === st && existing.error === err) {
+                                        return prev;
+                                      }
+                                      return prev.map((item) =>
                                         item.tabId === tab.tabId
                                           ? { ...item, status: st, error: err }
                                           : item
-                                      )
-                                    );
+                                      );
+                                    });
                                   }}
                                   onCloseTab={() => void handleCloseTab(tab)}
                                 />
@@ -3105,6 +3225,96 @@ export function App() {
           onResolve={(strategy) => void handleResolveConflict(strategy)}
           onCancel={() => setConflictState(null)}
         />
+      )}
+
+      {/* New Tab Existing-Host Picker Popover (rendered outside header stacking context) */}
+      {newTabMenuPos && (
+        <>
+          <div className="fixed inset-0 z-[110]" onClick={() => setNewTabMenuPos(null)} />
+          <div
+            className="jelly-modal-enter fixed z-[120] w-72 overflow-hidden rounded-xl border border-white/15 bg-[#121826] shadow-2xl"
+            style={{ left: newTabMenuPos.left, top: newTabMenuPos.top }}
+          >
+            <div className="border-b border-white/10 p-2">
+              <input
+                type="text"
+                autoFocus
+                value={newTabQuery}
+                onChange={(e) => setNewTabQuery(e.target.value)}
+                placeholder="搜索已有主机以打开新标签页..."
+                className="w-full rounded-lg border border-white/10 bg-black/20 px-2.5 py-1.5 text-xs text-slate-100 placeholder-slate-400 outline-none focus:border-emerald-500/50"
+              />
+            </div>
+            <div className="max-h-72 overflow-y-auto p-1.5">
+              {(() => {
+                const q = newTabQuery.trim().toLowerCase();
+                const filtered = hosts.filter((h) => {
+                  if (!q) return true;
+                  return (
+                    h.name.toLowerCase().includes(q) ||
+                    h.host.toLowerCase().includes(q) ||
+                    (h.group ?? '').toLowerCase().includes(q) ||
+                    (h.protocol ?? 'ssh').toLowerCase().includes(q)
+                  );
+                });
+                if (filtered.length === 0) {
+                  return (
+                    <div className="px-3 py-5 text-center text-xs text-slate-400">
+                      {hosts.length === 0 ? '暂无已保存主机' : '未找到匹配主机'}
+                    </div>
+                  );
+                }
+                return filtered.map((h) => {
+                  const proto = (h.protocol ?? 'ssh').toUpperCase();
+                  return (
+                    <button
+                      key={h.id}
+                      type="button"
+                      onClick={() => {
+                        setNewTabMenuPos(null);
+                        void handleConnect(h);
+                      }}
+                      className="flex w-full items-center justify-between gap-2 rounded-lg px-2.5 py-2 text-left transition hover:bg-white/10"
+                    >
+                      <div className="min-w-0">
+                        <div className="truncate text-xs font-medium text-slate-100">
+                          {h.name}
+                        </div>
+                        <div className="truncate font-mono text-[10.5px] text-slate-400">
+                          {h.username ? `${h.username}@` : ''}
+                          {h.host}:{h.port}
+                        </div>
+                      </div>
+                      <span
+                        className={`shrink-0 rounded px-1.5 py-0.5 font-mono text-[10px] font-medium ${
+                          proto === 'RDP'
+                            ? 'bg-sky-500/20 text-sky-300'
+                            : proto === 'VNC'
+                              ? 'bg-violet-500/20 text-violet-300'
+                              : 'bg-emerald-500/20 text-emerald-300'
+                        }`}
+                      >
+                        {proto}
+                      </span>
+                    </button>
+                  );
+                });
+              })()}
+            </div>
+            <div className="border-t border-white/10 p-1.5">
+              <button
+                type="button"
+                onClick={() => {
+                  setNewTabMenuPos(null);
+                  setActiveView('hosts');
+                }}
+                className="flex w-full items-center justify-center gap-1 rounded-lg px-2.5 py-1.5 text-[11px] text-slate-400 transition hover:bg-white/10 hover:text-slate-100"
+              >
+                <span>前往主机列表管理 / 添加新主机</span>
+              </button>
+            </div>
+          </div>
+        </>
       )}
 
       <ConnectModal

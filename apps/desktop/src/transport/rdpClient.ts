@@ -11,15 +11,29 @@ export interface RdpConnectParams {
   width: number;
   height: number;
   scaleFactor?: number;
+  audioPlayback?: 'local' | 'remote' | 'none';
   clipboard?: boolean;
   active?: boolean;
   targetFps?: number;
+  colorDepth?: 16 | 24 | 32;
+  wallpaper?: boolean;
+  fontSmoothing?: boolean;
+  composition?: boolean;
+  fullWindowDrag?: boolean;
+  menuAnimations?: boolean;
+  theming?: boolean;
+  cursorShadow?: boolean;
+  enableH264?: boolean;
+  tlsOnly?: boolean;
+  standardSecurity?: boolean;
 }
 
 export interface RdpConnectResult {
   sessionId: string;
   width: number;
   height: number;
+  frameWsPort?: number | null;
+  frameWsToken?: string | null;
 }
 
 export interface RdpBinaryFrame {
@@ -28,6 +42,8 @@ export interface RdpBinaryFrame {
   width: number;
   height: number;
   rgba: Uint8ClampedArray<ArrayBuffer>;
+  desktopWidth?: number;
+  desktopHeight?: number;
 }
 
 export interface RdpStatusPayload {
@@ -39,6 +55,12 @@ export interface RdpStatusPayload {
 export interface RdpClipboardPayload {
   sessionId: string;
   text: string;
+}
+
+export interface RdpResizePayload {
+  sessionId: string;
+  width: number;
+  height: number;
 }
 
 export interface RdpFileProgressPayload {
@@ -102,9 +124,12 @@ function decodeBinaryRdpFrame(raw: ArrayBuffer | Uint8Array | number[]): RdpBina
   return { x, y, width, height, rgba };
 }
 
+const activeFrameSockets = new Map<string, WebSocket>();
+
 export async function rdpConnect(
   params: RdpConnectParams,
-  onFrame: (frame: RdpBinaryFrame) => void
+  onFrame: (frame: RdpBinaryFrame) => void,
+  onAudio?: (chunk: ArrayBuffer | Uint8Array | number[]) => void
 ): Promise<RdpConnectResult> {
   if (!isTauriRuntime()) {
     throw new Error('RDP 协议需要在 Windows 桌面端或安卓原生客户端中使用');
@@ -114,7 +139,78 @@ export async function rdpConnect(
     const parsed = decodeBinaryRdpFrame(raw);
     if (parsed) onFrame(parsed);
   };
-  return await invoke<RdpConnectResult>('rdp_connect', { params, onFrame: channel });
+  const audioChannel = new Channel<ArrayBuffer>();
+  audioChannel.onmessage = (raw) => {
+    onAudio?.(raw);
+  };
+  const res = await invoke<RdpConnectResult>('rdp_connect', {
+    params,
+    onFrame: channel,
+    onAudio: audioChannel,
+  });
+
+  // Upgrade frame transport to direct 127.0.0.1 binary WebSocket (>2 GB/s, zero eval+fetch IPC)
+  if (res.frameWsPort && res.frameWsToken && typeof WebSocket !== 'undefined') {
+    try {
+      const prev = activeFrameSockets.get(res.sessionId);
+      if (prev) {
+        try { prev.close(); } catch { /* ignore */ }
+      }
+      const ws = new WebSocket(
+        `ws://127.0.0.1:${res.frameWsPort}/?token=${encodeURIComponent(res.frameWsToken)}`
+      );
+      ws.binaryType = 'arraybuffer';
+      ws.onmessage = (ev) => {
+        if (ev.data instanceof ArrayBuffer) {
+          const buf = ev.data;
+          if (buf.byteLength >= 10) {
+            const view = new DataView(buf);
+            // Check batched multi-rect `RDPF` header: [0x52, 0x44, 0x50, 0x46, count: u16, imgW: u16, imgH: u16]
+            if (
+              view.getUint8(0) === 0x52 &&
+              view.getUint8(1) === 0x44 &&
+              view.getUint8(2) === 0x50 &&
+              view.getUint8(3) === 0x46
+            ) {
+              const count = view.getUint16(4, true);
+              const desktopWidth = view.getUint16(6, true);
+              const desktopHeight = view.getUint16(8, true);
+              let off = 10;
+              for (let i = 0; i < count; i++) {
+                if (off + 8 > buf.byteLength) break;
+                const x = view.getUint16(off, true);
+                const y = view.getUint16(off + 2, true);
+                const w = view.getUint16(off + 4, true);
+                const h = view.getUint16(off + 6, true);
+                off += 8;
+                const byteLen = w * h * 4;
+                if (byteLen <= 0 || off + byteLen > buf.byteLength) break;
+                const rgba = new Uint8ClampedArray(buf, off, byteLen) as Uint8ClampedArray<ArrayBuffer>;
+                off += byteLen;
+                onFrame({ x, y, width: w, height: h, rgba, desktopWidth, desktopHeight });
+              }
+              return;
+            }
+          }
+          const parsed = decodeBinaryRdpFrame(buf);
+          if (parsed) onFrame(parsed);
+        }
+      };
+      ws.onclose = () => {
+        if (activeFrameSockets.get(res.sessionId) === ws) {
+          activeFrameSockets.delete(res.sessionId);
+        }
+      };
+      ws.onerror = () => {
+        // Silently fall back to Tauri Channel if loopback WS cannot connect
+      };
+      activeFrameSockets.set(res.sessionId, ws);
+    } catch {
+      // Fallback to Tauri Channel
+    }
+  }
+
+  return res;
 }
 
 export function rdpSetActive(sessionId: string, active: boolean): void {
@@ -130,10 +226,37 @@ export function rdpSetTargetFps(sessionId: string, fps: number): void {
   }).catch(() => {});
 }
 
+export function rdpResize(
+  sessionId: string,
+  width: number,
+  height: number,
+  scaleFactor?: number
+): void {
+  if (!isTauriRuntime()) return;
+  const w = Math.max(200, Math.min(8192, Math.round(width))) & ~1;
+  const h = Math.max(200, Math.min(8192, Math.round(height)));
+  void invoke('rdp_resize', {
+    sessionId,
+    width: w,
+    height: h,
+    scaleFactor: scaleFactor ?? null,
+  }).catch(() => {});
+}
+
 export async function rdpDisconnect(sessionId: string): Promise<void> {
+  const ws = activeFrameSockets.get(sessionId);
+  if (ws) {
+    activeFrameSockets.delete(sessionId);
+    try { ws.close(); } catch { /* ignore */ }
+  }
   if (!isTauriRuntime()) return;
   await invoke('rdp_disconnect', { sessionId }).catch(() => {});
 }
+
+const mouseMovePkt = new Uint8Array(6);
+const mouseMoveView = new DataView(mouseMovePkt.buffer);
+mouseMovePkt[0] = 0x01;
+mouseMovePkt[1] = 0x00;
 
 export function rdpSendMouse(
   sessionId: string,
@@ -144,11 +267,26 @@ export function rdpSendMouse(
   wheelDelta?: number
 ): void {
   if (!isTauriRuntime()) return;
+  const rx = Math.max(0, Math.min(65535, Math.round(x)));
+  const ry = Math.max(0, Math.min(65535, Math.round(y)));
+  if (kind === 'move') {
+    const ws = activeFrameSockets.get(sessionId);
+    if (ws && ws.readyState === WebSocket.OPEN) {
+      mouseMoveView.setUint16(2, rx, true);
+      mouseMoveView.setUint16(4, ry, true);
+      try {
+        ws.send(mouseMovePkt);
+        return;
+      } catch {
+        // Fall through to invoke
+      }
+    }
+  }
   void invoke('rdp_send_mouse', {
     sessionId,
     kind,
-    x: Math.max(0, Math.round(x)),
-    y: Math.max(0, Math.round(y)),
+    x: rx,
+    y: ry,
     button: button ?? null,
     wheelDelta: wheelDelta ?? 0,
   }).catch(() => {});
@@ -212,6 +350,13 @@ export async function listenRdpFileProgress(
 ): Promise<() => void> {
   if (!isTauriRuntime()) return () => {};
   return await listen<RdpFileProgressPayload>('rdp-file-progress', (ev) => cb(ev.payload));
+}
+
+export async function listenRdpResize(
+  cb: (payload: RdpResizePayload) => void
+): Promise<() => void> {
+  if (!isTauriRuntime()) return () => {};
+  return await listen<RdpResizePayload>('rdp-resize', (ev) => cb(ev.payload));
 }
 
 // Standard PS/2 Set 1 Scancode map for DOM KeyboardEvent.code

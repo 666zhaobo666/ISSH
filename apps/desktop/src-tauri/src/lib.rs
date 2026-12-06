@@ -1,5 +1,7 @@
 mod local_pty;
 mod metrics;
+#[cfg(target_os = "windows")]
+mod mf_h264;
 mod protocols;
 mod rdp;
 mod sftp;
@@ -188,6 +190,17 @@ pub fn run() {
         .plugin(tauri_plugin_updater::Builder::new().build());
 
     builder
+        .on_window_event(|window, event| {
+            if window.label() == "main" {
+                if let tauri::WindowEvent::CloseRequested { .. }
+                | tauri::WindowEvent::Destroyed = event
+                {
+                    let app = window.app_handle().clone();
+                    let rdp_mgr = app.state::<rdp::RdpManager>();
+                    tauri::async_runtime::block_on(rdp_mgr.disconnect_all());
+                }
+            }
+        })
         .setup(|app| {
             #[cfg(target_os = "windows")]
             if let Some(window) = app.get_webview_window("main") {
@@ -227,8 +240,10 @@ pub fn run() {
             protocols::serial_close,
             rdp::rdp_connect,
             rdp::rdp_test_connection,
+            rdp::rdp_respond_cert_verify,
             rdp::rdp_set_active,
             rdp::rdp_set_target_fps,
+            rdp::rdp_resize,
             rdp::rdp_disconnect,
             rdp::rdp_send_mouse,
             rdp::rdp_send_key,

@@ -187,18 +187,20 @@ export class RdpGpuRenderer {
   private height = 0;
   private presentRafId: number | null = null;
   private disposed = false;
+  private onPresent?: () => void;
 
-  constructor(canvas: HTMLCanvasElement, width: number, height: number) {
+  constructor(canvas: HTMLCanvasElement, width: number, height: number, onPresent?: () => void) {
     this.canvas = canvas;
     this.width = Math.max(1, width);
     this.height = Math.max(1, height);
+    this.onPresent = onPresent;
 
     const glOpts: WebGLContextAttributes = {
       alpha: false,
       antialias: false,
       depth: false,
       stencil: false,
-      preserveDrawingBuffer: true,
+      preserveDrawingBuffer: false,
       powerPreference: 'high-performance',
     };
 
@@ -332,6 +334,7 @@ export class RdpGpuRenderer {
     if (this.ctx2d) {
       const img = new ImageData(rgba, w, h);
       this.ctx2d.putImageData(img, x, y);
+      this.onPresent?.();
     }
   }
 
@@ -343,6 +346,7 @@ export class RdpGpuRenderer {
       const gl = this.gl;
       if (gl && this.program && !gl.isContextLost()) {
         gl.drawArrays(gl.TRIANGLE_STRIP, 0, 4);
+        this.onPresent?.();
       }
     });
   }
