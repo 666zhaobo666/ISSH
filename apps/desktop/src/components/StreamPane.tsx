@@ -259,12 +259,21 @@ export function StreamPane({ host, isMobile, onStatusChange }: StreamPaneProps) 
       if (!deviceId) throw new Error('缺少目标设备 ID');
 
       setStageText('正在连接目标主机控制通道...');
+      let hostPairError: string | null = null;
       const ctrl = new StreamControlSession(deviceId, host.stream?.accessCode, {
         onClipboardFromHost: (text) => {
           if (!prefsRef.current.enableClipboard) return;
           if (text && text !== lastClipRef.current) {
             lastClipRef.current = text;
             void writeLocalClipboardText(text);
+          }
+        },
+        onPairResult: (ok, err) => {
+          if (ok) {
+            setStageText('安全配对已自动批准，正在进入高刷串流...');
+          } else if (err) {
+            hostPairError = err;
+            setStageText(`被控端自动配对异常：${err}`);
           }
         },
         onFileResult: (_tid, ok, pathOrErr) => {
@@ -304,8 +313,6 @@ export function StreamPane({ host, isMobile, onStatusChange }: StreamPaneProps) 
       if (!pairCheck.paired) {
         setStageText('首次连接，正在进行同账号免密自动安全配对...');
         let pairErr: string | null = null;
-        const origPairCb = ctrl;
-        void origPairCb;
         unlistenPin = await listenStreamPairPin(({ pin }) => {
           setStageText('正在自动完成双向安全授权...');
           ctrl.sendPairPin(pin, 'ISSH-Desktop');
@@ -320,9 +327,10 @@ export function StreamPane({ host, isMobile, onStatusChange }: StreamPaneProps) 
 
         pairCheck = await checkStreamPair(targetIp);
         if (!pairCheck.paired) {
+          const detail = hostPairError || pairErr;
           throw new Error(
-            pairErr
-              ? `自动安全配对失败：${pairErr}`
+            detail
+              ? `自动安全配对失败：${detail}`
               : '自动安全配对未完成，请确认目标电脑被控服务运行正常且防火墙放行局域网端口',
           );
         }

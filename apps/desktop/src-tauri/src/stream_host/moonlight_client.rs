@@ -248,6 +248,7 @@ pub fn check_host_paired(app: &tauri::AppHandle, host_ip: &str) -> Result<PairCh
     let exe = ensure_client_engine_ready(app)?;
     let out = Command::new(&exe)
         .args(["list", host_ip])
+        .env("QT_ASSUME_STDERR_HAS_CONSOLE", "1")
         .current_dir(client_engine_dir())
         .creation_flags(CREATE_NO_WINDOW_FLAG)
         .output()
@@ -261,7 +262,7 @@ pub fn check_host_paired(app: &tauri::AppHandle, host_ip: &str) -> Result<PairCh
         let apps: Vec<String> = stdout
             .lines()
             .map(|l| l.trim().to_string())
-            .filter(|l| !l.is_empty())
+            .filter(|l| !l.is_empty() && !l.starts_with("00:"))
             .collect();
         return Ok(PairCheckResult {
             paired: true,
@@ -284,28 +285,23 @@ struct PairPinEvent {
     pin: String,
 }
 
-fn extract_four_digit_pin(line: &str) -> Option<String> {
-    let bytes = line.as_bytes();
-    let mut i = 0;
-    while i + 4 <= bytes.len() {
-        if bytes[i..i + 4].iter().all(|b| b.is_ascii_digit()) {
-            let prev_digit = i > 0 && bytes[i - 1].is_ascii_digit();
-            let next_digit = i + 4 < bytes.len() && bytes[i + 4].is_ascii_digit();
-            if !prev_digit && !next_digit {
-                return Some(String::from_utf8_lossy(&bytes[i..i + 4]).to_string());
-            }
-        }
-        i += 1;
-    }
-    None
+fn generate_four_digit_pin() -> String {
+    let b = uuid::Uuid::new_v4();
+    let bytes = b.as_bytes();
+    let n = u16::from_le_bytes([bytes[0], bytes[1]]) % 9000 + 1000;
+    format!("{n:04}")
 }
 
-/// Runs `Moonlight.exe pair <host_ip>`, emits the 4-digit PIN via `stream-pair-pin` so ISSH can
-/// auto-approve it on the remote host over `/ws/stream`, and waits for pairing to complete.
+/// Runs `Moonlight.exe pair <host_ip> --pin <PIN>` with a predefined 4-digit PIN,
+/// emits `stream-pair-pin` as soon as the pairing handshake starts (`getservercert` or 1.2s fallback)
+/// so the remote ISSH host auto-approves it via local API with ZERO user interaction.
 pub fn run_auto_pair(app: &tauri::AppHandle, host_ip: &str) -> Result<(), String> {
     let exe = ensure_client_engine_ready(app)?;
+    let pin = generate_four_digit_pin();
+
     let mut child = Command::new(&exe)
-        .args(["pair", host_ip])
+        .args(["pair", host_ip, "--pin", &pin])
+        .env("QT_ASSUME_STDERR_HAS_CONSOLE", "1")
         .current_dir(client_engine_dir())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
@@ -313,43 +309,36 @@ pub fn run_auto_pair(app: &tauri::AppHandle, host_ip: &str) -> Result<(), String
         .spawn()
         .map_err(|e| format!("启动安全配对进程失败: {e}"))?;
 
-    let app_out = app.clone();
-    let ip_out = host_ip.to_string();
-    let stdout_handle = child.stdout.take().map(|out| {
-        std::thread::spawn(move || {
-            let mut lines = Vec::new();
-            let reader = BufReader::new(out);
-            for line in reader.lines().map_while(Result::ok) {
-                if let Some(pin) = extract_four_digit_pin(&line) {
-                    let _ = app_out.emit(
-                        "stream-pair-pin",
-                        PairPinEvent {
-                            host_ip: ip_out.clone(),
-                            pin,
-                        },
-                    );
-                }
-                lines.push(line);
-            }
-            lines.join("\n")
-        })
-    });
+    let emitted = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
 
+    // Watch stderr for `phrase=getservercert` (means host has received the pair request and is awaiting PIN)
     let app_err = app.clone();
     let ip_err = host_ip.to_string();
+    let pin_err = pin.clone();
+    let emitted_err = std::sync::Arc::clone(&emitted);
     let stderr_handle = child.stderr.take().map(|err| {
         std::thread::spawn(move || {
             let mut lines = Vec::new();
             let reader = BufReader::new(err);
             for line in reader.lines().map_while(Result::ok) {
-                if let Some(pin) = extract_four_digit_pin(&line) {
-                    let _ = app_err.emit(
-                        "stream-pair-pin",
-                        PairPinEvent {
-                            host_ip: ip_err.clone(),
-                            pin,
-                        },
-                    );
+                if !emitted_err.load(std::sync::atomic::Ordering::Relaxed)
+                    && (line.contains("getservercert") || line.contains("Pairing with server"))
+                {
+                    emitted_err.store(true, std::sync::atomic::Ordering::Relaxed);
+                    let app_t = app_err.clone();
+                    let ip_t = ip_err.clone();
+                    let pin_t = pin_err.clone();
+                    // Give Apollo 400ms to register the incoming pairing request before posting the PIN
+                    std::thread::spawn(move || {
+                        std::thread::sleep(std::time::Duration::from_millis(400));
+                        let _ = app_t.emit(
+                            "stream-pair-pin",
+                            PairPinEvent {
+                                host_ip: ip_t,
+                                pin: pin_t,
+                            },
+                        );
+                    });
                 }
                 lines.push(line);
             }
@@ -357,9 +346,51 @@ pub fn run_auto_pair(app: &tauri::AppHandle, host_ip: &str) -> Result<(), String
         })
     });
 
-    let status = child
-        .wait()
-        .map_err(|e| format!("等待配对结果失败: {e}"))?;
+    // Fallback timer in case stderr wasn't flushed quickly
+    let app_fb = app.clone();
+    let ip_fb = host_ip.to_string();
+    let pin_fb = pin.clone();
+    let emitted_fb = std::sync::Arc::clone(&emitted);
+    std::thread::spawn(move || {
+        std::thread::sleep(std::time::Duration::from_millis(1600));
+        if !emitted_fb.swap(true, std::sync::atomic::Ordering::Relaxed) {
+            let _ = app_fb.emit(
+                "stream-pair-pin",
+                PairPinEvent {
+                    host_ip: ip_fb,
+                    pin: pin_fb,
+                },
+            );
+        }
+    });
+
+    let stdout_handle = child.stdout.take().map(|out| {
+        std::thread::spawn(move || {
+            let mut lines = Vec::new();
+            let reader = BufReader::new(out);
+            for line in reader.lines().map_while(Result::ok) {
+                lines.push(line);
+            }
+            lines.join("\n")
+        })
+    });
+
+    // Wait up to 20s for pair completion so it never hangs forever
+    let start = std::time::Instant::now();
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(st)) => break st,
+            Ok(None) => {
+                if start.elapsed() > std::time::Duration::from_secs(20) {
+                    let _ = child.kill();
+                    return Err("自动安全配对超时，请确认目标电脑已通过 ISSH 安装并启动被控服务".to_string());
+                }
+                std::thread::sleep(std::time::Duration::from_millis(150));
+            }
+            Err(e) => return Err(format!("等待配对结果失败: {e}")),
+        }
+    };
+
     let out_text = stdout_handle
         .and_then(|h| h.join().ok())
         .unwrap_or_default();
@@ -370,10 +401,15 @@ pub fn run_auto_pair(app: &tauri::AppHandle, host_ip: &str) -> Result<(), String
     if status.success() {
         Ok(())
     } else {
-        let msg = if !err_text.trim().is_empty() {
-            err_text.trim().to_string()
-        } else if !out_text.trim().is_empty() {
+        let msg = if !out_text.trim().is_empty() {
             out_text.trim().to_string()
+        } else if !err_text.trim().is_empty() {
+            err_text
+                .lines()
+                .rev()
+                .find(|l| !l.trim().is_empty())
+                .unwrap_or("配对失败")
+                .to_string()
         } else {
             format!("配对失败（退出码 {:?}）", status.code())
         };
@@ -423,7 +459,7 @@ pub fn launch_stream_session(
 
     let width = req.width.clamp(640, 7680);
     let height = req.height.clamp(480, 4320);
-    let fps = req.fps.clamp(30, 500);
+    let fps = req.fps.clamp(30, 480);
     let bitrate = req.bitrate_kbps.clamp(2000, 150000);
     let target_app = req
         .app_name
@@ -434,10 +470,8 @@ pub fn launch_stream_session(
         .to_string();
 
     let mut args: Vec<String> = vec![
-        "--width".into(),
-        width.to_string(),
-        "--height".into(),
-        height.to_string(),
+        "--resolution".into(),
+        format!("{width}x{height}"),
         "--fps".into(),
         fps.to_string(),
         "--bitrate".into(),
@@ -448,23 +482,24 @@ pub fn launch_stream_session(
         "--quit-after".into(),
         "--capture-system-keys".into(),
         "fullscreen".into(),
+        "--audio-config".into(),
+        "stereo".into(),
     ];
 
     if req.enable_audio {
-        args.push("--audio-config".into());
-        args.push("stereo".into());
         if req.mute_host_audio {
-            args.push("--mute-host".into());
+            args.push("--no-audio-on-host".into());
         } else {
-            args.push("--no-mute-host".into());
+            args.push("--audio-on-host".into());
         }
     } else {
-        args.push("--no-mute-host".into());
+        args.push("--audio-on-host".into());
     }
 
-    // Native gamepad support is enabled by default in Moonlight + Apollo (Xbox/DualSense/Switch Pro/multi-controller).
     if req.enable_gamepad {
         args.push("--multi-controller".into());
+    } else {
+        args.push("--no-multi-controller".into());
     }
 
     args.push("stream".into());

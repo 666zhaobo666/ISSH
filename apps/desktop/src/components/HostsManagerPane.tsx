@@ -177,8 +177,33 @@ export function HostsManagerPane({
       return h;
     });
 
-    const autoEntries: HostConfig[] = [];
+    // Deduplicate cloud stream devices by MAC address (prefer online, then most recently seen)
+    const dedupedByMac = new Map<string, StreamDeviceInfo>();
+    const noMacDevices: StreamDeviceInfo[] = [];
     for (const dev of streamDevices) {
+      if (!dev.deviceId) continue;
+      const macKey = (dev.macAddress || '').trim().toUpperCase();
+      if (!macKey) {
+        noMacDevices.push(dev);
+        continue;
+      }
+      const prev = dedupedByMac.get(macKey);
+      if (!prev) {
+        dedupedByMac.set(macKey, dev);
+      } else {
+        const prevOnline = Boolean(streamPresence[prev.deviceId] ?? prev.online);
+        const curOnline = Boolean(streamPresence[dev.deviceId] ?? dev.online);
+        const prevTs = prev.updatedAt || prev.lastSeenAt || 0;
+        const curTs = dev.updatedAt || dev.lastSeenAt || 0;
+        if ((curOnline && !prevOnline) || (curOnline === prevOnline && curTs > prevTs)) {
+          dedupedByMac.set(macKey, dev);
+        }
+      }
+    }
+    const uniqueStreamDevices = [...dedupedByMac.values(), ...noMacDevices];
+
+    const autoEntries: HostConfig[] = [];
+    for (const dev of uniqueStreamDevices) {
       if (!dev.deviceId || seenStreamIds.has(dev.deviceId)) continue;
       seenStreamIds.add(dev.deviceId);
       const now = dev.updatedAt || dev.lastSeenAt || Date.now();
@@ -201,7 +226,7 @@ export function HostsManagerPane({
     }
 
     return [...autoEntries, ...normalized];
-  }, [hosts, streamDevices]);
+  }, [hosts, streamDevices, streamPresence]);
 
   const [sortBy, setSortBy] = useState<'default' | 'name' | 'group'>('default');
 
