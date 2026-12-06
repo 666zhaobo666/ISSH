@@ -579,13 +579,15 @@ async fn create_peer_session(
     let video_track = Arc::new(TrackLocalStaticSample::new(
         RTCRtpCodecCapability {
             mime_type: MIME_TYPE_H264.to_owned(),
+            clock_rate: 90000,
             ..Default::default()
         },
         "video".to_owned(),
         "issh-screen".to_owned(),
     ));
 
-    pc.add_track(Arc::clone(&video_track) as Arc<dyn TrackLocal + Send + Sync>)
+    let rtp_sender = pc
+        .add_track(Arc::clone(&video_track) as Arc<dyn TrackLocal + Send + Sync>)
         .await
         .map_err(|e| format!("add_track: {e}"))?;
 
@@ -612,10 +614,30 @@ async fn create_peer_session(
     }));
 
     let stop_flag = Arc::new(AtomicBool::new(false));
+    let peer_connected = Arc::new(AtomicBool::new(false));
     let desired_fps = Arc::new(AtomicU32::new(target_fps));
     let desired_bitrate = Arc::new(AtomicU32::new(bitrate_mbps));
     let desired_monitor = Arc::new(AtomicU32::new(0));
     let force_keyframe = Arc::new(AtomicBool::new(true));
+
+    // Listen for RTCP PLI / feedback from the viewer so keyframes are sent on demand
+    let kf_rtcp = force_keyframe.clone();
+    let stop_rtcp = stop_flag.clone();
+    tokio::spawn(async move {
+        while !stop_rtcp.load(Ordering::Relaxed) {
+            match rtp_sender.read_rtcp().await {
+                Ok((pkts, _)) => {
+                    for pkt in pkts {
+                        let dbg = format!("{pkt:?}");
+                        if dbg.contains("PictureLossIndication") || dbg.contains("FullIntraRequest") {
+                            kf_rtcp.store(true, Ordering::Relaxed);
+                        }
+                    }
+                }
+                Err(_) => break,
+            }
+        }
+    });
     let audio_enabled = Arc::new(AtomicBool::new(true));
     let last_clipboard = Arc::new(std::sync::Mutex::new(String::new()));
 
@@ -784,23 +806,31 @@ async fn create_peer_session(
     }));
 
     let stop_state = stop_flag.clone();
+    let connected_state = peer_connected.clone();
+    let kf_state = force_keyframe.clone();
     let peers_state = peers.clone();
     let shared_state = shared.clone();
     let sid_state = session_id.clone();
     let app_state = app.clone();
     pc.on_peer_connection_state_change(Box::new(move |state: RTCPeerConnectionState| {
         let stop_state = stop_state.clone();
+        let connected_state = connected_state.clone();
+        let kf_state = kf_state.clone();
         let peers_state = peers_state.clone();
         let shared_state = shared_state.clone();
         let sid_state = sid_state.clone();
         let app_state = app_state.clone();
         Box::pin(async move {
-            if matches!(
+            if state == RTCPeerConnectionState::Connected {
+                connected_state.store(true, Ordering::Relaxed);
+                kf_state.store(true, Ordering::Relaxed);
+            } else if matches!(
                 state,
                 RTCPeerConnectionState::Failed
                     | RTCPeerConnectionState::Disconnected
                     | RTCPeerConnectionState::Closed
             ) {
+                connected_state.store(false, Ordering::Relaxed);
                 stop_state.store(true, Ordering::Relaxed);
                 let mut map = peers_state.lock().await;
                 map.remove(&sid_state);
@@ -841,6 +871,7 @@ async fn create_peer_session(
     let rt_handle = tokio::runtime::Handle::current();
     let track_worker = video_track.clone();
     let stop_worker = stop_flag.clone();
+    let connected_worker = peer_connected.clone();
     std::thread::Builder::new()
         .name("issh-stream-capture".into())
         .spawn(move || {
@@ -848,6 +879,7 @@ async fn create_peer_session(
                 rt_handle,
                 track_worker,
                 stop_worker,
+                connected_worker,
                 desired_fps,
                 desired_bitrate,
                 desired_monitor,
@@ -859,19 +891,32 @@ async fn create_peer_session(
     Ok(answer_sdp)
 }
 
+#[allow(clippy::too_many_arguments)]
 fn capture_and_encode_loop(
     rt: tokio::runtime::Handle,
     track: Arc<TrackLocalStaticSample>,
     stop: Arc<AtomicBool>,
+    peer_connected: Arc<AtomicBool>,
     desired_fps: Arc<AtomicU32>,
     desired_bitrate_mbps: Arc<AtomicU32>,
     desired_monitor: Arc<AtomicU32>,
     force_keyframe: Arc<AtomicBool>,
 ) {
+    // Wait until DTLS/ICE connection is established so the initial IDR keyframe is never dropped.
+    while !stop.load(Ordering::Relaxed) && !peer_connected.load(Ordering::Relaxed) {
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    if stop.load(Ordering::Relaxed) {
+        return;
+    }
+
     let mut cur_mon = desired_monitor.load(Ordering::Relaxed);
     let mut capturer = match DxgiCapturer::new_for_output(cur_mon) {
         Ok(c) => c,
-        Err(_) => return,
+        Err(e) => {
+            eprintln!("[ISSH-Stream] DxgiCapturer init failed: {e}");
+            return;
+        }
     };
 
     let mut cur_w = capturer.width & !1;
@@ -881,8 +926,16 @@ fn capture_and_encode_loop(
 
     let mut encoder = match MfH264Encoder::new(cur_w, cur_h, cur_fps, cur_br * 1_000_000) {
         Ok(e) => e,
-        Err(_) => return,
+        Err(e) => {
+            eprintln!("[ISSH-Stream] MfH264Encoder init failed: {e}");
+            return;
+        }
     };
+
+    let mut last_bgra: Vec<u8> = Vec::new();
+    let mut last_w: u32 = cur_w;
+    let mut last_h: u32 = cur_h;
+    let mut last_sent_at = Instant::now() - Duration::from_secs(1);
 
     while !stop.load(Ordering::Relaxed) {
         let target_mon = desired_monitor.load(Ordering::Relaxed);
@@ -890,6 +943,7 @@ fn capture_and_encode_loop(
             if let Ok(new_cap) = DxgiCapturer::new_for_output(target_mon) {
                 capturer = new_cap;
                 cur_mon = target_mon;
+                last_bgra.clear();
                 force_keyframe.store(true, Ordering::Relaxed);
             }
         }
@@ -899,36 +953,32 @@ fn capture_and_encode_loop(
         let frame_interval = Duration::from_micros(1_000_000 / target_fps as u64);
         let started = Instant::now();
 
+        let mut encode_frame: Option<(u32, u32)> = None;
         match capturer.capture_bgra(frame_interval.as_millis().clamp(4, 33) as u32) {
             Ok(Some((bgra, w, h))) => {
-                let ew = w & !1;
-                let eh = h & !1;
-                if ew != cur_w || eh != cur_h || target_fps != cur_fps || target_br != cur_br {
-                    if let Ok(new_enc) =
-                        MfH264Encoder::new(ew, eh, target_fps, target_br * 1_000_000)
-                    {
-                        encoder = new_enc;
-                        cur_w = ew;
-                        cur_h = eh;
-                        cur_fps = target_fps;
-                        cur_br = target_br;
-                        force_keyframe.store(true, Ordering::Relaxed);
+                last_bgra.resize(bgra.len(), 0);
+                last_bgra.copy_from_slice(bgra);
+                last_w = w;
+                last_h = h;
+                encode_frame = Some((w, h));
+            }
+            Ok(None) => {
+                // Static desktop: grab an initial GDI frame if we don't have one yet,
+                // or re-send cached frame on keyframe request / 500ms keepalive.
+                if last_bgra.is_empty() {
+                    if let Ok((bgra, w, h)) = capturer.capture_gdi_bgra() {
+                        last_bgra.resize(bgra.len(), 0);
+                        last_bgra.copy_from_slice(bgra);
+                        last_w = w;
+                        last_h = h;
+                        encode_frame = Some((w, h));
                     }
-                }
-                if force_keyframe.swap(false, Ordering::Relaxed) {
-                    encoder.force_keyframe();
-                }
-                if let Ok(Some(annexb)) = encoder.encode_bgra(bgra, w, h) {
-                    let sample = Sample {
-                        data: Bytes::from(annexb),
-                        duration: frame_interval,
-                        ..Default::default()
-                    };
-                    let t = track.clone();
-                    let _ = rt.block_on(async move { t.write_sample(&sample).await });
+                } else if force_keyframe.load(Ordering::Relaxed)
+                    || last_sent_at.elapsed() >= Duration::from_millis(500)
+                {
+                    encode_frame = Some((last_w, last_h));
                 }
             }
-            Ok(None) => {}
             Err(e) if e == "DXGI_ACCESS_LOST" => {
                 std::thread::sleep(Duration::from_millis(120));
                 if let Ok(c) = DxgiCapturer::new_for_output(cur_mon) {
@@ -938,6 +988,36 @@ fn capture_and_encode_loop(
             }
             Err(_) => {
                 std::thread::sleep(Duration::from_millis(50));
+            }
+        }
+
+        if let Some((w, h)) = encode_frame {
+            let ew = w & !1;
+            let eh = h & !1;
+            if ew != cur_w || eh != cur_h || target_fps != cur_fps || target_br != cur_br {
+                if let Ok(new_enc) =
+                    MfH264Encoder::new(ew, eh, target_fps, target_br * 1_000_000)
+                {
+                    encoder = new_enc;
+                    cur_w = ew;
+                    cur_h = eh;
+                    cur_fps = target_fps;
+                    cur_br = target_br;
+                    force_keyframe.store(true, Ordering::Relaxed);
+                }
+            }
+            if force_keyframe.swap(false, Ordering::Relaxed) {
+                encoder.force_keyframe();
+            }
+            if let Ok(Some(annexb)) = encoder.encode_bgra(&last_bgra, w, h) {
+                let sample = Sample {
+                    data: Bytes::from(annexb),
+                    duration: frame_interval,
+                    ..Default::default()
+                };
+                let t = track.clone();
+                let _ = rt.block_on(async move { t.write_sample(&sample).await });
+                last_sent_at = Instant::now();
             }
         }
 

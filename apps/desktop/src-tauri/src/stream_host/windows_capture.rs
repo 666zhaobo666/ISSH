@@ -13,7 +13,9 @@ use windows::Win32::Graphics::Dxgi::{
     DXGI_ERROR_ACCESS_LOST, DXGI_ERROR_WAIT_TIMEOUT, DXGI_OUTDUPL_FRAME_INFO,
 };
 use windows::Win32::Graphics::Gdi::{
-    EnumDisplaySettingsW, DEVMODEW, ENUM_CURRENT_SETTINGS,
+    BitBlt, CreateCompatibleBitmap, CreateCompatibleDC, DeleteDC, DeleteObject,
+    EnumDisplaySettingsW, GetDC, GetDIBits, ReleaseDC, SelectObject, BITMAPINFO,
+    BITMAPINFOHEADER, BI_RGB, DEVMODEW, DIB_RGB_COLORS, ENUM_CURRENT_SETTINGS, SRCCOPY,
 };
 use windows::Win32::UI::WindowsAndMessaging::{GetSystemMetrics, SM_CXSCREEN, SM_CYSCREEN};
 
@@ -251,6 +253,67 @@ impl DxgiCapturer {
 
             self.context.Unmap(staging, 0);
             Ok(Some((&self.bgra_buf, w, h)))
+        }
+    }
+
+    /// Fallback GDI BitBlt capture of the primary screen for when DXGI AcquireNextFrame
+    /// has not yet seen a desktop change on an idle machine.
+    pub fn capture_gdi_bgra(&mut self) -> Result<(&[u8], u32, u32), String> {
+        unsafe {
+            let w = GetSystemMetrics(SM_CXSCREEN).max(1) as i32;
+            let h = GetSystemMetrics(SM_CYSCREEN).max(1) as i32;
+            let hdc_screen = GetDC(None);
+            if hdc_screen.is_invalid() {
+                return Err("GetDC failed".to_string());
+            }
+            let hdc_mem = CreateCompatibleDC(Some(hdc_screen));
+            let hbmp = CreateCompatibleBitmap(hdc_screen, w, h);
+            let old = SelectObject(hdc_mem, hbmp.into());
+            let ok = BitBlt(hdc_mem, 0, 0, w, h, Some(hdc_screen), 0, 0, SRCCOPY).is_ok();
+
+            let uw = w as u32;
+            let uh = h as u32;
+            self.bgra_buf.resize((uw * uh * 4) as usize, 0);
+
+            if ok {
+                let mut bmi = BITMAPINFO {
+                    bmiHeader: BITMAPINFOHEADER {
+                        biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32,
+                        biWidth: w,
+                        biHeight: -h, // top-down BGRA
+                        biPlanes: 1,
+                        biBitCount: 32,
+                        biCompression: BI_RGB.0,
+                        ..Default::default()
+                    },
+                    ..Default::default()
+                };
+                let lines = GetDIBits(
+                    hdc_mem,
+                    hbmp,
+                    0,
+                    uh,
+                    Some(self.bgra_buf.as_mut_ptr() as *mut _),
+                    &mut bmi,
+                    DIB_RGB_COLORS,
+                );
+                let _ = SelectObject(hdc_mem, old);
+                let _ = DeleteObject(hbmp.into());
+                let _ = DeleteDC(hdc_mem);
+                let _ = ReleaseDC(None, hdc_screen);
+                if lines == 0 {
+                    return Err("GetDIBits failed".to_string());
+                }
+                self.width = uw;
+                self.height = uh;
+                Ok((&self.bgra_buf, uw, uh))
+            } else {
+                let _ = SelectObject(hdc_mem, old);
+                let _ = DeleteObject(hbmp.into());
+                let _ = DeleteDC(hdc_mem);
+                let _ = ReleaseDC(None, hdc_screen);
+                Err("BitBlt failed".to_string())
+            }
         }
     }
 }

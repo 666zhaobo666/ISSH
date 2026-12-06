@@ -22,7 +22,7 @@ use yuv::{bgra_to_yuv_nv12, YuvBiPlanarImageMut, YuvConversionMode, YuvRange, Yu
 const CLSID_CMSH264_ENCODER_MFT: GUID = GUID::from_u128(0x6ca50344_051a_4ded_9779_a43305165e35);
 
 pub struct MfH264Encoder {
-    mft: IMFTransform,
+    mft: Option<IMFTransform>,
     width: u32,
     height: u32,
     fps: u32,
@@ -120,7 +120,7 @@ impl MfH264Encoder {
             let _ = mft.ProcessMessage(MFT_MESSAGE_NOTIFY_START_OF_STREAM, 0);
 
             Ok(Self {
-                mft,
+                mft: Some(mft),
                 width,
                 height,
                 fps,
@@ -137,9 +137,11 @@ impl MfH264Encoder {
     /// Forces the encoder to emit an immediate IDR keyframe (SPS + PPS + I-frame) on the next input.
     pub fn force_keyframe(&mut self) {
         unsafe {
-            if let Ok(codec_api) = self.mft.cast::<ICodecAPI>() {
-                let val = VARIANT::from(1u32);
-                let _ = codec_api.SetValue(&CODECAPI_AVEncVideoForceKeyFrame, &val);
+            if let Some(mft) = &self.mft {
+                if let Ok(codec_api) = mft.cast::<ICodecAPI>() {
+                    let val = VARIANT::from(1u32);
+                    let _ = codec_api.SetValue(&CODECAPI_AVEncVideoForceKeyFrame, &val);
+                }
             }
         }
     }
@@ -198,8 +200,8 @@ impl MfH264Encoder {
             let _ = sample.SetSampleTime(pts_100ns);
             let _ = sample.SetSampleDuration(duration_100ns);
 
-            self.mft
-                .ProcessInput(0, &sample, 0)
+            let mft = self.mft.as_ref().ok_or("encoder already dropped")?;
+            mft.ProcessInput(0, &sample, 0)
                 .map_err(|e| format!("ProcessInput: {e}"))?;
 
             // Drain available output sample(s)
@@ -220,9 +222,9 @@ impl MfH264Encoder {
                     pEvents: std::mem::ManuallyDrop::new(None),
                 }];
                 let mut status = 0u32;
-                let res = self.mft.ProcessOutput(0, &mut out_data, &mut status);
-                let produced = std::mem::ManuallyDrop::into_inner(out_data[0].pSample.clone());
-                let _events = std::mem::ManuallyDrop::into_inner(out_data[0].pEvents.clone());
+                let res = mft.ProcessOutput(0, &mut out_data, &mut status);
+                let produced = std::mem::ManuallyDrop::take(&mut out_data[0].pSample);
+                let _events = std::mem::ManuallyDrop::take(&mut out_data[0].pEvents);
 
                 match res {
                     Ok(()) => {
@@ -260,10 +262,43 @@ impl MfH264Encoder {
 
 impl Drop for MfH264Encoder {
     fn drop(&mut self) {
+        // Release IMFTransform BEFORE MFShutdown so MFT COM Release() runs while MF is still active.
+        drop(self.mft.take());
         unsafe {
             let _ = MFShutdown();
             if self.com_initialized {
                 CoUninitialize();
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_mf_encoder_1080p_and_144hz() {
+        for &(w, h, fps, br) in &[
+            (1920u32, 1080u32, 60u32, 15_000_000u32),
+            (1920, 1080, 144, 15_000_000),
+            (2560, 1440, 144, 30_000_000),
+        ] {
+            let res = MfH264Encoder::new(w, h, fps, br);
+            eprintln!("new({w}x{h}@{fps} {br}) -> {:?}", res.as_ref().map(|_| "OK"));
+            if let Ok(mut enc) = res {
+                let bgra = vec![0x40u8; (w * h * 4) as usize];
+                enc.force_keyframe();
+                let out1 = enc.encode_bgra(&bgra, w, h);
+                eprintln!(
+                    "  encode1 -> {:?}",
+                    out1.as_ref().map(|o| o.as_ref().map(|b| b.len()))
+                );
+                let out2 = enc.encode_bgra(&bgra, w, h);
+                eprintln!(
+                    "  encode2 -> {:?}",
+                    out2.as_ref().map(|o| o.as_ref().map(|b| b.len()))
+                );
             }
         }
     }
