@@ -192,7 +192,7 @@ impl WindowsStreamHost {
             let _ = tx.send(true);
         }
         if let Some(handle) = self.task.take() {
-            let _ = handle.await;
+            let _ = tokio::time::timeout(Duration::from_secs(2), handle).await;
         }
         self.shared.running.store(false, Ordering::Relaxed);
         self.shared.connected.store(false, Ordering::Relaxed);
@@ -394,12 +394,15 @@ async fn run_host_loop(
                     }
                 }
 
-                {
+                let drained: Vec<ActivePeer> = {
                     let mut map = peers.lock().await;
-                    for (_, peer) in map.drain() {
-                        peer.stop_flag.store(true, Ordering::Relaxed);
-                        let _ = peer.pc.close().await;
-                    }
+                    map.drain().map(|(_, p)| p).collect()
+                };
+                for peer in drained {
+                    peer.stop_flag.store(true, Ordering::Relaxed);
+                    tokio::spawn(async move {
+                        let _ = tokio::time::timeout(Duration::from_secs(2), peer.pc.close()).await;
+                    });
                 }
                 shared.active_sessions.store(0, Ordering::Relaxed);
                 shared.connected.store(false, Ordering::Relaxed);
@@ -495,11 +498,17 @@ async fn handle_signal_message(
         }
         "bye" => {
             if let Some(sid) = env.session_id {
-                if let Some(peer) = peers.lock().await.remove(&sid) {
+                let removed = {
+                    let mut map = peers.lock().await;
+                    let p = map.remove(&sid);
+                    shared.active_sessions.store(map.len(), Ordering::Relaxed);
+                    p
+                };
+                if let Some(peer) = removed {
                     peer.stop_flag.store(true, Ordering::Relaxed);
-                    let _ = peer.pc.close().await;
-                    let count = peers.lock().await.len();
-                    shared.active_sessions.store(count, Ordering::Relaxed);
+                    tokio::spawn(async move {
+                        let _ = tokio::time::timeout(Duration::from_secs(2), peer.pc.close()).await;
+                    });
                     emit_status(app, shared);
                 }
             }

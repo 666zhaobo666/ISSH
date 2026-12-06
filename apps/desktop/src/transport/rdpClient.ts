@@ -26,6 +26,7 @@ export interface RdpConnectParams {
   enableH264?: boolean;
   tlsOnly?: boolean;
   standardSecurity?: boolean;
+  downloadDir?: string;
 }
 
 export interface RdpConnectResult {
@@ -322,13 +323,62 @@ export function rdpSetClipboardText(sessionId: string, text: string): void {
   void invoke('rdp_set_clipboard_text', { sessionId, text }).catch(() => {});
 }
 
+export function rdpSyncLocalClipboard(sessionId: string, autoPaste = false): void {
+  if (!isTauriRuntime()) return;
+  void invoke('rdp_sync_local_clipboard', { sessionId, autoPaste }).catch(() => {});
+}
+
+export interface RdpDownloadDonePayload {
+  sessionId: string;
+  files: string[];
+  downloadDir: string;
+  triggeredByButton: boolean;
+}
+
 export async function rdpUploadFiles(
   sessionId: string,
   files: RdpUploadFileItem[],
-  autoPaste = true
+  autoPaste = true,
+  uploadDir?: string
 ): Promise<void> {
   if (!isTauriRuntime() || files.length === 0) return;
-  await invoke('rdp_upload_files', { sessionId, files, autoPaste });
+  await invoke('rdp_upload_files', {
+    sessionId,
+    files,
+    autoPaste,
+    uploadDir: uploadDir?.trim() || null,
+  });
+}
+
+export async function rdpDownloadSelectedFiles(
+  sessionId: string,
+  downloadDir?: string
+): Promise<void> {
+  if (!isTauriRuntime()) return;
+  await invoke('rdp_download_selected_files', {
+    sessionId,
+    downloadDir: downloadDir?.trim() || null,
+  });
+}
+
+export async function rdpSetDownloadDir(
+  sessionId: string,
+  downloadDir: string
+): Promise<void> {
+  if (!isTauriRuntime()) return;
+  await invoke('rdp_set_download_dir', { sessionId, downloadDir });
+}
+
+export async function rdpGetDefaultDownloadDir(): Promise<string> {
+  if (!isTauriRuntime()) return '';
+  return invoke<string>('rdp_get_default_download_dir');
+}
+
+export async function listenRdpDownloadDone(
+  cb: (payload: RdpDownloadDonePayload) => void
+): Promise<() => void> {
+  if (!isTauriRuntime()) return () => {};
+  return await listen<RdpDownloadDonePayload>('rdp-download-done', (ev) => cb(ev.payload));
 }
 
 export async function listenRdpStatus(

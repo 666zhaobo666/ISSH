@@ -70,6 +70,7 @@ import {
   startStreamHost,
   streamPresenceHub,
 } from './transport/streamClient';
+import { applyCloseToTrayToNative } from './utils/shellPrefs';
 import {
   listLocalShells,
   spawnLocalShell,
@@ -1833,6 +1834,9 @@ export function App() {
   }
 
   // Start P2P stream presence hub (PC & Android) and auto-resume Windows controlled host if enabled
+  useEffect(() => {
+    void applyCloseToTrayToNative();
+  }, []);
   useEffect(() => {
     if (!isTauriRuntime() || !cloudUser) {
       streamPresenceHub.stop();

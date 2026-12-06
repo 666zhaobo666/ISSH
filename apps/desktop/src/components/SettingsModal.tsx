@@ -66,6 +66,7 @@ import {
 } from '../utils/appPreferences';
 import { useI18n } from '../i18n';
 import { SettingsGeneralPanels } from './SettingsGeneralPanels';
+import { SettingsSystemPanel } from './SettingsSystemPanel';
 
 export type SettingsTab =
   | 'general'
@@ -73,6 +74,7 @@ export type SettingsTab =
   | 'terminal'
   | 'connection'
   | 'files'
+  | 'system'
   | 'providers'
   | 'skills'
   | 'permissions'
@@ -533,6 +535,17 @@ export function SettingsModal({
     { id: 'terminal' as const, label: t('settings.tab.terminal'), desc: t('settings.tab.terminalDesc'), icon: TerminalIcon, keywords: 'terminal 终端 字号 行高 光标 cursor 连字 scrollback 复制 粘贴' },
     { id: 'connection' as const, label: t('settings.tab.connection'), desc: t('settings.tab.connectionDesc'), icon: Link2, keywords: 'connection 连接 超时 timeout keepalive 保活 重连 reconnect' },
     { id: 'files' as const, label: t('settings.tab.files'), desc: t('settings.tab.filesDesc'), icon: FolderOpen, keywords: 'files 文件 sftp 路径跟随 osc7 隐藏文件 面包屑' },
+    ...(isWeb
+      ? []
+      : [
+          {
+            id: 'system' as const,
+            label: '系统与串流',
+            desc: '托盘 · 开机自启 · 被控端',
+            icon: Link2,
+            keywords: 'system 系统 托盘 tray 开机自启 autostart 串流 被控 stream 允许被控制 后台',
+          },
+        ]),
     { id: 'providers' as const, label: t('settings.tab.providers'), desc: t('settings.tab.providersDesc'), icon: Bot, keywords: 'ai provider 模型 api key openai deepseek ollama' },
     { id: 'skills' as const, label: t('settings.tab.skills'), desc: t('settings.tab.skillsDesc'), icon: Sparkles, keywords: 'skills prompt 技能 规范' },
     { id: 'permissions' as const, label: t('settings.tab.permissions'), desc: t('settings.tab.permissionsDesc'), icon: ShieldCheck, keywords: 'permissions safety 安全 权限 审批 危险命令' },
@@ -1436,6 +1449,9 @@ export function SettingsModal({
                 onChangeFeatures={onChangeFeatures}
               />
             )}
+
+            {/* TAB: SYSTEM / TRAY / AUTOSTART / STREAM HOST */}
+            {tab === 'system' && <SettingsSystemPanel />}
 
             {/* TAB 5: ACCOUNT & PROFILE EXPORT/IMPORT */}
             {tab === 'sync' && (

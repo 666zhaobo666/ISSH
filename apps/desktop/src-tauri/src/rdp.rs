@@ -1,7 +1,7 @@
 ﻿#[cfg(any(target_os = "android", target_os = "ios"))]
 use std::borrow::Cow;
 use std::collections::HashMap;
-use std::io::{Read, Seek, SeekFrom};
+use std::io::{Read, Seek, SeekFrom, Write};
 use std::net::{IpAddr, SocketAddr, UdpSocket};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -11,9 +11,9 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use base64::{engine::general_purpose::STANDARD as B64, Engine as _};
 use ironrdp_cliprdr::backend::CliprdrBackend;
 use ironrdp_cliprdr::pdu::{
-    ClipboardFormat, ClipboardFormatId, ClipboardGeneralCapabilityFlags, FileContentsFlags,
-    FileContentsRequest, FileContentsResponse, FileDescriptor, FormatDataRequest,
-    FormatDataResponse, LockDataId, OwnedFormatDataResponse,
+    ClipboardFileAttributes, ClipboardFormat, ClipboardFormatId, ClipboardGeneralCapabilityFlags,
+    FileContentsFlags, FileContentsRequest, FileContentsResponse, FileDescriptor,
+    FormatDataRequest, FormatDataResponse, LockDataId, OwnedFormatDataResponse,
 };
 use ironrdp_cliprdr::CliprdrClient;
 use ironrdp_connector::{
@@ -72,6 +72,7 @@ pub struct RdpConnectParams {
     /// "local" (play here via RDPSND), "remote" (leave on remote PC), or "none" (mute)
     pub audio_playback: Option<String>,
     pub clipboard: Option<bool>,
+    pub download_dir: Option<String>,
     pub active: Option<bool>,
     pub target_fps: Option<u16>,
     /// Color depth: 32 (default, EGFX enabled), 24, or 16 (disables EGFX like motty)
@@ -211,6 +212,15 @@ struct RdpFileProgressPayload {
 
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
+struct RdpDownloadDonePayload {
+    session_id: String,
+    files: Vec<String>,
+    download_dir: String,
+    triggered_by_button: bool,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
 struct RdpResizePayload {
     session_id: String,
     width: u16,
@@ -256,10 +266,18 @@ enum RdpCmd {
     Unicode(String),
     Combo(String),
     SetClipboardText(String),
+    SyncLocalClipboard {
+        auto_paste: bool,
+    },
     UploadFiles {
         files: Vec<RdpUploadFileItem>,
         auto_paste: bool,
+        upload_dir: Option<String>,
     },
+    DownloadSelectedFiles {
+        download_dir: Option<String>,
+    },
+    SetDownloadDir(String),
     SetActive(bool),
     SetTargetFps(u16),
     Resize {
@@ -271,7 +289,19 @@ enum RdpCmd {
 }
 
 enum ClipInternalEvent {
+    SendInitialFormatList,
+    Ready,
     RequestRemoteText(ClipboardFormatId),
+    RemoteFilesAvailable(ClipboardFormatId),
+    StartRemoteDownload {
+        files: Vec<FileDescriptor>,
+        clip_data_id: Option<u32>,
+    },
+    RemoteFileChunk {
+        stream_id: u32,
+        is_error: bool,
+        data: Vec<u8>,
+    },
     RespondFormatData(OwnedFormatDataResponse),
     RespondFileContents(FileContentsResponse<'static>),
     FormatListAccepted(bool),
@@ -1202,9 +1232,13 @@ impl CliprdrBackend for IsshCliprdrBackend {
             | ClipboardGeneralCapabilityFlags::CAN_LOCK_CLIPDATA
     }
 
-    fn on_ready(&mut self) {}
+    fn on_ready(&mut self) {
+        let _ = self.tx.send(ClipInternalEvent::Ready);
+    }
 
-    fn on_request_format_list(&mut self) {}
+    fn on_request_format_list(&mut self) {
+        let _ = self.tx.send(ClipInternalEvent::SendInitialFormatList);
+    }
 
     fn on_format_list_response(&mut self, ok: bool) {
         let _ = self.tx.send(ClipInternalEvent::FormatListAccepted(ok));
@@ -1213,7 +1247,19 @@ impl CliprdrBackend for IsshCliprdrBackend {
     fn on_process_negotiated_capabilities(&mut self, _capabilities: ClipboardGeneralCapabilityFlags) {}
 
     fn on_remote_copy(&mut self, available_formats: &[ClipboardFormat]) {
-        // Automatically pull remote UTF-16 text clipboard so user can paste locally
+        // 1. Prefer FileGroupDescriptorW when user copied file(s) on remote Windows
+        if let Some(file_fmt) = available_formats.iter().find(|f| {
+            f.name
+                .as_ref()
+                .map(|n| n.value().eq_ignore_ascii_case("FileGroupDescriptorW"))
+                .unwrap_or(false)
+        }) {
+            let _ = self
+                .tx
+                .send(ClipInternalEvent::RemoteFilesAvailable(file_fmt.id));
+            return;
+        }
+        // 2. Otherwise pull remote UTF-16 text clipboard so user can paste locally
         if let Some(fmt) = available_formats
             .iter()
             .find(|f| f.id == ClipboardFormatId::CF_UNICODETEXT)
@@ -1351,7 +1397,22 @@ impl CliprdrBackend for IsshCliprdrBackend {
         ));
     }
 
-    fn on_file_contents_response(&mut self, _response: FileContentsResponse<'_>) {}
+    fn on_remote_file_list(&mut self, files: &[FileDescriptor], clip_data_id: Option<u32>) {
+        if !files.is_empty() {
+            let _ = self.tx.send(ClipInternalEvent::StartRemoteDownload {
+                files: files.to_vec(),
+                clip_data_id,
+            });
+        }
+    }
+
+    fn on_file_contents_response(&mut self, response: FileContentsResponse<'_>) {
+        let _ = self.tx.send(ClipInternalEvent::RemoteFileChunk {
+            stream_id: response.stream_id(),
+            is_error: response.is_error(),
+            data: response.data().to_vec(),
+        });
+    }
     fn on_lock(&mut self, _data_id: LockDataId) {}
     fn on_unlock(&mut self, _data_id: LockDataId) {}
 }
@@ -1439,6 +1500,7 @@ fn combo_to_operations(combo: &str) -> Vec<Operation> {
             release(0x2e, false),
             release(0x1d, false),
         ],
+        "enter" => vec![press(0x1c, false), release(0x1c, false)],
         "ctrl_v" => vec![
             press(0x1d, false),
             press(0x2f, false),
@@ -2016,6 +2078,12 @@ pub async fn rdp_connect(
     let app_clone = app.clone();
     let sessions_arc = state.sessions.clone();
     let initial_fps = params.target_fps.unwrap_or(60).clamp(30, 360);
+    let initial_download_dir = params
+        .download_dir
+        .clone()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(default_rdp_download_dir);
 
     let _ = app.emit(
         "rdp-status",
@@ -2034,6 +2102,15 @@ pub async fn rdp_connect(
 
     tokio::spawn(async move {
         let mut pending_auto_paste = false;
+        let mut pending_upload_dir: Option<String> = None;
+        let mut clip_ready = false;
+        let mut pending_upload_descriptors: Option<Vec<FileDescriptor>> = None;
+        let mut last_synced_files: Vec<String> = Vec::new();
+        let mut last_synced_text = String::new();
+        let mut active_download_dir = initial_download_dir;
+        let mut download_triggered_by_button = false;
+        let mut next_dl_stream_id: u32 = 1;
+        let mut active_download: Option<RemoteDownloadJob> = None;
         let mut pending_resize: Option<(u32, u32, Option<u32>)> = None;
         let mut exit_err: Option<String> = None;
         let mut is_active = initial_active;
@@ -2336,6 +2413,8 @@ pub async fn rdp_connect(
                                 }
                             }
                             RdpCmd::SetClipboardText(text) => {
+                                last_synced_text = text.clone();
+                                last_synced_files.clear();
                                 *shared_clip.local_text.lock().await = text;
                                 let formats = [ClipboardFormat::new(ClipboardFormatId::CF_UNICODETEXT)];
                                 if let Some(msgs) = active_stage
@@ -2347,7 +2426,115 @@ pub async fn rdp_connect(
                                     }
                                 }
                             }
-                            RdpCmd::UploadFiles { files, auto_paste } => {
+                            RdpCmd::SyncLocalClipboard { auto_paste } => {
+                                pending_upload_dir = None;
+                                // 1. Prefer native Windows CF_HDROP files copied in local Explorer
+                                if let Some(file_paths) = read_local_clipboard_files() {
+                                    let changed = file_paths != last_synced_files;
+                                    if changed {
+                                        let mut prepared = Vec::new();
+                                        let mut descriptors = Vec::new();
+                                        for p_str in &file_paths {
+                                            let path = PathBuf::from(p_str);
+                                            if let Ok(meta) = std::fs::metadata(&path) {
+                                                if meta.is_file() {
+                                                    let size = meta.len();
+                                                    let clean_name = path
+                                                        .file_name()
+                                                        .map(|n| n.to_string_lossy().into_owned())
+                                                        .unwrap_or_else(|| p_str.clone());
+                                                    descriptors.push(
+                                                        FileDescriptor::new(clean_name.clone())
+                                                            .with_file_size(size),
+                                                    );
+                                                    prepared.push(SharedUploadFile {
+                                                        name: clean_name,
+                                                        size,
+                                                        source: LocalFileSource::Path(path),
+                                                    });
+                                                }
+                                            }
+                                        }
+                                        if !descriptors.is_empty() {
+                                            last_synced_files = file_paths;
+                                            last_synced_text.clear();
+                                            *shared_clip.upload_files.lock().await = prepared;
+                                            pending_auto_paste = auto_paste;
+                                            if clip_ready {
+                                                if let Some(msgs) = active_stage
+                                                    .get_svc_processor_mut::<CliprdrClient>()
+                                                    .and_then(|c| c.initiate_file_copy(descriptors).ok())
+                                                {
+                                                    if let Ok(frame) = active_stage.process_svc_processor_messages(msgs) {
+                                                        let _ = upgraded_framed.write_all(&frame).await;
+                                                    }
+                                                }
+                                            } else {
+                                                pending_upload_descriptors = Some(descriptors);
+                                                if let Some(msgs) = active_stage
+                                                    .get_svc_processor_mut::<CliprdrClient>()
+                                                    .and_then(|c| c.initiate_copy(&[]).ok())
+                                                {
+                                                    if let Ok(frame) = active_stage.process_svc_processor_messages(msgs) {
+                                                        let _ = upgraded_framed.write_all(&frame).await;
+                                                    }
+                                                }
+                                            }
+                                            continue;
+                                        }
+                                    } else if auto_paste {
+                                        let ops = combo_to_operations("ctrl_v");
+                                        let events = input_db.apply(ops);
+                                        if let Ok(outputs) = active_stage.process_fastpath_input(&mut image, &events) {
+                                            for out in outputs {
+                                                if let ActiveStageOutput::ResponseFrame(frame) = out {
+                                                    let _ = upgraded_framed.write_all(&frame).await;
+                                                }
+                                            }
+                                        }
+                                        continue;
+                                    }
+                                } else if let Some(txt) = read_local_clipboard_text() {
+                                    if txt != last_synced_text {
+                                        last_synced_text = txt.clone();
+                                        last_synced_files.clear();
+                                        *shared_clip.local_text.lock().await = txt;
+                                        pending_auto_paste = auto_paste;
+                                        let formats = [ClipboardFormat::new(ClipboardFormatId::CF_UNICODETEXT)];
+                                        if let Some(msgs) = active_stage
+                                            .get_svc_processor_mut::<CliprdrClient>()
+                                            .and_then(|c| c.initiate_copy(&formats).ok())
+                                        {
+                                            if let Ok(frame) = active_stage.process_svc_processor_messages(msgs) {
+                                                let _ = upgraded_framed.write_all(&frame).await;
+                                            }
+                                        }
+                                        continue;
+                                    } else if auto_paste {
+                                        let ops = combo_to_operations("ctrl_v");
+                                        let events = input_db.apply(ops);
+                                        if let Ok(outputs) = active_stage.process_fastpath_input(&mut image, &events) {
+                                            for out in outputs {
+                                                if let ActiveStageOutput::ResponseFrame(frame) = out {
+                                                    let _ = upgraded_framed.write_all(&frame).await;
+                                                }
+                                            }
+                                        }
+                                        continue;
+                                    }
+                                } else if auto_paste {
+                                    let ops = combo_to_operations("ctrl_v");
+                                    let events = input_db.apply(ops);
+                                    if let Ok(outputs) = active_stage.process_fastpath_input(&mut image, &events) {
+                                        for out in outputs {
+                                            if let ActiveStageOutput::ResponseFrame(frame) = out {
+                                                let _ = upgraded_framed.write_all(&frame).await;
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                            RdpCmd::UploadFiles { files, auto_paste, upload_dir } => {
                                 let mut prepared = Vec::new();
                                 let mut descriptors = Vec::new();
                                 for item in files {
@@ -2388,17 +2575,60 @@ pub async fn rdp_connect(
                                 }
 
                                 if !descriptors.is_empty() {
+                                    last_synced_files.clear();
+                                    pending_upload_dir = upload_dir
+                                        .map(|s| s.trim().to_string())
+                                        .filter(|s| !s.is_empty());
                                     *shared_clip.upload_files.lock().await = prepared;
                                     pending_auto_paste = auto_paste;
-                                    if let Some(msgs) = active_stage
-                                        .get_svc_processor_mut::<CliprdrClient>()
-                                        .and_then(|c| c.initiate_file_copy(descriptors).ok())
-                                    {
-                                        if let Ok(frame) = active_stage.process_svc_processor_messages(msgs) {
+                                    if clip_ready {
+                                        if let Some(msgs) = active_stage
+                                            .get_svc_processor_mut::<CliprdrClient>()
+                                            .and_then(|c| c.initiate_file_copy(descriptors).ok())
+                                        {
+                                            if let Ok(frame) = active_stage.process_svc_processor_messages(msgs) {
+                                                let _ = upgraded_framed.write_all(&frame).await;
+                                            }
+                                        }
+                                    } else {
+                                        pending_upload_descriptors = Some(descriptors);
+                                        if let Some(msgs) = active_stage
+                                            .get_svc_processor_mut::<CliprdrClient>()
+                                            .and_then(|c| c.initiate_copy(&[]).ok())
+                                        {
+                                            if let Ok(frame) = active_stage.process_svc_processor_messages(msgs) {
+                                                let _ = upgraded_framed.write_all(&frame).await;
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                            RdpCmd::DownloadSelectedFiles { download_dir } => {
+                                if let Some(d) = download_dir
+                                    .map(|s| s.trim().to_string())
+                                    .filter(|s| !s.is_empty())
+                                {
+                                    active_download_dir = d;
+                                }
+                                download_triggered_by_button = true;
+                                // Send Ctrl+C to remote Windows so selected file(s) trigger FileGroupDescriptorW
+                                let ops = combo_to_operations("ctrl_c");
+                                let events = input_db.apply(ops);
+                                if let Ok(outputs) = active_stage.process_fastpath_input(&mut image, &events) {
+                                    for out in outputs {
+                                        if let ActiveStageOutput::ResponseFrame(frame) = out {
                                             let _ = upgraded_framed.write_all(&frame).await;
                                         }
                                     }
                                 }
+                            }
+                            RdpCmd::SetDownloadDir(dir) => {
+                                let trimmed = dir.trim().to_string();
+                                active_download_dir = if trimmed.is_empty() {
+                                    default_rdp_download_dir()
+                                } else {
+                                    trimmed
+                                };
                             }
                         }
                     }
@@ -2517,10 +2747,106 @@ pub async fn rdp_connect(
                 }
                 Some(clip_ev) = clip_rx.recv() => {
                     let svc_res = match clip_ev {
+                        ClipInternalEvent::SendInitialFormatList => {
+                            active_stage
+                                .get_svc_processor_mut::<CliprdrClient>()
+                                .and_then(|c| c.initiate_copy(&[]).ok())
+                        }
+                        ClipInternalEvent::Ready => {
+                            clip_ready = true;
+                            if let Some(descs) = pending_upload_descriptors.take() {
+                                active_stage
+                                    .get_svc_processor_mut::<CliprdrClient>()
+                                    .and_then(|c| c.initiate_file_copy(descs).ok())
+                            } else {
+                                None
+                            }
+                        }
                         ClipInternalEvent::RequestRemoteText(fmt_id) => {
                             active_stage
                                 .get_svc_processor_mut::<CliprdrClient>()
                                 .and_then(|c| c.initiate_paste(fmt_id).ok())
+                        }
+                        ClipInternalEvent::RemoteFilesAvailable(fmt_id) => {
+                            active_stage
+                                .get_svc_processor_mut::<CliprdrClient>()
+                                .and_then(|c| c.initiate_paste(fmt_id).ok())
+                        }
+                        ClipInternalEvent::StartRemoteDownload { files, clip_data_id } => {
+                            let triggered = download_triggered_by_button;
+                            download_triggered_by_button = false;
+                            let mut job = RemoteDownloadJob::new(
+                                active_download_dir.clone(),
+                                clip_data_id,
+                                triggered,
+                                files,
+                            );
+                            let req_opt = job.next_request(&mut next_dl_stream_id);
+                            if let Some(req) = req_opt {
+                                active_download = Some(job);
+                                active_stage
+                                    .get_svc_processor_mut::<CliprdrClient>()
+                                    .and_then(|c| c.request_file_contents(req).ok())
+                            } else {
+                                // All files were 0-byte or directories and already created
+                                if !job.completed_paths.is_empty() {
+                                    write_local_clipboard_files(&job.completed_paths);
+                                    last_synced_files = job.completed_paths.clone();
+                                    let _ = app_clone.emit(
+                                        "rdp-download-done",
+                                        RdpDownloadDonePayload {
+                                            session_id: sid.clone(),
+                                            files: job.completed_paths,
+                                            download_dir: job.download_dir,
+                                            triggered_by_button: job.triggered_by_button,
+                                        },
+                                    );
+                                }
+                                None
+                            }
+                        }
+                        ClipInternalEvent::RemoteFileChunk {
+                            stream_id,
+                            is_error,
+                            data,
+                        } => {
+                            if let Some(mut job) = active_download.take() {
+                                if let Some(progress) = job.handle_response(stream_id, is_error, &data) {
+                                    let _ = app_clone.emit(
+                                        "rdp-file-progress",
+                                        RdpFileProgressPayload {
+                                            session_id: sid.clone(),
+                                            file_name: progress.0,
+                                            transferred: progress.1,
+                                            total: progress.2,
+                                            done: progress.3,
+                                        },
+                                    );
+                                }
+                                if let Some(req) = job.next_request(&mut next_dl_stream_id) {
+                                    active_download = Some(job);
+                                    active_stage
+                                        .get_svc_processor_mut::<CliprdrClient>()
+                                        .and_then(|c| c.request_file_contents(req).ok())
+                                } else {
+                                    if !job.completed_paths.is_empty() {
+                                        write_local_clipboard_files(&job.completed_paths);
+                                        last_synced_files = job.completed_paths.clone();
+                                        let _ = app_clone.emit(
+                                            "rdp-download-done",
+                                            RdpDownloadDonePayload {
+                                                session_id: sid.clone(),
+                                                files: job.completed_paths,
+                                                download_dir: job.download_dir,
+                                                triggered_by_button: job.triggered_by_button,
+                                            },
+                                        );
+                                    }
+                                    None
+                                }
+                            } else {
+                                None
+                            }
                         }
                         ClipInternalEvent::RespondFormatData(resp) => {
                             active_stage
@@ -2535,6 +2861,33 @@ pub async fn rdp_connect(
                         ClipInternalEvent::FormatListAccepted(ok) => {
                             if ok && pending_auto_paste {
                                 pending_auto_paste = false;
+                                // Optional: open the configured remote upload folder first (Win+R -> path -> Enter)
+                                if let Some(dir) = pending_upload_dir.take() {
+                                    let uni: Vec<FastPathInputEvent> = dir
+                                        .encode_utf16()
+                                        .flat_map(|ch| {
+                                            [
+                                                FastPathInputEvent::UnicodeKeyboardEvent(KeyboardFlags::empty(), ch),
+                                                FastPathInputEvent::UnicodeKeyboardEvent(KeyboardFlags::RELEASE, ch),
+                                            ]
+                                        })
+                                        .collect();
+                                    let steps: Vec<(Vec<FastPathInputEvent>, u64)> = vec![
+                                        (input_db.apply(combo_to_operations("win_r")).to_vec(), 800),
+                                        (uni, 300),
+                                        (input_db.apply(combo_to_operations("enter")).to_vec(), 1600),
+                                    ];
+                                    for (events, wait_ms) in steps {
+                                        if let Ok(outputs) = active_stage.process_fastpath_input(&mut image, &events) {
+                                            for out in outputs {
+                                                if let ActiveStageOutput::ResponseFrame(frame) = out {
+                                                    let _ = upgraded_framed.write_all(&frame).await;
+                                                }
+                                            }
+                                        }
+                                        tokio::time::sleep(Duration::from_millis(wait_ms)).await;
+                                    }
+                                }
                                 let ops = combo_to_operations("ctrl_v");
                                 let events = input_db.apply(ops);
                                 if let Ok(outputs) = active_stage.process_fastpath_input(&mut image, &events) {
@@ -2716,17 +3069,450 @@ pub async fn rdp_set_clipboard_text(
 }
 
 #[tauri::command]
+pub async fn rdp_sync_local_clipboard(
+    state: State<'_, RdpManager>,
+    session_id: String,
+    auto_paste: Option<bool>,
+) -> Result<(), String> {
+    let sess = state.get_session(&session_id).await?;
+    let _ = sess.cmd_tx.send(RdpCmd::SyncLocalClipboard {
+        auto_paste: auto_paste.unwrap_or(false),
+    });
+    Ok(())
+}
+
+/// Reads Windows `CF_HDROP` (copied files in Explorer) directly from the local OS clipboard.
+fn read_local_clipboard_files() -> Option<Vec<String>> {
+    #[cfg(target_os = "windows")]
+    {
+        use windows::Win32::System::DataExchange::{
+            CloseClipboard, GetClipboardData, IsClipboardFormatAvailable, OpenClipboard,
+        };
+        use windows::Win32::UI::Shell::{DragQueryFileW, HDROP};
+
+        const CF_HDROP: u32 = 15;
+        unsafe {
+            if IsClipboardFormatAvailable(CF_HDROP).is_err() {
+                return None;
+            }
+            if OpenClipboard(None).is_err() {
+                return None;
+            }
+            let result = (|| {
+                let handle = GetClipboardData(CF_HDROP).ok()?;
+                if handle.0.is_null() {
+                    return None;
+                }
+                let hdrop = HDROP(handle.0);
+                let count = DragQueryFileW(hdrop, 0xFFFF_FFFF, None);
+                if count == 0 {
+                    return None;
+                }
+                let mut paths = Vec::with_capacity(count as usize);
+                for i in 0..count {
+                    let len = DragQueryFileW(hdrop, i, None);
+                    if len == 0 {
+                        continue;
+                    }
+                    let mut buf = vec![0u16; (len + 1) as usize];
+                    let written = DragQueryFileW(hdrop, i, Some(&mut buf));
+                    if written > 0 {
+                        let s = String::from_utf16_lossy(&buf[..written as usize]);
+                        if !s.is_empty() {
+                            paths.push(s);
+                        }
+                    }
+                }
+                if paths.is_empty() {
+                    None
+                } else {
+                    Some(paths)
+                }
+            })();
+            let _ = CloseClipboard();
+            result
+        }
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        None
+    }
+}
+
+fn read_local_clipboard_text() -> Option<String> {
+    #[cfg(not(any(target_os = "android", target_os = "ios")))]
+    {
+        arboard::Clipboard::new()
+            .ok()
+            .and_then(|mut cb| cb.get_text().ok())
+            .filter(|s| !s.is_empty())
+    }
+    #[cfg(any(target_os = "android", target_os = "ios"))]
+    {
+        None
+    }
+}
+
+#[tauri::command]
 pub async fn rdp_upload_files(
     state: State<'_, RdpManager>,
     session_id: String,
     files: Vec<RdpUploadFileItem>,
     auto_paste: Option<bool>,
+    upload_dir: Option<String>,
 ) -> Result<(), String> {
     let sess = state.get_session(&session_id).await?;
     let _ = sess.cmd_tx.send(RdpCmd::UploadFiles {
         files,
         auto_paste: auto_paste.unwrap_or(true),
+        upload_dir,
     });
     Ok(())
+}
+
+#[tauri::command]
+pub async fn rdp_download_selected_files(
+    state: State<'_, RdpManager>,
+    session_id: String,
+    download_dir: Option<String>,
+) -> Result<(), String> {
+    let sess = state.get_session(&session_id).await?;
+    let _ = sess.cmd_tx.send(RdpCmd::DownloadSelectedFiles { download_dir });
+    Ok(())
+}
+
+#[tauri::command]
+pub async fn rdp_set_download_dir(
+    state: State<'_, RdpManager>,
+    session_id: String,
+    download_dir: String,
+) -> Result<(), String> {
+    let sess = state.get_session(&session_id).await?;
+    let _ = sess.cmd_tx.send(RdpCmd::SetDownloadDir(download_dir));
+    Ok(())
+}
+
+#[tauri::command]
+pub fn rdp_get_default_download_dir() -> String {
+    default_rdp_download_dir()
+}
+
+fn default_rdp_download_dir() -> String {
+    let base = std::env::var("USERPROFILE")
+        .or_else(|_| std::env::var("HOME"))
+        .unwrap_or_else(|_| ".".to_string());
+    PathBuf::from(base)
+        .join("Downloads")
+        .join("ISSH-RDP")
+        .to_string_lossy()
+        .into_owned()
+}
+
+/// Writes downloaded local file paths to the Windows OS clipboard as `CF_HDROP`
+/// so the user can immediately press Ctrl+V in local Explorer / Desktop / apps.
+fn write_local_clipboard_files(paths: &[String]) {
+    #[cfg(target_os = "windows")]
+    {
+        use windows::Win32::Foundation::HANDLE;
+        use windows::Win32::System::DataExchange::{
+            CloseClipboard, EmptyClipboard, OpenClipboard, SetClipboardData,
+        };
+        use windows::Win32::System::Memory::{GlobalAlloc, GlobalLock, GlobalUnlock, GHND};
+        use windows::Win32::UI::Shell::DROPFILES;
+
+        const CF_HDROP: u32 = 15;
+        if paths.is_empty() {
+            return;
+        }
+        let mut wide: Vec<u16> = Vec::new();
+        for p in paths {
+            wide.extend(p.encode_utf16());
+            wide.push(0);
+        }
+        wide.push(0); // double-NUL terminator
+
+        let header_size = std::mem::size_of::<DROPFILES>();
+        let total_bytes = header_size + wide.len() * 2;
+        unsafe {
+            if OpenClipboard(None).is_err() {
+                return;
+            }
+            let _ = EmptyClipboard();
+            if let Ok(hmem) = GlobalAlloc(GHND, total_bytes) {
+                let ptr = GlobalLock(hmem);
+                if !ptr.is_null() {
+                    let df = DROPFILES {
+                        pFiles: header_size as u32,
+                        pt: windows::Win32::Foundation::POINT { x: 0, y: 0 },
+                        fNC: false.into(),
+                        fWide: true.into(),
+                    };
+                    std::ptr::write(ptr as *mut DROPFILES, df);
+                    let dst = (ptr as *mut u8).add(header_size) as *mut u16;
+                    std::ptr::copy_nonoverlapping(wide.as_ptr(), dst, wide.len());
+                    let _ = GlobalUnlock(hmem);
+                    let _ = SetClipboardData(CF_HDROP, Some(HANDLE(hmem.0)));
+                }
+            }
+            let _ = CloseClipboard();
+        }
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        let _ = paths;
+    }
+}
+
+struct DownloadEntry {
+    index: i32,
+    name: String,
+    local_path: PathBuf,
+    size: Option<u64>,
+}
+
+enum DownloadStage {
+    NeedSize { stream_id: u32 },
+    Downloading {
+        stream_id: u32,
+        file: std::fs::File,
+        offset: u64,
+        total: u64,
+    },
+}
+
+struct RemoteDownloadJob {
+    download_dir: String,
+    clip_data_id: Option<u32>,
+    triggered_by_button: bool,
+    queue: Vec<DownloadEntry>,
+    cursor: usize,
+    stage: Option<DownloadStage>,
+    completed_paths: Vec<String>,
+}
+
+impl RemoteDownloadJob {
+    const CHUNK_SIZE: u32 = 256 * 1024;
+
+    fn new(
+        download_dir: String,
+        clip_data_id: Option<u32>,
+        triggered_by_button: bool,
+        files: Vec<FileDescriptor>,
+    ) -> Self {
+        let base = PathBuf::from(&download_dir);
+        let _ = std::fs::create_dir_all(&base);
+        let mut queue = Vec::new();
+        let mut completed_paths = Vec::new();
+
+        for (i, fd) in files.into_iter().enumerate() {
+            let safe_name = fd
+                .name
+                .replace([':', '*', '?', '"', '<', '>', '|'], "_")
+                .trim()
+                .to_string();
+            if safe_name.is_empty() || ironrdp_cliprdr::is_windows_device_name(&safe_name) {
+                continue;
+            }
+            let mut target = base.clone();
+            if let Some(rel) = &fd.relative_path {
+                for seg in rel.split(['\\', '/']) {
+                    let s = seg.trim();
+                    if !s.is_empty() && s != "." && s != ".." {
+                        target.push(s);
+                    }
+                }
+            }
+            let is_dir = fd
+                .attributes
+                .map(|a| a.contains(ClipboardFileAttributes::DIRECTORY))
+                .unwrap_or(false);
+            target.push(&safe_name);
+            if is_dir {
+                let _ = std::fs::create_dir_all(&target);
+                continue;
+            }
+            if let Some(parent) = target.parent() {
+                let _ = std::fs::create_dir_all(parent);
+            }
+            if fd.file_size == Some(0) {
+                if std::fs::File::create(&target).is_ok() {
+                    completed_paths.push(target.to_string_lossy().into_owned());
+                }
+                continue;
+            }
+            queue.push(DownloadEntry {
+                index: i as i32,
+                name: safe_name,
+                local_path: target,
+                size: fd.file_size,
+            });
+        }
+
+        Self {
+            download_dir,
+            clip_data_id,
+            triggered_by_button,
+            queue,
+            cursor: 0,
+            stage: None,
+            completed_paths,
+        }
+    }
+
+    fn next_request(&mut self, stream_id_gen: &mut u32) -> Option<FileContentsRequest> {
+        loop {
+            if self.cursor >= self.queue.len() {
+                return None;
+            }
+            if let Some(stage) = &mut self.stage {
+                if let DownloadStage::Downloading {
+                    stream_id,
+                    offset,
+                    total,
+                    ..
+                } = stage
+                {
+                    if *offset >= *total {
+                        let entry = &self.queue[self.cursor];
+                        self.completed_paths
+                            .push(entry.local_path.to_string_lossy().into_owned());
+                        self.stage = None;
+                        self.cursor += 1;
+                        continue;
+                    }
+                    let remain = (*total - *offset).min(Self::CHUNK_SIZE as u64) as u32;
+                    let sid = *stream_id_gen;
+                    *stream_id_gen = stream_id_gen.wrapping_add(1).max(1);
+                    *stream_id = sid;
+                    return Some(FileContentsRequest {
+                        stream_id: sid,
+                        index: self.queue[self.cursor].index,
+                        flags: FileContentsFlags::RANGE,
+                        position: *offset,
+                        requested_size: remain,
+                        data_id: self.clip_data_id,
+                    });
+                }
+                return None;
+            }
+
+            let entry = &self.queue[self.cursor];
+            if let Some(total) = entry.size {
+                match std::fs::File::create(&entry.local_path) {
+                    Ok(file) => {
+                        let sid = *stream_id_gen;
+                        *stream_id_gen = stream_id_gen.wrapping_add(1).max(1);
+                        let chunk = total.min(Self::CHUNK_SIZE as u64) as u32;
+                        let index = entry.index;
+                        self.stage = Some(DownloadStage::Downloading {
+                            stream_id: sid,
+                            file,
+                            offset: 0,
+                            total,
+                        });
+                        return Some(FileContentsRequest {
+                            stream_id: sid,
+                            index,
+                            flags: FileContentsFlags::RANGE,
+                            position: 0,
+                            requested_size: chunk,
+                            data_id: self.clip_data_id,
+                        });
+                    }
+                    Err(_) => {
+                        self.cursor += 1;
+                        continue;
+                    }
+                }
+            } else {
+                let sid = *stream_id_gen;
+                *stream_id_gen = stream_id_gen.wrapping_add(1).max(1);
+                let index = entry.index;
+                self.stage = Some(DownloadStage::NeedSize { stream_id: sid });
+                return Some(FileContentsRequest {
+                    stream_id: sid,
+                    index,
+                    flags: FileContentsFlags::SIZE,
+                    position: 0,
+                    requested_size: 8,
+                    data_id: self.clip_data_id,
+                });
+            }
+        }
+    }
+
+    fn handle_response(
+        &mut self,
+        resp_stream_id: u32,
+        is_error: bool,
+        data: &[u8],
+    ) -> Option<(String, u64, u64, bool)> {
+        let entry = self.queue.get(self.cursor)?;
+        match self.stage.take()? {
+            DownloadStage::NeedSize { stream_id } if stream_id == resp_stream_id => {
+                if is_error || data.len() < 8 {
+                    self.cursor += 1;
+                    return None;
+                }
+                let total = u64::from_le_bytes(data[0..8].try_into().ok()?);
+                if total == 0 {
+                    if std::fs::File::create(&entry.local_path).is_ok() {
+                        self.completed_paths
+                            .push(entry.local_path.to_string_lossy().into_owned());
+                    }
+                    self.cursor += 1;
+                    return Some((format!("↓ {}", entry.name), 0, 0, true));
+                }
+                if let Ok(file) = std::fs::File::create(&entry.local_path) {
+                    self.stage = Some(DownloadStage::Downloading {
+                        stream_id: 0,
+                        file,
+                        offset: 0,
+                        total,
+                    });
+                } else {
+                    self.cursor += 1;
+                }
+                None
+            }
+            DownloadStage::Downloading {
+                stream_id,
+                mut file,
+                mut offset,
+                total,
+            } if stream_id == resp_stream_id => {
+                if is_error || data.is_empty() {
+                    let _ = file.flush();
+                    self.cursor += 1;
+                    return None;
+                }
+                if file.write_all(data).is_err() {
+                    self.cursor += 1;
+                    return None;
+                }
+                offset = offset.saturating_add(data.len() as u64);
+                let done = offset >= total;
+                let name = format!("↓ {}", entry.name);
+                if done {
+                    let _ = file.flush();
+                    self.completed_paths
+                        .push(entry.local_path.to_string_lossy().into_owned());
+                    self.cursor += 1;
+                } else {
+                    self.stage = Some(DownloadStage::Downloading {
+                        stream_id,
+                        file,
+                        offset,
+                        total,
+                    });
+                }
+                Some((name, offset.min(total), total, done))
+            }
+            other => {
+                self.stage = Some(other);
+                None
+            }
+        }
+    }
 }
 

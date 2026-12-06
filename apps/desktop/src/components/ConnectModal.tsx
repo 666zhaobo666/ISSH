@@ -18,7 +18,11 @@ import {
   X,
 } from 'lucide-react';
 import type { AuthMethod, HostConfig, HostProtocol, SshKey, StreamDeviceInfo } from '@issh/core';
-import { fetchStreamDevices, streamPresenceHub } from '../transport/streamClient';
+import {
+  fetchStreamDevices,
+  getStreamHostInfo,
+  streamPresenceHub,
+} from '../transport/streamClient';
 import { JellySegmented } from './JellyControls';
 import { CustomSelect } from './CustomSelect';
 import {
@@ -62,6 +66,7 @@ export function ConnectModal({
   const [rdpColorDepth, setRdpColorDepth] = useState<16 | 24 | 32>(32);
   const [rdpAudioPlayback, setRdpAudioPlayback] = useState<'local' | 'remote' | 'none'>('local');
   const [rdpClipboard, setRdpClipboard] = useState(true);
+  const [rdpUploadDir, setRdpUploadDir] = useState('');
   const [rdpSwapMouseButtons, setRdpSwapMouseButtons] = useState(false);
   const [rdpHideToolbar, setRdpHideToolbar] = useState(false);
   const [rdpEnableH264, setRdpEnableH264] = useState(true);
@@ -81,6 +86,7 @@ export function ConnectModal({
   const [streamBitrateMbps, setStreamBitrateMbps] = useState<number>(15);
   const [streamHideToolbar, setStreamHideToolbar] = useState(true);
   const [streamDevices, setStreamDevices] = useState<StreamDeviceInfo[]>([]);
+  const [localDeviceId, setLocalDeviceId] = useState('');
   const [loadingStreamDevices, setLoadingStreamDevices] = useState(false);
   const [serialPortName, setSerialPortName] = useState('COM1');
   const [serialBaudRate, setSerialBaudRate] = useState(115200);
@@ -219,6 +225,7 @@ export function ConnectModal({
       );
       setRdpAudioPlayback(editingHost.rdp?.audioPlayback ?? 'local');
       setRdpClipboard(editingHost.rdp?.clipboard ?? true);
+      setRdpUploadDir(editingHost.rdp?.uploadDir ?? '');
       setRdpSwapMouseButtons(editingHost.rdp?.swapMouseButtons ?? false);
       setRdpHideToolbar(editingHost.rdp?.hideToolbar ?? false);
       setRdpEnableH264(editingHost.rdp?.enableH264 ?? true);
@@ -309,6 +316,7 @@ export function ConnectModal({
       setRdpColorDepth(32);
       setRdpAudioPlayback('local');
       setRdpClipboard(true);
+      setRdpUploadDir('');
       setRdpSwapMouseButtons(false);
       setRdpHideToolbar(false);
       setRdpEnableH264(true);
@@ -336,6 +344,11 @@ export function ConnectModal({
     const unsub = streamPresenceHub.subscribe((devs) => {
       setStreamDevices(devs);
     });
+    void getStreamHostInfo()
+      .then((info) => {
+        if (info.supported && info.deviceId) setLocalDeviceId(info.deviceId);
+      })
+      .catch(() => {});
     setLoadingStreamDevices(true);
     void fetchStreamDevices()
       .then((devs) => setStreamDevices(devs))
@@ -459,6 +472,7 @@ export function ConnectModal({
               colorDepth: rdpColorDepth,
               audioPlayback: rdpAudioPlayback,
               clipboard: rdpClipboard,
+              uploadDir: rdpUploadDir.trim() || undefined,
               swapMouseButtons: rdpSwapMouseButtons || undefined,
               hideToolbar: rdpHideToolbar || undefined,
               enableH264: rdpEnableH264,
@@ -747,7 +761,12 @@ export function ConnectModal({
                 <button
                   type="button"
                   onClick={() => {
-                    setLoadingStreamDevices(true);
+                    void getStreamHostInfo()
+      .then((info) => {
+        if (info.supported && info.deviceId) setLocalDeviceId(info.deviceId);
+      })
+      .catch(() => {});
+    setLoadingStreamDevices(true);
                     void fetchStreamDevices()
                       .then((devs) => setStreamDevices(devs))
                       .catch(() => {})
@@ -763,20 +782,25 @@ export function ConnectModal({
               {streamDevices.length > 0 ? (
                 <div className="max-h-36 space-y-1.5 overflow-y-auto pr-0.5">
                   {streamDevices.map((dev) => {
+                    const isSelf = Boolean(localDeviceId) && dev.deviceId === localDeviceId;
                     const selected = streamDeviceId.trim() === dev.deviceId;
                     return (
                       <button
                         key={dev.deviceId}
                         type="button"
+                        disabled={isSelf}
                         onClick={() => {
+                          if (isSelf) return;
                           setStreamDeviceId(dev.deviceId);
                           if (!name.trim()) setName(dev.name);
                           if (!osType) setOsType(dev.osType || 'windows');
                         }}
                         className={`flex w-full items-center justify-between rounded-lg border px-2.5 py-2 text-left transition ${
-                          selected
-                            ? 'border-emerald-500/60 bg-emerald-500/10'
-                            : 'border-white/10 bg-[#090d14]/70 hover:border-white/20'
+                          isSelf
+                            ? 'cursor-not-allowed border-white/5 bg-[#090d14]/40 opacity-55'
+                            : selected
+                              ? 'border-emerald-500/60 bg-emerald-500/10'
+                              : 'border-white/10 bg-[#090d14]/70 hover:border-white/20'
                         }`}
                       >
                         <div className="min-w-0">
@@ -787,6 +811,11 @@ export function ConnectModal({
                               }`}
                             />
                             <span className="truncate font-medium text-slate-100">{dev.name}</span>
+                            {isSelf && (
+                              <span className="rounded bg-sky-500/20 px-1.5 py-0.5 text-[10px] text-sky-300">
+                                本机（不可连自身）
+                              </span>
+                            )}
                             <span
                               className={`rounded px-1.5 py-0.5 text-[10px] ${
                                 dev.online
@@ -1094,6 +1123,22 @@ export function ConnectModal({
                         ]}
                       />
                     </div>
+                  </div>
+
+                  {/* Motty-style Core RDP Feature & Security Switches */}
+                  <div>
+                    <label className="mb-1 block text-slate-400">
+                      远程上传目录（目标电脑上的路径，可选）
+                    </label>
+                    <input
+                      value={rdpUploadDir}
+                      onChange={(e) => setRdpUploadDir(e.target.value)}
+                      placeholder="例如：C:\Users\Administrator\Desktop 或 shell:desktop"
+                      className="w-full rounded-lg border border-white/10 bg-[#090d14] px-3 py-2 font-mono text-slate-200 outline-none focus:border-emerald-500/60"
+                    />
+                    <p className="mt-1 text-[10px] text-slate-500">
+                      仅影响顶栏上传按钮与拖拽上传：会先在远程打开该文件夹再粘贴；留空则粘贴到远程当前焦点位置。直接 Ctrl+V 永远粘贴到你所在位置。本地下载目录请在 RDP 顶栏设置（仅本机生效，不随账号同步）。
+                    </p>
                   </div>
 
                   {/* Motty-style Core RDP Feature & Security Switches */}

@@ -698,7 +698,7 @@ export function StreamPane({
                 <Monitor className="h-6 w-6 text-rose-400" />
               )}
             </div>
-            <div className="text-sm font-medium text-white">
+            <div className="text-sm font-medium" style={{ color: '#f1f5f9' }}>
               {status === 'connecting'
                 ? `正在通过 P2P 打洞连接 ${host.name}...`
                 : status === 'disconnected'
@@ -706,7 +706,9 @@ export function StreamPane({
                   : '串流连接失败'}
             </div>
             {errorMsg && (
-              <div className="mt-1.5 max-w-md text-xs text-rose-300/90">{errorMsg}</div>
+              <div className="mt-1.5 max-w-md text-xs" style={{ color: '#fda4af' }}>
+                {errorMsg}
+              </div>
             )}
             {status !== 'connecting' && isTauriRuntime() && (
               <button

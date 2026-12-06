@@ -8,7 +8,8 @@ use windows::Win32::Media::MediaFoundation::{
     MFT_OUTPUT_DATA_BUFFER, MFT_OUTPUT_STREAM_PROVIDES_SAMPLES, MFSTARTUP_NOSOCKET,
     MF_E_TRANSFORM_NEED_MORE_INPUT, MF_LOW_LATENCY, MF_MT_AVG_BITRATE, MF_MT_FRAME_RATE,
     MF_MT_FRAME_SIZE, MF_MT_INTERLACE_MODE, MF_MT_MAJOR_TYPE, MF_MT_MPEG2_PROFILE,
-    MF_MT_SUBTYPE, MF_VERSION, CODECAPI_AVEncVideoForceKeyFrame, eAVEncH264VProfile_Main,
+    MF_MT_SUBTYPE, MF_VERSION, CODECAPI_AVEncMPVDefaultBPictureCount,
+    CODECAPI_AVEncVideoForceKeyFrame, eAVEncH264VProfile_Base,
 };
 use windows::Win32::System::Variant::VARIANT;
 use windows::Win32::System::Com::{
@@ -78,9 +79,14 @@ impl MfH264Encoder {
             out_type
                 .SetUINT64(&MF_MT_FRAME_RATE, ((fps as u64) << 32) | 1u64)
                 .map_err(|e| format!("out frame_rate: {e}"))?;
-            let _ = out_type.SetUINT32(&MF_MT_MPEG2_PROFILE, eAVEncH264VProfile_Main.0 as u32);
+            let _ = out_type.SetUINT32(&MF_MT_MPEG2_PROFILE, eAVEncH264VProfile_Base.0 as u32);
             mft.SetOutputType(0, &out_type, 0)
                 .map_err(|e| format!("SetOutputType H264: {e}"))?;
+
+            if let Ok(codec_api) = mft.cast::<ICodecAPI>() {
+                let zero_b = VARIANT::from(0u32);
+                let _ = codec_api.SetValue(&CODECAPI_AVEncMPVDefaultBPictureCount, &zero_b);
+            }
 
             // 2. Configure Input Type (NV12)
             let in_type: IMFMediaType =

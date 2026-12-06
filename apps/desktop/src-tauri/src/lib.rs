@@ -1,4 +1,5 @@
 mod local_pty;
+mod desktop_shell;
 mod metrics;
 #[cfg(target_os = "windows")]
 mod mf_h264;
@@ -168,9 +169,30 @@ async fn close_ai_window(app: tauri::AppHandle) -> Result<(), String> {
     Ok(())
 }
 
+fn shutdown_background_services(app: &tauri::AppHandle) {
+    let app = app.clone();
+    let rdp_mgr = app.state::<rdp::RdpManager>();
+    tauri::async_runtime::block_on(rdp_mgr.disconnect_all());
+    let stream_mgr = app.state::<stream_host::StreamHostManager>();
+    tauri::async_runtime::block_on(stream_mgr.stop_all());
+}
+
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     let _ = rustls::crypto::ring::default_provider().install_default();
+
+    // WebView2: expose real LAN IPs in WebRTC ICE candidates (Chromium hides them behind
+    // unresolvable mDNS `.local` names by default, which breaks same-LAN P2P with webrtc-rs host).
+    #[cfg(target_os = "windows")]
+    {
+        let extra = "--disable-features=WebRtcHideLocalIpsWithMdns";
+        let merged = match std::env::var("WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS") {
+            Ok(cur) if !cur.contains(extra) => format!("{cur} {extra}"),
+            Ok(cur) => cur,
+            Err(_) => extra.to_string(),
+        };
+        std::env::set_var("WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS", merged);
+    }
 
     let builder = tauri::Builder::default()
         .plugin(tauri_plugin_process::init())
@@ -178,6 +200,7 @@ pub fn run() {
         .manage(rdp::RdpManager::default())
         .manage(LocalPtyManager::default())
         .manage(ProtocolManager::default())
+        .manage(desktop_shell::ShellPrefs::default())
         .manage(stream_host::StreamHostManager::new());
 
     #[cfg(not(mobile))]
@@ -189,26 +212,53 @@ pub fn run() {
                 let _ = window.set_focus();
             }
         }))
+        .plugin(tauri_plugin_autostart::init(
+            tauri_plugin_autostart::MacosLauncher::LaunchAgent,
+            Some(vec!["--minimized"]),
+        ))
         .plugin(tauri_plugin_updater::Builder::new().build());
 
     builder
         .on_window_event(|window, event| {
-            if window.label() == "main" {
-                if let tauri::WindowEvent::CloseRequested { .. }
-                | tauri::WindowEvent::Destroyed = event
-                {
-                    let app = window.app_handle().clone();
-                    let rdp_mgr = app.state::<rdp::RdpManager>();
-                    tauri::async_runtime::block_on(rdp_mgr.disconnect_all());
-                    let stream_mgr = app.state::<stream_host::StreamHostManager>();
-                    tauri::async_runtime::block_on(stream_mgr.stop_all());
+            if window.label() != "main" {
+                return;
+            }
+            match event {
+                tauri::WindowEvent::CloseRequested { api, .. } => {
+                    #[cfg(not(mobile))]
+                    {
+                        let prefs = window.app_handle().state::<desktop_shell::ShellPrefs>();
+                        if prefs.close_to_tray() {
+                            // Keep sessions + stream host alive: hide to system tray instead of quitting
+                            api.prevent_close();
+                            let _ = window.hide();
+                            return;
+                        }
+                    }
+                    #[cfg(mobile)]
+                    let _ = api;
+                    shutdown_background_services(window.app_handle());
                 }
+                tauri::WindowEvent::Destroyed => {
+                    shutdown_background_services(window.app_handle());
+                }
+                _ => {}
             }
         })
         .setup(|app| {
             #[cfg(target_os = "windows")]
             if let Some(window) = app.get_webview_window("main") {
                 let _ = window_vibrancy::apply_mica(&window, Some(true));
+            }
+            #[cfg(not(mobile))]
+            {
+                desktop_shell::setup_tray(app)?;
+                // Launched by "start with system": stay in tray without flashing a window
+                if std::env::args().any(|a| a == "--minimized") {
+                    if let Some(window) = app.get_webview_window("main") {
+                        let _ = window.hide();
+                    }
+                }
             }
             Ok(())
         })
@@ -254,11 +304,18 @@ pub fn run() {
             rdp::rdp_send_unicode,
             rdp::rdp_send_combo,
             rdp::rdp_set_clipboard_text,
+            rdp::rdp_sync_local_clipboard,
             rdp::rdp_upload_files,
+            rdp::rdp_download_selected_files,
+            rdp::rdp_set_download_dir,
+            rdp::rdp_get_default_download_dir,
             stream_host::stream_host_get_info,
             stream_host::stream_host_start,
             stream_host::stream_host_stop,
             stream_host::stream_send_wol,
+            desktop_shell::app_set_close_to_tray,
+            desktop_shell::app_get_autostart,
+            desktop_shell::app_set_autostart,
             sftp::sftp_realpath,
             sftp::sftp_list,
             sftp::sftp_read,

@@ -51,7 +51,10 @@ pub fn probe_display_hardware() -> DisplayHardwareInfo {
         }
 
         if let Ok(factory) = CreateDXGIFactory1::<IDXGIFactory1>() {
-            if let Ok(adapter) = factory.EnumAdapters1(0) {
+            let mut adapter_idx = 0u32;
+            let mut fallback_gpu = String::new();
+            let mut discrete_gpu = String::new();
+            while let Ok(adapter) = factory.EnumAdapters1(adapter_idx) {
                 if let Ok(desc) = adapter.GetDesc1() {
                     let len = desc
                         .Description
@@ -59,25 +62,44 @@ pub fn probe_display_hardware() -> DisplayHardwareInfo {
                         .position(|&c| c == 0)
                         .unwrap_or(desc.Description.len());
                     let s = String::from_utf16_lossy(&desc.Description[..len]).trim().to_string();
-                    if !s.is_empty() {
-                        gpu_name = s;
-                    }
-                }
-                let mut idx = 0u32;
-                while let Ok(output) = adapter.EnumOutputs(idx) {
-                    if idx == 0 {
-                        if let Ok(odesc) = output.GetDesc() {
-                            let w = (odesc.DesktopCoordinates.right - odesc.DesktopCoordinates.left).max(0) as u32;
-                            let h = (odesc.DesktopCoordinates.bottom - odesc.DesktopCoordinates.top).max(0) as u32;
-                            if w > 0 && h > 0 {
-                                width = w;
-                                height = h;
-                            }
+                    let lower = s.to_lowercase();
+                    if !s.is_empty() && !lower.contains("microsoft basic") {
+                        if fallback_gpu.is_empty() {
+                            fallback_gpu = s.clone();
+                        }
+                        if discrete_gpu.is_empty()
+                            && (lower.contains("nvidia")
+                                || lower.contains("geforce")
+                                || lower.contains("radeon")
+                                || lower.contains("arc"))
+                        {
+                            discrete_gpu = s;
                         }
                     }
-                    monitor_count += 1;
-                    idx += 1;
                 }
+                if adapter_idx == 0 {
+                    let mut idx = 0u32;
+                    while let Ok(output) = adapter.EnumOutputs(idx) {
+                        if idx == 0 {
+                            if let Ok(odesc) = output.GetDesc() {
+                                let w = (odesc.DesktopCoordinates.right - odesc.DesktopCoordinates.left).max(0) as u32;
+                                let h = (odesc.DesktopCoordinates.bottom - odesc.DesktopCoordinates.top).max(0) as u32;
+                                if w > 0 && h > 0 {
+                                    width = w;
+                                    height = h;
+                                }
+                            }
+                        }
+                        monitor_count += 1;
+                        idx += 1;
+                    }
+                }
+                adapter_idx += 1;
+            }
+            if !discrete_gpu.is_empty() {
+                gpu_name = discrete_gpu;
+            } else if !fallback_gpu.is_empty() {
+                gpu_name = fallback_gpu;
             }
         }
     }

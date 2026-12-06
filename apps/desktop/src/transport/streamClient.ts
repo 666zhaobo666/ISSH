@@ -425,6 +425,9 @@ export class StreamViewerSession {
   private audioDc: RTCDataChannel | null = null;
   private unregisterSignal: (() => void) | null = null;
   private statsTimer: number | null = null;
+  private connectTimer: number | null = null;
+  private remoteDescSet = false;
+  private pendingRemoteCandidates: RTCIceCandidateInit[] = [];
   private lastBytes = 0;
   private lastStatsTs = 0;
   private closed = false;
@@ -515,14 +518,30 @@ export class StreamViewerSession {
       if (this.closed) return;
       const st = pc.connectionState;
       if (st === 'connected') {
+        if (this.connectTimer !== null) {
+          window.clearTimeout(this.connectTimer);
+          this.connectTimer = null;
+        }
         this.cb.onStateChange('connected');
         this.startStatsLoop();
       } else if (st === 'failed') {
-        this.cb.onStateChange('error', 'P2P NAT 打洞失败（对方可能位于严格对称型 NAT，需配置 TURN 中继）');
+        this.cb.onStateChange(
+          'error',
+          'P2P 连接建立失败（ICE 无法联通）。请检查被控端防火墙是否允许 ISSH，或配置 TURN 中继。',
+        );
       } else if (st === 'disconnected' || st === 'closed') {
         this.cb.onStateChange('disconnected');
       }
     };
+
+    // Watchdog: surface a readable error instead of hanging on "connecting" forever
+    this.connectTimer = window.setTimeout(() => {
+      if (this.closed || pc.connectionState === 'connected') return;
+      this.cb.onStateChange(
+        'error',
+        `连接超时（ICE: ${pc.iceConnectionState}，信令: ${pc.signalingState}）。被控端可能未响应或网络无法打洞。`,
+      );
+    }, 20000);
 
     this.unregisterSignal = streamPresenceHub.registerSession(this.sessionId, async (msg) => {
       if (this.closed || !this.pc) return;
@@ -530,14 +549,29 @@ export class StreamViewerSession {
       if (type === 'answer' && typeof msg.sdp === 'string') {
         try {
           await this.pc.setRemoteDescription({ type: 'answer', sdp: msg.sdp });
+          this.remoteDescSet = true;
+          // Flush candidates that raced ahead of the answer (host sends ICE right after setLocalDescription)
+          const queued = this.pendingRemoteCandidates.splice(0);
+          for (const c of queued) {
+            try {
+              await this.pc.addIceCandidate(c);
+            } catch {
+              // ignore invalid candidate
+            }
+          }
         } catch (err) {
           this.cb.onStateChange('error', `SDP 协商失败: ${String(err)}`);
         }
       } else if (type === 'ice' && msg.candidate) {
-        try {
-          await this.pc.addIceCandidate(msg.candidate as RTCIceCandidateInit);
-        } catch {
-          // ignore late/invalid candidates
+        const cand = msg.candidate as RTCIceCandidateInit;
+        if (!this.remoteDescSet) {
+          this.pendingRemoteCandidates.push(cand);
+        } else {
+          try {
+            await this.pc.addIceCandidate(cand);
+          } catch {
+            // ignore late/invalid candidates
+          }
         }
       } else if (type === 'error') {
         this.cb.onStateChange('error', String(msg.message ?? '连接被拒绝'));
@@ -685,6 +719,10 @@ export class StreamViewerSession {
   close(notifyPeer = true) {
     if (this.closed) return;
     this.closed = true;
+    if (this.connectTimer !== null) {
+      window.clearTimeout(this.connectTimer);
+      this.connectTimer = null;
+    }
     if (this.statsTimer !== null) {
       window.clearInterval(this.statsTimer);
       this.statsTimer = null;

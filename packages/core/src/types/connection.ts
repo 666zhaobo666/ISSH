@@ -54,6 +54,13 @@ export interface RdpConfig {
   audioPlayback?: RdpAudioPlayback;
   /** Enable clipboard & drag-and-drop file transfer (default true) */
   clipboard?: boolean;
+  /**
+   * Remote (target PC) folder that toolbar/drag-drop uploads are pasted into, e.g.
+   * `C:\Users\Administrator\Desktop` or `shell:desktop`. Empty = paste into current focus.
+   * Stored per host because it is a path on the *remote* machine.
+   * (Local download dir is intentionally NOT stored here: it is device-local, never synced.)
+   */
+  uploadDir?: string;
   /** Swap left and right mouse buttons (left-handed mode) */
   swapMouseButtons?: boolean;
   /** Display only the remote desktop canvas (hide RDP top bar) */

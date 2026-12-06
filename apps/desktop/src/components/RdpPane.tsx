@@ -4,7 +4,9 @@ import {
   Check,
   ChevronDown,
   Command,
+  Download,
   Eye,
+  FolderDown,
   Gauge,
   Hand,
   Keyboard,
@@ -23,11 +25,14 @@ import { isTauriRuntime } from '../transport/runtime';
 import {
   codeToRdpScancode,
   listenRdpClipboard,
+  listenRdpDownloadDone,
   listenRdpFileProgress,
   listenRdpResize,
   listenRdpStatus,
   rdpConnect,
   rdpDisconnect,
+  rdpDownloadSelectedFiles,
+  rdpGetDefaultDownloadDir,
   rdpResize,
   rdpSendCombo,
   rdpSendKey,
@@ -35,6 +40,8 @@ import {
   rdpSendUnicode,
   rdpSetActive,
   rdpSetClipboardText,
+  rdpSetDownloadDir,
+  rdpSyncLocalClipboard,
   rdpSetTargetFps,
   rdpUploadFiles,
   type RdpFileProgressPayload,
@@ -185,6 +192,29 @@ export function RdpPane({
   const audioPlayerRef = useRef<RdpAudioPlayer | null>(null);
   const desktopSizeRef = useRef<{ width: number; height: number }>({ width: 1280, height: 720 });
   const fileInputRef = useRef<HTMLInputElement>(null);
+  const [showDownloadMenu, setShowDownloadMenu] = useState(false);
+  const [downloadDir, setDownloadDir] = useState<string>(() => {
+    // Device-local only (never synced via host config): local usernames/paths differ per PC
+    try {
+      return localStorage.getItem('issh.rdp_download_dir.v1') ?? '';
+    } catch {
+      return '';
+    }
+  });
+  const uploadDirRef = useRef<string | undefined>(host.rdp?.uploadDir);
+  uploadDirRef.current = host.rdp?.uploadDir;
+  const [downloadDirDraft, setDownloadDirDraft] = useState<string>('');
+  const downloadDirRef = useRef(downloadDir);
+  downloadDirRef.current = downloadDir;
+
+  useEffect(() => {
+    if (downloadDir) return;
+    void rdpGetDefaultDownloadDir()
+      .then((def) => {
+        if (def && !downloadDirRef.current) setDownloadDir(def);
+      })
+      .catch(() => {});
+  }, [downloadDir]);
   const imeInputRef = useRef<HTMLInputElement>(null);
   const imeComposingRef = useRef(false);
   const sessionIdRef = useRef<string | null>(null);
@@ -464,6 +494,7 @@ export function RdpPane({
           scaleFactor: rdpResolution === 'auto' ? 100 : rdpScaleFactor,
           audioPlayback: rdpAudioPlayback,
           clipboard: rdpClipboard,
+          downloadDir: downloadDirRef.current || undefined,
           active: activeRef.current,
           targetFps: 60,
           colorDepth: qualityPrefs.colorDepth,
@@ -642,13 +673,17 @@ export function RdpPane({
     }
   }, [active]);
 
-  // Auto-sync local text clipboard to remote RDP session whenever the window regains focus
+  // Auto-sync local clipboard (Windows CF_HDROP files + text) whenever the window regains focus
   const lastSyncedClipRef = useRef<string>('');
   useEffect(() => {
     if (!active || status !== 'connected' || !(host.rdp?.clipboard ?? true)) return;
     const syncClipboard = () => {
       const sid = sessionIdRef.current;
       if (!sid) return;
+      if (isTauriRuntime()) {
+        rdpSyncLocalClipboard(sid, false);
+        return;
+      }
       void navigator.clipboard
         ?.readText()
         .then((txt) => {
@@ -697,6 +732,15 @@ export function RdpPane({
       }
     }).then((u) => unsubs.push(u));
 
+    void listenRdpDownloadDone((ev) => {
+      if (!activeListener || ev.sessionId !== sessionIdRef.current) return;
+      if (ev.triggeredByButton) {
+        showToast(`已下载 ${ev.files.length} 个文件到 ${ev.downloadDir}`);
+      } else {
+        showToast(`已复制 ${ev.files.length} 个远程文件（可在本地按 Ctrl+V 粘贴，同时已保存至 ${ev.downloadDir}）`);
+      }
+    }).then((u) => unsubs.push(u));
+
     return () => {
       activeListener = false;
       for (const u of unsubs) u();
@@ -725,7 +769,7 @@ export function RdpPane({
             path: p,
           }));
           try {
-            await rdpUploadFiles(sessionIdRef.current, items, true);
+            await rdpUploadFiles(sessionIdRef.current, items, true, uploadDirRef.current);
             showToast(`已发送 ${items.length} 个文件（可按 Ctrl+V 粘贴）`);
           } catch (e) {
             showToast(e instanceof Error ? e.message : '文件传输失败');
@@ -856,8 +900,13 @@ export function RdpPane({
     if (!active || viewOnlyRef.current || !sessionIdRef.current || status !== 'connected') return;
     if ((e.target as HTMLElement)?.tagName === 'INPUT') return;
 
-    // Sync local text clipboard right before Ctrl+V so pasting into Windows is seamless
-    if ((e.ctrlKey || e.metaKey) && e.code === 'KeyV') {
+    // Sync local OS clipboard (files CF_HDROP + text) right before Ctrl+V so pasting into Windows is atomic
+    if ((e.ctrlKey || e.metaKey) && e.code === 'KeyV' && (host.rdp?.clipboard ?? true)) {
+      if (isTauriRuntime()) {
+        e.preventDefault();
+        rdpSyncLocalClipboard(sessionIdRef.current, true);
+        return;
+      }
       void navigator.clipboard
         ?.readText()
         .then((txt) => {
@@ -1117,10 +1166,9 @@ export function RdpPane({
   };
 
   const handleFilePickerChange = async (e: React.ChangeEvent<HTMLInputElement>) => {
-    const fileList = e.target.files;
+    const files = Array.from(e.target.files ?? []);
     e.target.value = '';
-    if (!fileList || fileList.length === 0 || !sessionIdRef.current) return;
-    const files = Array.from(fileList);
+    if (files.length === 0 || !sessionIdRef.current) return;
     const label = files.length === 1 ? files[0].name : `${files[0].name} 等 ${files.length} 个文件`;
     const totalBytes = files.reduce((acc, f) => acc + Math.max(1, f.size), 0);
     setTransferToast({
@@ -1145,7 +1193,7 @@ export function RdpPane({
           done: false,
         });
       }
-      await rdpUploadFiles(sessionIdRef.current, items, true);
+      await rdpUploadFiles(sessionIdRef.current, items, true, uploadDirRef.current);
       showToast(`已发送 ${items.length} 个文件（若未自动粘贴，可在远程文件夹按 Ctrl+V）`);
       window.setTimeout(() => {
         setTransferToast((cur) => (cur?.fileName === label && !cur.done ? null : cur));
@@ -1168,7 +1216,7 @@ export function RdpPane({
         const dataB64 = await fileToBase64(f);
         items.push({ name: f.name, dataB64, size: f.size });
       }
-      await rdpUploadFiles(sessionIdRef.current, items, true);
+      await rdpUploadFiles(sessionIdRef.current, items, true, uploadDirRef.current);
       showToast(`已发送 ${items.length} 个文件`);
     } catch (err) {
       showToast(err instanceof Error ? err.message : '文件发送失败');
@@ -1598,10 +1646,84 @@ export function RdpPane({
               onClick={() => fileInputRef.current?.click()}
               className="rounded-md p-1.5 transition hover:bg-white/10"
               style={{ color: '#34d399' }}
-              title="传文件（也支持直接拖入画面或 Ctrl+C/V）"
+              title="上传文件到当前远程焦点目录（也支持拖入画面或 Ctrl+C/V）"
             >
               <Upload className="h-3.5 w-3.5" />
             </button>
+
+            <button
+              type="button"
+              onClick={() => {
+                if (!sessionIdRef.current) return;
+                void rdpDownloadSelectedFiles(sessionIdRef.current, downloadDirRef.current || undefined);
+                showToast('正在下载远程选中的文件...');
+              }}
+              className="rounded-md p-1.5 transition hover:bg-white/10"
+              style={{ color: '#38bdf8' }}
+              title="下载远程桌面当前选中的文件到本地下载目录（也可直接 Ctrl+C 再本地 Ctrl+V）"
+            >
+              <Download className="h-3.5 w-3.5" />
+            </button>
+
+            <div className="relative">
+              <button
+                type="button"
+                onClick={() => {
+                  setDownloadDirDraft(downloadDir);
+                  setShowDownloadMenu((v) => !v);
+                }}
+                className="rounded-md p-1.5 transition hover:bg-white/10"
+                style={{ color: showDownloadMenu ? '#38bdf8' : '#94a3b8' }}
+                title={`本地下载目录：${downloadDir || '默认 Downloads/ISSH-RDP'}`}
+              >
+                <FolderDown className="h-3.5 w-3.5" />
+              </button>
+              {showDownloadMenu && (
+                <>
+                  <div
+                    className="fixed inset-0 z-40"
+                    onClick={() => setShowDownloadMenu(false)}
+                  />
+                  <div className="absolute right-0 top-full z-50 mt-1.5 w-72 rounded-xl border border-white/15 bg-[#121824] p-3 shadow-2xl space-y-2">
+                    <div className="text-[11px] font-medium text-slate-200">
+                      RDP 本地下载目录
+                    </div>
+                    <input
+                      value={downloadDirDraft}
+                      onChange={(e) => setDownloadDirDraft(e.target.value)}
+                      placeholder="例如：D:\Downloads\RDP"
+                      className="w-full rounded-lg border border-white/15 bg-[#090d14] px-2.5 py-1.5 font-mono text-[11px] text-slate-100 outline-none focus:border-sky-500"
+                    />
+                    <div className="flex items-center justify-between gap-2 pt-0.5">
+                      <span className="text-[10px] text-slate-400">
+                        远程下载与远程复制的文件将保存于此（仅本机生效，不随账号同步）
+                      </span>
+                      <button
+                        type="button"
+                        onClick={() => {
+                          const next = downloadDirDraft.trim();
+                          setDownloadDir(next);
+                          try {
+                            if (next) localStorage.setItem('issh.rdp_download_dir.v1', next);
+                            else localStorage.removeItem('issh.rdp_download_dir.v1');
+                          } catch {
+                            // ignore
+                          }
+                          if (sessionIdRef.current) {
+                            void rdpSetDownloadDir(sessionIdRef.current, next);
+                          }
+                          setShowDownloadMenu(false);
+                          showToast(`下载目录已设为：${next || '默认目录'}`);
+                        }}
+                        className="shrink-0 rounded-md bg-sky-500 px-2.5 py-1 text-[11px] font-medium text-slate-950 hover:bg-sky-400"
+                      >
+                        保存
+                      </button>
+                    </div>
+                  </div>
+                </>
+              )}
+            </div>
 
             <button
               type="button"
