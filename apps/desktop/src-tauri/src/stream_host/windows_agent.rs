@@ -144,6 +144,7 @@ fn hash_text(s: &str) -> u64 {
 
 struct PendingUpload {
     filename: String,
+    dest_dir: Option<String>,
     chunks: Vec<u8>,
 }
 
@@ -362,6 +363,29 @@ async fn run_host_control_loop(
                                                 let _ = tx.send(reply.to_string());
                                             });
                                         }
+                                        "set_display_privacy" => {
+                                            let hide_physical = cand
+                                                .get("hidePhysical")
+                                                .and_then(|v| v.as_bool())
+                                                .unwrap_or(true);
+                                            let tx = out_tx.clone();
+                                            tokio::spawn(async move {
+                                                let _ = tokio::task::spawn_blocking(move || {
+                                                    windows_service::set_display_privacy_mode(
+                                                        hide_physical,
+                                                    )
+                                                })
+                                                .await;
+                                                let _ = tx.send(
+                                                    json!({
+                                                        "type": "ice",
+                                                        "sessionId": sid,
+                                                        "candidate": { "kind": "privacy_ok" }
+                                                    })
+                                                    .to_string(),
+                                                );
+                                            });
+                                        }
                                         "clipboard_set" => {
                                             if let Some(txt) = cand.get("text").and_then(|v| v.as_str()) {
                                                 let h = hash_text(txt);
@@ -374,14 +398,144 @@ async fn run_host_control_loop(
                                                 });
                                             }
                                         }
+                                        "check_dir" => {
+                                            let req_id = cand.get("reqId").and_then(|v| v.as_str()).unwrap_or("").to_string();
+                                            let raw_path = cand.get("path").and_then(|v| v.as_str()).unwrap_or("").trim().to_string();
+                                            let (exists, resolved) = if raw_path.is_empty() {
+                                                let def = default_transfer_dir();
+                                                let _ = std::fs::create_dir_all(&def);
+                                                (true, def.display().to_string())
+                                            } else {
+                                                let p = PathBuf::from(&raw_path);
+                                                (p.is_dir(), raw_path)
+                                            };
+                                            let _ = out_tx.send(
+                                                json!({
+                                                    "type": "ice",
+                                                    "sessionId": sid,
+                                                    "candidate": {
+                                                        "kind": "dir_check_res",
+                                                        "reqId": req_id,
+                                                        "exists": exists,
+                                                        "path": resolved,
+                                                    }
+                                                })
+                                                .to_string(),
+                                            );
+                                        }
+                                        "download_selected" => {
+                                            let tx = out_tx.clone();
+                                            tokio::spawn(async move {
+                                                let files = tokio::task::spawn_blocking(read_windows_clipboard_hdrop_files)
+                                                    .await
+                                                    .unwrap_or_default();
+                                                if files.is_empty() {
+                                                    let _ = tx.send(
+                                                        json!({
+                                                            "type": "ice",
+                                                            "sessionId": sid,
+                                                            "candidate": {
+                                                                "kind": "download_err",
+                                                                "error": "未选择文件（请先在远程电脑中选中一个或多个文件并按 Ctrl+C 复制）",
+                                                            }
+                                                        })
+                                                        .to_string(),
+                                                    );
+                                                    return;
+                                                }
+                                                let total_files = files.len();
+                                                for (idx, path) in files.into_iter().enumerate() {
+                                                    if !path.is_file() {
+                                                        continue;
+                                                    }
+                                                    let fname = path
+                                                        .file_name()
+                                                        .and_then(|s| s.to_str())
+                                                        .unwrap_or("file.bin")
+                                                        .to_string();
+                                                    let Ok(bytes) = std::fs::read(&path) else {
+                                                        continue;
+                                                    };
+                                                    if bytes.len() > 50 * 1024 * 1024 {
+                                                        let _ = tx.send(
+                                                            json!({
+                                                                "type": "ice",
+                                                                "sessionId": sid,
+                                                                "candidate": {
+                                                                    "kind": "download_err",
+                                                                    "error": format!("文件 {} 超过 50MB 单文件上限", fname),
+                                                                }
+                                                            })
+                                                            .to_string(),
+                                                        );
+                                                        continue;
+                                                    }
+                                                    let _ = tx.send(
+                                                        json!({
+                                                            "type": "ice",
+                                                            "sessionId": sid,
+                                                            "candidate": {
+                                                                "kind": "dl_file_start",
+                                                                "name": fname,
+                                                                "size": bytes.len(),
+                                                                "index": idx + 1,
+                                                                "total": total_files,
+                                                            }
+                                                        })
+                                                        .to_string(),
+                                                    );
+                                                    for chunk in bytes.chunks(48 * 1024) {
+                                                        let b64 = base64::engine::general_purpose::STANDARD.encode(chunk);
+                                                        let _ = tx.send(
+                                                            json!({
+                                                                "type": "ice",
+                                                                "sessionId": sid,
+                                                                "candidate": {
+                                                                    "kind": "dl_file_chunk",
+                                                                    "name": fname,
+                                                                    "data": b64,
+                                                                }
+                                                            })
+                                                            .to_string(),
+                                                        );
+                                                        tokio::time::sleep(Duration::from_millis(3)).await;
+                                                    }
+                                                    let _ = tx.send(
+                                                        json!({
+                                                            "type": "ice",
+                                                            "sessionId": sid,
+                                                            "candidate": {
+                                                                "kind": "dl_file_end",
+                                                                "name": fname,
+                                                            }
+                                                        })
+                                                        .to_string(),
+                                                    );
+                                                }
+                                                let _ = tx.send(
+                                                    json!({
+                                                        "type": "ice",
+                                                        "sessionId": sid,
+                                                        "candidate": { "kind": "dl_all_done" }
+                                                    })
+                                                    .to_string(),
+                                                );
+                                            });
+                                        }
                                         "file_start" => {
                                             let tid = cand.get("transferId").and_then(|v| v.as_str()).unwrap_or("").to_string();
                                             let fname = cand.get("name").and_then(|v| v.as_str()).unwrap_or("file.bin").to_string();
+                                            let dest_dir = cand
+                                                .get("destDir")
+                                                .and_then(|v| v.as_str())
+                                                .map(|s| s.trim().to_string())
+                                                .filter(|s| !s.is_empty());
                                             if !tid.is_empty() {
                                                 pending_uploads.lock().await.insert(
                                                     tid,
                                                     PendingUpload {
                                                         filename: sanitize_filename(&fname),
+                                                        dest_dir,
                                                         chunks: Vec::new(),
                                                     },
                                                 );
@@ -404,7 +558,7 @@ async fn run_host_control_loop(
                                             if let Some(up) = pending_uploads.lock().await.remove(&tid) {
                                                 let tx = out_tx.clone();
                                                 tokio::spawn(async move {
-                                                    let res = save_received_file(&up.filename, &up.chunks);
+                                                    let res = save_received_file(&up.filename, up.dest_dir.as_deref(), &up.chunks);
                                                     let reply = match res {
                                                         Ok(saved_path) => json!({
                                                             "type": "ice",
@@ -494,13 +648,64 @@ fn sanitize_filename(name: &str) -> String {
     }
 }
 
-fn save_received_file(filename: &str, data: &[u8]) -> Result<PathBuf, String> {
+fn default_transfer_dir() -> PathBuf {
     let home = std::env::var("USERPROFILE").unwrap_or_else(|_| r"C:\Users\Public".to_string());
-    let dir = PathBuf::from(home).join("Desktop").join("ISSH-Transfers");
-    std::fs::create_dir_all(&dir).map_err(|e| format!("创建接收目录失败: {e}"))?;
+    PathBuf::from(home).join("Desktop").join("ISSH-Transfers")
+}
+
+fn save_received_file(filename: &str, dest_dir: Option<&str>, data: &[u8]) -> Result<PathBuf, String> {
+    let dir = match dest_dir.map(str::trim).filter(|s| !s.is_empty()) {
+        Some(custom) => {
+            let p = PathBuf::from(custom);
+            if !p.is_dir() {
+                return Err(format!("目标上传路径不存在: {custom}"));
+            }
+            p
+        }
+        None => {
+            let d = default_transfer_dir();
+            std::fs::create_dir_all(&d).map_err(|e| format!("创建默认接收目录失败: {e}"))?;
+            d
+        }
+    };
     let target = dir.join(filename);
     std::fs::write(&target, data).map_err(|e| format!("写入文件失败: {e}"))?;
     Ok(target)
+}
+
+/// Reads file paths copied to the Windows clipboard (`CF_HDROP`, format 15) on the controlled PC.
+fn read_windows_clipboard_hdrop_files() -> Vec<PathBuf> {
+    use windows::Win32::System::DataExchange::{CloseClipboard, GetClipboardData, OpenClipboard};
+    use windows::Win32::UI::Shell::{DragQueryFileW, HDROP};
+
+    let mut result = Vec::new();
+    unsafe {
+        if OpenClipboard(None).is_err() {
+            return result;
+        }
+        if let Ok(h) = GetClipboardData(15) {
+            if !h.0.is_null() {
+                let hdrop = HDROP(h.0);
+                let count = DragQueryFileW(hdrop, 0xFFFF_FFFF, None);
+                for i in 0..count {
+                    let len = DragQueryFileW(hdrop, i, None);
+                    if len > 0 {
+                        let mut buf = vec![0u16; (len + 1) as usize];
+                        let written = DragQueryFileW(hdrop, i, Some(&mut buf));
+                        if written > 0 {
+                            let s = String::from_utf16_lossy(&buf[..written as usize]);
+                            let p = PathBuf::from(s);
+                            if p.is_file() {
+                                result.push(p);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        let _ = CloseClipboard();
+    }
+    result
 }
 
 fn probe_local_host_info() -> StreamHostInfo {

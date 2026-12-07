@@ -113,6 +113,9 @@ pub struct StreamLaunchDto {
     pub enable_gamepad: bool,
     #[serde(default)]
     pub enable_yuv444: bool,
+    #[serde(default)]
+    pub show_perf_overlay: bool,
+    pub video_codec: Option<String>,
     pub embed_bounds: Option<StreamEmbedBoundsDto>,
 }
 
@@ -441,6 +444,8 @@ pub async fn stream_client_launch(
             mute_host_audio: req.mute_host_audio,
             enable_gamepad: req.enable_gamepad,
             enable_yuv444: req.enable_yuv444,
+            show_perf_overlay: req.show_perf_overlay,
+            video_codec: req.video_codec,
             embed_bounds: req.embed_bounds.map(|b| moonlight_client::EmbedBounds {
                 x: b.x,
                 y: b.y,
@@ -477,6 +482,47 @@ pub async fn stream_client_set_bounds(bounds: StreamEmbedBoundsDto) -> Result<()
     #[cfg(not(target_os = "windows"))]
     let _ = bounds;
     Ok(())
+}
+
+#[tauri::command]
+pub async fn stream_client_focus() -> Result<(), String> {
+    #[cfg(target_os = "windows")]
+    {
+        moonlight_client::focus_embedded_window();
+    }
+    Ok(())
+}
+
+#[tauri::command]
+pub fn local_check_dir_exists(path: String) -> Result<bool, String> {
+    let trimmed = path.trim();
+    if trimmed.is_empty() {
+        return Ok(false);
+    }
+    Ok(std::path::Path::new(trimmed).is_dir())
+}
+
+#[tauri::command]
+pub fn local_save_downloaded_file(
+    dir: String,
+    filename: String,
+    data_base64: String,
+) -> Result<String, String> {
+    use base64::Engine as _;
+    let target_dir = std::path::PathBuf::from(dir.trim());
+    if !target_dir.is_dir() {
+        return Err(format!("本地保存路径不存在: {}", dir.trim()));
+    }
+    let safe_name = std::path::Path::new(&filename)
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or("file.bin");
+    let bytes = base64::engine::general_purpose::STANDARD
+        .decode(data_base64.as_bytes())
+        .map_err(|e| format!("解码下载数据失败: {e}"))?;
+    let out_path = target_dir.join(safe_name);
+    std::fs::write(&out_path, bytes).map_err(|e| format!("保存下载文件失败: {e}"))?;
+    Ok(out_path.display().to_string())
 }
 
 #[tauri::command]

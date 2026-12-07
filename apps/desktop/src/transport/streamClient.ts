@@ -74,6 +74,8 @@ export interface StreamLaunchOptions {
   muteHostAudio: boolean;
   enableGamepad: boolean;
   enableYuv444?: boolean;
+  showPerfOverlay?: boolean;
+  videoCodec?: 'auto' | 'H.264' | 'HEVC' | 'AV1';
   embedBounds?: StreamEmbedBounds;
 }
 
@@ -312,6 +314,24 @@ export async function launchStreamClient(opts: StreamLaunchOptions): Promise<voi
 export async function setStreamClientBounds(bounds: StreamEmbedBounds): Promise<void> {
   if (!isTauriRuntime()) return;
   await invoke('stream_client_set_bounds', { bounds });
+}
+
+export async function focusStreamClient(): Promise<void> {
+  if (!isTauriRuntime()) return;
+  await invoke('stream_client_focus').catch(() => {});
+}
+
+export async function checkLocalDirExists(path: string): Promise<boolean> {
+  if (!isTauriRuntime()) return true;
+  return invoke<boolean>('local_check_dir_exists', { path });
+}
+
+export async function saveLocalDownloadedFile(
+  dir: string,
+  filename: string,
+  dataBase64: string,
+): Promise<string> {
+  return invoke<string>('local_save_downloaded_file', { dir, filename, dataBase64 });
 }
 
 export async function stopStreamClient(): Promise<void> {
@@ -566,7 +586,17 @@ export const streamPresenceHub = new StreamPresenceHub();
 export interface StreamControlCallbacks {
   onClipboardFromHost?: (text: string) => void;
   onPairResult?: (ok: boolean, error?: string) => void;
+  onPrivacyApplied?: () => void;
   onFileResult?: (transferId: string, ok: boolean, pathOrError: string) => void;
+  onDownloadEvent?: (ev: {
+    kind: 'dl_file_start' | 'dl_file_chunk' | 'dl_file_end' | 'dl_all_done' | 'download_err';
+    name?: string;
+    size?: number;
+    index?: number;
+    total?: number;
+    data?: string;
+    error?: string;
+  }) => void;
   onHostDisconnected?: () => void;
 }
 
@@ -575,6 +605,7 @@ export class StreamControlSession {
   private unregister: (() => void) | null = null;
   private closed = false;
   private cb: StreamControlCallbacks;
+  private dirResolvers = new Map<string, (res: { exists: boolean; path: string }) => void>();
 
   constructor(
     private deviceId: string,
@@ -616,6 +647,31 @@ export class StreamControlSession {
             this.cb.onPairResult?.(true);
           } else if (kind === 'pair_err') {
             this.cb.onPairResult?.(false, String(cand.error ?? '自动配对失败'));
+          } else if (kind === 'privacy_ok') {
+            this.cb.onPrivacyApplied?.();
+          } else if (kind === 'dir_check_res') {
+            const reqId = String(cand.reqId ?? '');
+            const fn = this.dirResolvers.get(reqId);
+            if (fn) {
+              this.dirResolvers.delete(reqId);
+              fn({ exists: Boolean(cand.exists), path: String(cand.path ?? '') });
+            }
+          } else if (
+            kind === 'dl_file_start' ||
+            kind === 'dl_file_chunk' ||
+            kind === 'dl_file_end' ||
+            kind === 'dl_all_done' ||
+            kind === 'download_err'
+          ) {
+            this.cb.onDownloadEvent?.({
+              kind,
+              name: typeof cand.name === 'string' ? cand.name : undefined,
+              size: typeof cand.size === 'number' ? cand.size : undefined,
+              index: typeof cand.index === 'number' ? cand.index : undefined,
+              total: typeof cand.total === 'number' ? cand.total : undefined,
+              data: typeof cand.data === 'string' ? cand.data : undefined,
+              error: typeof cand.error === 'string' ? cand.error : undefined,
+            });
           } else if (kind === 'file_ok') {
             this.cb.onFileResult?.(String(cand.transferId ?? ''), true, String(cand.path ?? ''));
           } else if (kind === 'file_err') {
@@ -647,6 +703,15 @@ export class StreamControlSession {
     });
   }
 
+  sendDisplayPrivacy(hidePhysical: boolean) {
+    if (this.closed) return;
+    streamPresenceHub.sendRaw({
+      type: 'ice',
+      sessionId: this.sessionId,
+      candidate: { kind: 'set_display_privacy', hidePhysical },
+    });
+  }
+
   sendClipboard(text: string) {
     if (this.closed) return;
     streamPresenceHub.sendRaw({
@@ -656,9 +721,39 @@ export class StreamControlSession {
     });
   }
 
+  checkRemoteDir(path: string): Promise<{ exists: boolean; path: string }> {
+    if (this.closed) return Promise.resolve({ exists: false, path });
+    const reqId = `dir-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
+    return new Promise((resolve) => {
+      const timer = window.setTimeout(() => {
+        this.dirResolvers.delete(reqId);
+        resolve({ exists: true, path });
+      }, 4000);
+      this.dirResolvers.set(reqId, (res) => {
+        window.clearTimeout(timer);
+        resolve(res);
+      });
+      streamPresenceHub.sendRaw({
+        type: 'ice',
+        sessionId: this.sessionId,
+        candidate: { kind: 'check_dir', reqId, path },
+      });
+    });
+  }
+
+  requestDownloadSelected() {
+    if (this.closed) return;
+    streamPresenceHub.sendRaw({
+      type: 'ice',
+      sessionId: this.sessionId,
+      candidate: { kind: 'download_selected' },
+    });
+  }
+
   async uploadFile(
     file: File,
     onProgress?: (pct: number) => void,
+    destDir?: string,
   ): Promise<{ transferId: string }> {
     if (this.closed) throw new Error('控制通道已断开');
     if (file.size > 50 * 1024 * 1024) {
@@ -668,7 +763,12 @@ export class StreamControlSession {
     streamPresenceHub.sendRaw({
       type: 'ice',
       sessionId: this.sessionId,
-      candidate: { kind: 'file_start', transferId, name: file.name },
+      candidate: {
+        kind: 'file_start',
+        transferId,
+        name: file.name,
+        destDir: destDir?.trim() || '',
+      },
     });
 
     const buf = new Uint8Array(await file.arrayBuffer());

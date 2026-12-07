@@ -324,6 +324,7 @@ try {{
     'dd_configuration_option' = 'ensure_only_display'
     'dd_resolution_option' = 'auto'
     'dd_refresh_rate_option' = 'auto'
+    'hevc_mode' = '3'
   }}
   foreach ($k in $kv.Keys) {{
     $val = $kv[$k]
@@ -536,11 +537,23 @@ Write-Output 'PAIR_OK'
 /// (`dd_configuration_option = ensure_only_display`, `headless_mode = enabled`, `dd_resolution_option = auto`,
 /// `dd_refresh_rate_option = auto`) so Windows never duplicates a lower-res physical screen onto the virtual display.
 pub fn ensure_optimal_display_config() {
+    let _ = set_display_privacy_mode(true);
+}
+
+/// Switches the host's physical display behavior during streaming:
+/// - `hide_physical = true`  -> `ensure_only_display` (turns off host physical screen during stream: private + 1:1 native 2K/4K)
+/// - `hide_physical = false` -> `ensure_active` (keeps host physical screen turned on)
+pub fn set_display_privacy_mode(hide_physical: bool) -> Result<(), String> {
     let Some(creds) = load_host_creds() else {
-        return;
+        return Ok(());
+    };
+    let target_opt = if hide_physical {
+        "ensure_only_display"
+    } else {
+        "ensure_active"
     };
     let ps = format!(
-        r#"$ErrorActionPreference = 'SilentlyContinue'
+        r#"$ErrorActionPreference = 'Stop'
 add-type @"
 using System.Net;
 using System.Security.Cryptography.X509Certificates;
@@ -554,24 +567,33 @@ $loginBody = (@{{ username = '{user}'; password = '{pass}' }} | ConvertTo-Json -
 $null = Invoke-WebRequest -UseBasicParsing -Uri 'https://127.0.0.1:47990/api/login' -Method Post -ContentType 'application/json' -Body $loginBody -SessionVariable sess -TimeoutSec 5
 if (-not $sess) {{ exit 0 }}
 $cfg = Invoke-RestMethod -Uri 'https://127.0.0.1:47990/api/config' -WebSession $sess -TimeoutSec 5
-if ($cfg.dd_configuration_option -eq 'ensure_only_display' -and $cfg.headless_mode -eq 'enabled') {{ exit 0 }}
+if ($cfg.dd_configuration_option -eq '{target_opt}' -and $cfg.headless_mode -eq 'enabled' -and $cfg.hevc_mode -eq '3') {{ exit 0 }}
 $patch = @{{
   headless_mode = 'enabled'
-  dd_configuration_option = 'ensure_only_display'
+  dd_configuration_option = '{target_opt}'
   dd_resolution_option = 'auto'
   dd_refresh_rate_option = 'auto'
+  hevc_mode = '3'
 }} | ConvertTo-Json -Compress
 $null = Invoke-RestMethod -Uri 'https://127.0.0.1:47990/api/config' -Method Post -WebSession $sess -ContentType 'application/json' -Body $patch -TimeoutSec 5
 $null = Invoke-RestMethod -Uri 'https://127.0.0.1:47990/api/restart' -Method Post -WebSession $sess -TimeoutSec 5
+Start-Sleep -Milliseconds 1200
 "#,
         user = creds.username.replace('\'', "''"),
         pass = creds.password.replace('\'', "''"),
+        target_opt = target_opt,
     );
 
-    let _ = std::process::Command::new("powershell")
+    let out = std::process::Command::new("powershell")
         .args(["-NoProfile", "-ExecutionPolicy", "Bypass", "-Command", &ps])
         .creation_flags(CREATE_NO_WINDOW_FLAG)
-        .output();
+        .output()
+        .map_err(|e| e.to_string())?;
+    if out.status.success() {
+        Ok(())
+    } else {
+        Err(String::from_utf8_lossy(&out.stderr).trim().to_string())
+    }
 }
 
 // ============================================================================

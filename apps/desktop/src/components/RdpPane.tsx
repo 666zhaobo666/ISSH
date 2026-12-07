@@ -57,7 +57,12 @@ import {
 } from '../utils/rdpGpuRenderer';
 import { RdpAudioPlayer } from '../utils/rdpAudioPlayer';
 import { isTouchDevice } from '../utils/touchEnv';
-import { getLocalDisplayCapabilities, type LocalDisplayCapabilities } from '../transport/streamClient';
+import {
+  checkLocalDirExists,
+  getLocalDisplayCapabilities,
+  type LocalDisplayCapabilities,
+} from '../transport/streamClient';
+import { RemoteTransferModal, type TransferProgressItem } from './RemoteTransferModal';
 
 interface RdpPaneProps {
   host: HostConfig;
@@ -280,6 +285,15 @@ export function RdpPane({
   const [draggingFiles, setDraggingFiles] = useState(false);
   const [transferToast, setTransferToast] = useState<RdpFileProgressPayload | null>(null);
   const [infoToast, setInfoToast] = useState<string | null>(null);
+  const [rdpTransferModal, setRdpTransferModal] = useState<'upload' | 'download' | null>(null);
+  const [rdpUploadDirInput, setRdpUploadDirInput] = useState<string>(
+    () => host.rdp?.uploadDir ?? '',
+  );
+  const [rdpModalBusy, setRdpModalBusy] = useState(false);
+  const [rdpModalError, setRdpModalError] = useState<string | null>(null);
+  const [rdpModalDone, setRdpModalDone] = useState<string | null>(null);
+  const [rdpModalProgress, setRdpModalProgress] = useState<TransferProgressItem[]>([]);
+  const rdpDlTimeoutRef = useRef<number | null>(null);
 
   // Mobile / Touch state (Windows App + UU 远程 dual-mode, persisted)
   const touchModeEnv = isMobile || isTouchDevice();
@@ -733,6 +747,30 @@ export function RdpPane({
     void listenRdpFileProgress((prog) => {
       if (!activeListener || prog.sessionId !== sessionIdRef.current) return;
       setTransferToast(prog);
+      if (rdpDlTimeoutRef.current !== null) {
+        window.clearTimeout(rdpDlTimeoutRef.current);
+        rdpDlTimeoutRef.current = null;
+      }
+      const pct =
+        prog.total > 0
+          ? Math.min(100, Math.round((prog.transferred / prog.total) * 100))
+          : prog.done
+            ? 100
+            : 25;
+      setRdpModalProgress((prev) => {
+        const idx = prev.findIndex((p) => p.name === prog.fileName);
+        const entry: TransferProgressItem = {
+          name: prog.fileName,
+          pct: prog.done ? 100 : pct,
+          status: prog.done ? 'done' : 'active',
+        };
+        if (idx >= 0) {
+          const copy = [...prev];
+          copy[idx] = entry;
+          return copy;
+        }
+        return [...prev, entry];
+      });
       if (prog.done) {
         window.setTimeout(() => {
           setTransferToast((cur) => (cur?.fileName === prog.fileName && cur.done ? null : cur));
@@ -742,6 +780,12 @@ export function RdpPane({
 
     void listenRdpDownloadDone((ev) => {
       if (!activeListener || ev.sessionId !== sessionIdRef.current) return;
+      if (rdpDlTimeoutRef.current !== null) {
+        window.clearTimeout(rdpDlTimeoutRef.current);
+        rdpDlTimeoutRef.current = null;
+      }
+      setRdpModalBusy(false);
+      setRdpModalDone(`下载完成！已保存 ${ev.files.length} 个文件至：${ev.downloadDir}`);
       if (ev.triggeredByButton) {
         showToast(`已下载 ${ev.files.length} 个文件到 ${ev.downloadDir}`);
       } else {
@@ -1657,10 +1701,15 @@ export function RdpPane({
 
             <button
               type="button"
-              onClick={() => fileInputRef.current?.click()}
+              onClick={() => {
+                setRdpModalError(null);
+                setRdpModalDone(null);
+                setRdpModalProgress([]);
+                setRdpTransferModal('upload');
+              }}
               className="rounded-md p-1.5 transition hover:bg-white/10"
               style={{ color: '#34d399' }}
-              title="上传文件到当前远程焦点目录（也支持拖入画面或 Ctrl+C/V）"
+              title="上传文件到远程电脑（支持拖入多选）"
             >
               <Upload className="h-3.5 w-3.5" />
             </button>
@@ -1668,13 +1717,14 @@ export function RdpPane({
             <button
               type="button"
               onClick={() => {
-                if (!sessionIdRef.current) return;
-                void rdpDownloadSelectedFiles(sessionIdRef.current, downloadDirRef.current || undefined);
-                showToast('正在下载远程选中的文件...');
+                setRdpModalError(null);
+                setRdpModalDone(null);
+                setRdpModalProgress([]);
+                setRdpTransferModal('download');
               }}
               className="rounded-md p-1.5 transition hover:bg-white/10"
               style={{ color: '#38bdf8' }}
-              title="下载远程桌面当前选中的文件到本地下载目录（也可直接 Ctrl+C 再本地 Ctrl+V）"
+              title="从远程电脑批量下载选中文件"
             >
               <Download className="h-3.5 w-3.5" />
             </button>
@@ -2219,6 +2269,96 @@ export function RdpPane({
           )}
         </div>
       )}
+
+      <RemoteTransferModal
+        open={rdpTransferModal !== null}
+        mode={rdpTransferModal ?? 'upload'}
+        defaultPath={rdpTransferModal === 'upload' ? rdpUploadDirInput : downloadDir}
+        pathLabel={rdpTransferModal === 'upload' ? '远程目标上传路径（可选）' : '本机下载保存路径'}
+        pathPlaceholder={
+          rdpTransferModal === 'upload'
+            ? '留空将粘贴到远程桌面当前焦点文件夹'
+            : '例如 C:\\Users\\你的用户名\\Downloads'
+        }
+        pathHint={
+          rdpTransferModal === 'upload'
+            ? 'RDP 协议将通过剪贴板通道把多选文件直接上传到远程当前焦点窗口/桌面'
+            : '下载前会自动校验本机路径是否存在'
+        }
+        busy={rdpModalBusy}
+        error={rdpModalError}
+        doneMessage={rdpModalDone}
+        progressItems={rdpModalProgress}
+        onClose={() => {
+          if (rdpDlTimeoutRef.current !== null) {
+            window.clearTimeout(rdpDlTimeoutRef.current);
+            rdpDlTimeoutRef.current = null;
+          }
+          setRdpTransferModal(null);
+        }}
+        onChangePath={(v) => {
+          if (rdpTransferModal === 'upload') setRdpUploadDirInput(v);
+          else {
+            setDownloadDir(v);
+            try {
+              if (v.trim()) localStorage.setItem('issh.rdp_download_dir.v1', v.trim());
+            } catch {
+              // ignore
+            }
+          }
+        }}
+        onStartUpload={async (files) => {
+          if (!sessionIdRef.current) {
+            setRdpModalError('RDP 会话未连接');
+            return;
+          }
+          setRdpModalBusy(true);
+          setRdpModalError(null);
+          setRdpModalDone(null);
+          setRdpModalProgress(files.map((f) => ({ name: f.name, pct: 10, status: 'active' })));
+          try {
+            const payload: RdpUploadFileItem[] = [];
+            for (const f of files) {
+              const buf = new Uint8Array(await f.arrayBuffer());
+              let bin = '';
+              for (let i = 0; i < buf.length; i++) bin += String.fromCharCode(buf[i]);
+              payload.push({ name: f.name, dataB64: btoa(bin) });
+            }
+            await rdpUploadFiles(sessionIdRef.current, payload);
+            setRdpModalProgress(files.map((f) => ({ name: f.name, pct: 100, status: 'done' })));
+            setRdpModalDone(`已推送 ${files.length} 个文件到远程桌面，正在自动粘贴`);
+          } catch (err) {
+            setRdpModalError(err instanceof Error ? err.message : String(err));
+          } finally {
+            setRdpModalBusy(false);
+          }
+        }}
+        onStartDownload={async (targetPath) => {
+          if (!sessionIdRef.current) {
+            setRdpModalError('RDP 会话未连接');
+            return;
+          }
+          const trimmed = targetPath.trim();
+          if (trimmed) {
+            const ok = await checkLocalDirExists(trimmed).catch(() => false);
+            if (!ok) {
+              setRdpModalError(`本机保存路径不存在：${trimmed}`);
+              return;
+            }
+            void rdpSetDownloadDir(sessionIdRef.current, trimmed);
+          }
+          setRdpModalBusy(true);
+          setRdpModalError(null);
+          setRdpModalDone(null);
+          setRdpModalProgress([]);
+          void rdpDownloadSelectedFiles(sessionIdRef.current, trimmed || undefined);
+          if (rdpDlTimeoutRef.current !== null) window.clearTimeout(rdpDlTimeoutRef.current);
+          rdpDlTimeoutRef.current = window.setTimeout(() => {
+            setRdpModalBusy(false);
+            setRdpModalError('未选择文件（请先在远程桌面选中一个或多个文件并按 Ctrl+C 复制）');
+          }, 3000);
+        }}
+      />
     </div>
   );
 }

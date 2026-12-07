@@ -1,16 +1,20 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import { getCurrentWindow } from '@tauri-apps/api/window';
 import {
-  Check,
   ClipboardCopy,
+  Download,
+  Eye,
+  EyeOff,
   Gamepad2,
+  Gauge,
   Loader2,
   Maximize2,
   Minimize2,
   Monitor,
   Play,
   RefreshCw,
+  SlidersHorizontal,
   Square,
+  Unplug,
   Upload,
   Volume2,
   VolumeX,
@@ -18,10 +22,14 @@ import {
 } from 'lucide-react';
 import type { ConnectionStatus, HostConfig } from '@issh/core';
 import { JellySwitch } from './JellyControls';
+import { RemoteTransferModal, type TransferProgressItem } from './RemoteTransferModal';
 import { isTauriRuntime } from '../transport/runtime';
+import { rdpGetDefaultDownloadDir } from '../transport/rdpClient';
 import {
+  checkLocalDirExists,
   checkStreamPair,
   ensureStreamClientReady,
+  focusStreamClient,
   getLocalDisplayCapabilities,
   launchStreamClient,
   listenStreamClientStatus,
@@ -29,6 +37,7 @@ import {
   listenStreamPairPin,
   listenStreamSessionEnded,
   readLocalClipboardText,
+  saveLocalDownloadedFile,
   setStreamClientBounds,
   startStreamAutoPair,
   stopStreamClient,
@@ -48,8 +57,8 @@ interface StreamPaneProps {
 }
 
 interface StreamPrefs {
-  resolution: string; // 'auto' | '1920x1080' | '2560x1440' | ...
-  fps: number; // 0 = auto (local max)
+  resolution: string;
+  fps: number;
   bitrateMbps: number;
   displayMode: 'embedded' | 'borderless' | 'fullscreen' | 'windowed';
   enableAudio: boolean;
@@ -57,6 +66,9 @@ interface StreamPrefs {
   enableGamepad: boolean;
   enableClipboard: boolean;
   enableYuv444: boolean;
+  showPerfOverlay: boolean;
+  videoCodec: 'auto' | 'H.264' | 'HEVC' | 'AV1';
+  hidePhysicalDisplay: boolean;
 }
 
 function loadStreamPrefs(hostId: string): StreamPrefs {
@@ -73,6 +85,9 @@ function loadStreamPrefs(hostId: string): StreamPrefs {
         enableGamepad: true,
         enableClipboard: true,
         enableYuv444: false,
+        showPerfOverlay: false,
+        videoCodec: 'auto',
+        hidePhysicalDisplay: true,
         ...(JSON.parse(raw) as Partial<StreamPrefs>),
       };
     }
@@ -89,6 +104,9 @@ function loadStreamPrefs(hostId: string): StreamPrefs {
     enableGamepad: true,
     enableClipboard: true,
     enableYuv444: false,
+    showPerfOverlay: false,
+    videoCodec: 'auto',
+    hidePhysicalDisplay: true,
   };
 }
 
@@ -112,12 +130,12 @@ const STANDARD_RES_PRESETS: Array<[number, number]> = [
 ];
 
 export function StreamPane({ host, active, isMobile, onStatusChange }: StreamPaneProps) {
-  // Configure-first: do NOT auto-connect when entering the tab
   const [status, setStatus] = useState<ConnectionStatus>('disconnected');
   const [stageText, setStageText] = useState<string>('请确认以下串流参数后，点击「开始串流连接」');
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
   const [streaming, setStreaming] = useState(false);
   const [isFullscreen, setIsFullscreen] = useState(false);
+  const [toolbarHidden, setToolbarHidden] = useState(false);
   const [caps, setCaps] = useState<LocalDisplayCapabilities | null>(null);
   const [remoteMeta, setRemoteMeta] = useState<RemoteHostHandshakeMeta | null>(null);
   const [activeHostIp, setActiveHostIp] = useState<string>('');
@@ -125,18 +143,42 @@ export function StreamPane({ host, active, isMobile, onStatusChange }: StreamPan
   const [activeDimsLabel, setActiveDimsLabel] = useState<string>('');
   const [prefs, setPrefs] = useState<StreamPrefs>(() => loadStreamPrefs(host.id));
 
-  // File upload state
-  const fileInputRef = useRef<HTMLInputElement | null>(null);
-  const viewportRef = useRef<HTMLDivElement | null>(null);
-  const [uploadProgress, setUploadProgress] = useState<number | null>(null);
-  const [transferToast, setTransferToast] = useState<string | null>(null);
+  // Upload / Download modal state
+  const [transferModal, setTransferModal] = useState<'upload' | 'download' | null>(null);
+  const [uploadDir, setUploadDir] = useState<string>(() => {
+    try {
+      return localStorage.getItem(`issh.stream.uploadDir.${host.id}`) ?? '';
+    } catch {
+      return '';
+    }
+  });
+  const [downloadDir, setDownloadDir] = useState<string>(() => {
+    try {
+      return localStorage.getItem('issh.stream.downloadDir.v1') ?? '';
+    } catch {
+      return '';
+    }
+  });
+  const [transferBusy, setTransferBusy] = useState(false);
+  const [transferError, setTransferError] = useState<string | null>(null);
+  const [transferDone, setTransferDone] = useState<string | null>(null);
+  const [progressItems, setProgressItems] = useState<TransferProgressItem[]>([]);
+  const [toolbarBadge, setToolbarBadge] = useState<string | null>(null);
 
+  const containerRef = useRef<HTMLDivElement | null>(null);
+  const viewportRef = useRef<HTMLDivElement | null>(null);
   const controlRef = useRef<StreamControlSession | null>(null);
   const lastClipRef = useRef<string>('');
   const prefsRef = useRef(prefs);
   prefsRef.current = prefs;
+  const downloadDirRef = useRef(downloadDir);
+  downloadDirRef.current = downloadDir;
   const onStatusChangeRef = useRef(onStatusChange);
   onStatusChangeRef.current = onStatusChange;
+
+  // Download reassembly buffers (per filename)
+  const dlBuffersRef = useRef<Map<string, { chunks: string[]; size: number }>>(new Map());
+  const dlSavedCountRef = useRef<number>(0);
 
   const updatePrefs = (patch: Partial<StreamPrefs>) => {
     setPrefs((prev) => {
@@ -146,14 +188,31 @@ export function StreamPane({ host, active, isMobile, onStatusChange }: StreamPan
     });
   };
 
-  // Load local display capabilities quietly on mount (without auto-connecting)
   useEffect(() => {
     void getLocalDisplayCapabilities()
       .then((localCaps) => setCaps(localCaps))
       .catch(() => {});
+    if (!downloadDir) {
+      void rdpGetDefaultDownloadDir()
+        .then((dir) => {
+          if (dir) setDownloadDir(dir);
+        })
+        .catch(() => {});
+    }
+  }, [downloadDir]);
+
+  // Listen for browser fullscreenchange so ESC exits cleanly and recalculates bounds
+  useEffect(() => {
+    const onFsChange = () => {
+      const fs = Boolean(document.fullscreenElement);
+      setIsFullscreen(fs);
+      if (fs) setToolbarHidden(true);
+      else setToolbarHidden(false);
+    };
+    document.addEventListener('fullscreenchange', onFsChange);
+    return () => document.removeEventListener('fullscreenchange', onFsChange);
   }, []);
 
-  // Filtered resolution options: never exceed controller's max physical resolution
   const resolutionOptions = useMemo(() => {
     const curW = caps?.currentWidth ?? 1920;
     const curH = caps?.currentHeight ?? 1080;
@@ -179,7 +238,6 @@ export function StreamPane({ host, active, isMobile, onStatusChange }: StreamPan
     return opts;
   }, [caps]);
 
-  // Filtered refresh rate options: never exceed controller's max refresh rate (supports 144/165/240/360Hz+)
   const refreshRateOptions = useMemo(() => {
     const maxHz = caps?.maxRefreshRate ?? 60;
     const set = new Set<number>([30, 60, 90, 120, 144, 165, 180, 240, 360, 480]);
@@ -198,52 +256,58 @@ export function StreamPane({ host, active, isMobile, onStatusChange }: StreamPan
     ];
   }, [caps]);
 
-  const computeViewportBounds = useCallback(
-    (visible: boolean): StreamEmbedBounds => {
-      const el = viewportRef.current;
-      const dpr = window.devicePixelRatio || 1;
-      if (!el) {
-        return { x: 0, y: 80, width: Math.round(window.innerWidth * dpr), height: Math.round((window.innerHeight - 80) * dpr), visible };
-      }
-      const rect = el.getBoundingClientRect();
+  const computeViewportBounds = useCallback((visible: boolean): StreamEmbedBounds => {
+    const el = viewportRef.current;
+    const dpr = window.devicePixelRatio || 1;
+    if (!el) {
       return {
-        x: Math.round(rect.left * dpr),
-        y: Math.round(rect.top * dpr),
-        width: Math.max(0, Math.round(rect.width * dpr)),
-        height: Math.max(0, Math.round(rect.height * dpr)),
+        x: 0,
+        y: 80,
+        width: Math.round(window.innerWidth * dpr),
+        height: Math.round((window.innerHeight - 80) * dpr),
         visible,
       };
-    },
-    [],
-  );
+    }
+    const rect = el.getBoundingClientRect();
+    return {
+      x: Math.round(rect.left * dpr),
+      y: Math.round(rect.top * dpr),
+      width: Math.max(0, Math.round(rect.width * dpr)),
+      height: Math.max(0, Math.round(rect.height * dpr)),
+      visible,
+    };
+  }, []);
+
+  // Hide embedded Win32 child window whenever a modal is open so HTML modals are never occluded!
+  const shouldShowEmbedded = active && transferModal === null;
 
   const syncBounds = useCallback(
     (visibleOverride?: boolean) => {
       if (!streaming || prefsRef.current.displayMode !== 'embedded') return;
-      const vis = visibleOverride ?? active;
+      const vis = visibleOverride ?? shouldShowEmbedded;
       void setStreamClientBounds(computeViewportBounds(vis)).catch(() => {});
     },
-    [active, computeViewportBounds, streaming],
+    [computeViewportBounds, shouldShowEmbedded, streaming],
   );
 
-  // Continuously sync embedded native window bounds with ISSH viewport & tab visibility
   useEffect(() => {
     if (!streaming || prefs.displayMode !== 'embedded') return;
-    syncBounds(active);
-    const raf = window.requestAnimationFrame(() => syncBounds(active));
+    syncBounds(shouldShowEmbedded);
+    const raf = window.requestAnimationFrame(() => syncBounds(shouldShowEmbedded));
 
-    const onResize = () => syncBounds(active);
+    const onResize = () => syncBounds(shouldShowEmbedded);
     window.addEventListener('resize', onResize);
 
     let ro: ResizeObserver | null = null;
     if (viewportRef.current && typeof ResizeObserver !== 'undefined') {
-      ro = new ResizeObserver(() => syncBounds(active));
+      ro = new ResizeObserver(() => syncBounds(shouldShowEmbedded));
       ro.observe(viewportRef.current);
     }
 
     let unlistenReady: (() => void) | null = null;
     void listenStreamEmbeddedReady(() => {
-      syncBounds(active);
+      syncBounds(shouldShowEmbedded);
+      if (shouldShowEmbedded) void focusStreamClient();
     }).then((fn) => {
       unlistenReady = fn;
     });
@@ -254,7 +318,7 @@ export function StreamPane({ host, active, isMobile, onStatusChange }: StreamPan
       ro?.disconnect();
       unlistenReady?.();
     };
-  }, [streaming, prefs.displayMode, active, syncBounds]);
+  }, [streaming, prefs.displayMode, shouldShowEmbedded, toolbarHidden, isFullscreen, syncBounds]);
 
   const resolveEffectiveDisplay = useCallback(
     (p: StreamPrefs, c: LocalDisplayCapabilities | null) => {
@@ -280,15 +344,21 @@ export function StreamPane({ host, active, isMobile, onStatusChange }: StreamPan
   );
 
   const launchNativeWindow = useCallback(
-    async (hostIp: string, appName: string, c: LocalDisplayCapabilities | null) => {
-      const p = prefsRef.current;
+    async (
+      hostIp: string,
+      appName: string,
+      c: LocalDisplayCapabilities | null,
+      overridePrefs?: Partial<StreamPrefs>,
+    ) => {
+      const p = { ...prefsRef.current, ...(overridePrefs ?? {}) };
       const { width, height, fps } = resolveEffectiveDisplay(p, c);
       setActiveDimsLabel(`${width}×${height} @ ${fps}Hz`);
       setStageText(`正在启动高刷串流 (${width}×${height} @ ${fps}Hz)...`);
 
-      // Switch to embedded viewport first so we can measure its exact rectangle
       setStreaming(true);
-      await new Promise((r) => window.requestAnimationFrame(() => window.requestAnimationFrame(r)));
+      await new Promise((r) =>
+        window.requestAnimationFrame(() => window.requestAnimationFrame(r)),
+      );
 
       const embedBounds =
         p.displayMode === 'embedded' ? computeViewportBounds(true) : undefined;
@@ -305,6 +375,8 @@ export function StreamPane({ host, active, isMobile, onStatusChange }: StreamPan
         muteHostAudio: p.muteHostAudio,
         enableGamepad: p.enableGamepad,
         enableYuv444: p.enableYuv444,
+        showPerfOverlay: p.showPerfOverlay,
+        videoCodec: p.videoCodec,
         embedBounds,
       });
       setStatus('connected');
@@ -347,6 +419,7 @@ export function StreamPane({ host, active, isMobile, onStatusChange }: StreamPan
 
       setStageText('正在连接目标主机控制通道...');
       let hostPairError: string | null = null;
+      let resolvePrivacy: (() => void) | null = null;
       const ctrl = new StreamControlSession(deviceId, host.stream?.accessCode, {
         onClipboardFromHost: (text) => {
           if (!prefsRef.current.enableClipboard) return;
@@ -363,15 +436,85 @@ export function StreamPane({ host, active, isMobile, onStatusChange }: StreamPan
             setStageText(`被控端自动认证异常：${err}`);
           }
         },
+        onPrivacyApplied: () => {
+          resolvePrivacy?.();
+          resolvePrivacy = null;
+        },
         onFileResult: (_tid, ok, pathOrErr) => {
-          setUploadProgress(null);
-          setTransferToast(
-            ok ? `文件已发送至远程电脑：${pathOrErr}` : `文件发送失败：${pathOrErr}`,
-          );
-          window.setTimeout(() => setTransferToast(null), 5000);
+          if (!ok) {
+            setTransferError(pathOrErr);
+          }
+        },
+        onDownloadEvent: (ev) => {
+          if (ev.kind === 'download_err') {
+            setTransferBusy(false);
+            setTransferError(ev.error || '下载失败');
+            setToolbarBadge(null);
+          } else if (ev.kind === 'dl_file_start' && ev.name) {
+            dlBuffersRef.current.set(ev.name, { chunks: [], size: ev.size ?? 0 });
+            setProgressItems((prev) => [
+              ...prev,
+              { name: ev.name!, pct: 5, status: 'active' },
+            ]);
+            setToolbarBadge(`下载中 ${ev.index ?? 1}/${ev.total ?? 1}`);
+          } else if (ev.kind === 'dl_file_chunk' && ev.name && ev.data) {
+            const entry = dlBuffersRef.current.get(ev.name);
+            if (entry) {
+              entry.chunks.push(ev.data);
+              const receivedBytes = entry.chunks.length * 48 * 1024;
+              const pct =
+                entry.size > 0
+                  ? Math.min(95, Math.round((receivedBytes / entry.size) * 100))
+                  : 50;
+              setProgressItems((prev) =>
+                prev.map((it) => (it.name === ev.name ? { ...it, pct } : it)),
+              );
+            }
+          } else if (ev.kind === 'dl_file_end' && ev.name) {
+            const entry = dlBuffersRef.current.get(ev.name);
+            dlBuffersRef.current.delete(ev.name);
+            if (entry) {
+              // Concatenate binary chunks and re-encode cleanly to base64
+              let bin = '';
+              for (const b64 of entry.chunks) {
+                bin += atob(b64);
+              }
+              const fullB64 = btoa(bin);
+              const saveDir = downloadDirRef.current.trim();
+              void saveLocalDownloadedFile(saveDir, ev.name, fullB64)
+                .then(() => {
+                  dlSavedCountRef.current += 1;
+                  setProgressItems((prev) =>
+                    prev.map((it) =>
+                      it.name === ev.name ? { ...it, pct: 100, status: 'done' } : it,
+                    ),
+                  );
+                })
+                .catch((err) => {
+                  setProgressItems((prev) =>
+                    prev.map((it) =>
+                      it.name === ev.name
+                        ? {
+                            ...it,
+                            status: 'error',
+                            detail: err instanceof Error ? err.message : String(err),
+                          }
+                        : it,
+                    ),
+                  );
+                });
+            }
+          } else if (ev.kind === 'dl_all_done') {
+            window.setTimeout(() => {
+              setTransferBusy(false);
+              setToolbarBadge(null);
+              const savedTo = downloadDirRef.current.trim();
+              setTransferDone(`下载完成！文件已保存至：${savedTo}`);
+            }, 300);
+          }
         },
         onHostDisconnected: () => {
-          setTransferToast('目标主机控制通道已断开');
+          setToolbarBadge('主机通道断开');
         },
       });
       controlRef.current = ctrl;
@@ -390,6 +533,18 @@ export function StreamPane({ host, active, isMobile, onStatusChange }: StreamPan
         throw new Error('未获取到目标电脑的局域网 IP 地址，请确认两台电脑处于同一局域网或虚拟局域网');
       }
       setActiveHostIp(targetIp);
+
+      await new Promise<void>((resolve) => {
+        const timer = window.setTimeout(() => {
+          resolvePrivacy = null;
+          resolve();
+        }, 3500);
+        resolvePrivacy = () => {
+          window.clearTimeout(timer);
+          resolve();
+        };
+        ctrl.sendDisplayPrivacy(prefsRef.current.hidePhysicalDisplay);
+      });
 
       unlistenStatus = await listenStreamClientStatus((msg) => setStageText(msg));
       setStageText('正在准备高刷串流引擎...');
@@ -443,7 +598,6 @@ export function StreamPane({ host, active, isMobile, onStatusChange }: StreamPan
     }
   }, [caps, host.host, host.stream?.accessCode, host.stream?.deviceId, isMobile, launchNativeWindow]);
 
-  // Listen for native stream exit & cleanup on tab unmount
   useEffect(() => {
     let unlistenEnd: (() => void) | null = null;
     void listenStreamSessionEnded(() => {
@@ -463,7 +617,6 @@ export function StreamPane({ host, active, isMobile, onStatusChange }: StreamPan
     };
   }, []);
 
-  // Bidirectional clipboard sync while streaming is active
   useEffect(() => {
     if (!streaming || !prefs.enableClipboard) return;
     let cancelled = false;
@@ -482,10 +635,9 @@ export function StreamPane({ host, active, isMobile, onStatusChange }: StreamPan
   }, [streaming, prefs.enableClipboard]);
 
   const handleDisconnect = async () => {
-    if (isFullscreen) {
+    if (document.fullscreenElement) {
       try {
-        await getCurrentWindow().setFullscreen(false);
-        setIsFullscreen(false);
+        await document.exitFullscreen();
       } catch {
         // ignore
       }
@@ -497,117 +649,294 @@ export function StreamPane({ host, active, isMobile, onStatusChange }: StreamPan
     onStatusChangeRef.current?.('disconnected');
   };
 
-  const handleToggleFullscreen = async () => {
-    try {
-      const win = getCurrentWindow();
-      const next = !isFullscreen;
-      await win.setFullscreen(next);
-      setIsFullscreen(next);
-      window.setTimeout(() => syncBounds(true), 120);
-    } catch {
-      // ignore
+  const handleToggleFullscreen = () => {
+    const el = containerRef.current;
+    if (!el) return;
+    if (!document.fullscreenElement) {
+      void el.requestFullscreen?.().catch(() => {});
+    } else {
+      void document.exitFullscreen?.().catch(() => {});
     }
   };
 
-  const handleFileSelected = async (e: React.ChangeEvent<HTMLInputElement>) => {
-    const files = Array.from(e.target.files ?? []);
-    e.target.value = '';
-    if (files.length === 0 || !controlRef.current) return;
-    for (const f of files) {
-      try {
-        setUploadProgress(1);
-        await controlRef.current.uploadFile(f, (pct) => setUploadProgress(pct));
-      } catch (err) {
-        setUploadProgress(null);
-        setTransferToast(err instanceof Error ? err.message : String(err));
-        window.setTimeout(() => setTransferToast(null), 4000);
-      }
+  const handleTogglePerfOverlay = async () => {
+    const next = !prefs.showPerfOverlay;
+    updatePrefs({ showPerfOverlay: next });
+    if (streaming && activeHostIp) {
+      await launchNativeWindow(activeHostIp, targetAppName, caps, { showPerfOverlay: next });
     }
+  };
+
+  const openTransferModal = (mode: 'upload' | 'download') => {
+    setTransferError(null);
+    setTransferDone(null);
+    setProgressItems([]);
+    setTransferModal(mode);
+  };
+
+  const closeTransferModal = () => {
+    setTransferModal(null);
+    window.setTimeout(() => void focusStreamClient(), 120);
+  };
+
+  const handleModalUpload = async (files: File[], targetPath: string) => {
+    const ctrl = controlRef.current;
+    if (!ctrl) {
+      setTransferError('控制通道未连接，请先连接主机');
+      return;
+    }
+    setTransferBusy(true);
+    setTransferError(null);
+    setTransferDone(null);
+
+    try {
+      const trimmed = targetPath.trim();
+      const check = await ctrl.checkRemoteDir(trimmed);
+      if (!check.exists) {
+        setTransferError(`目标上传路径不存在：${trimmed}`);
+        setTransferBusy(false);
+        return;
+      }
+      try {
+        localStorage.setItem(`issh.stream.uploadDir.${host.id}`, trimmed);
+      } catch {
+        // ignore
+      }
+
+      const items: TransferProgressItem[] = files.map((f) => ({
+        name: f.name,
+        pct: 0,
+        status: 'pending',
+      }));
+      setProgressItems(items);
+
+      let successCount = 0;
+      for (let i = 0; i < files.length; i++) {
+        const f = files[i];
+        setToolbarBadge(`上传中 ${i + 1}/${files.length}`);
+        setProgressItems((prev) =>
+          prev.map((it, idx) => (idx === i ? { ...it, status: 'active', pct: 2 } : it)),
+        );
+        try {
+          await ctrl.uploadFile(
+            f,
+            (pct) => {
+              setProgressItems((prev) =>
+                prev.map((it, idx) => (idx === i ? { ...it, pct } : it)),
+              );
+            },
+            trimmed,
+          );
+          successCount++;
+          setProgressItems((prev) =>
+            prev.map((it, idx) => (idx === i ? { ...it, pct: 100, status: 'done' } : it)),
+          );
+        } catch (err) {
+          const msg = err instanceof Error ? err.message : String(err);
+          setProgressItems((prev) =>
+            prev.map((it, idx) => (idx === i ? { ...it, status: 'error', detail: msg } : it)),
+          );
+        }
+      }
+      setToolbarBadge(null);
+      if (successCount === files.length) {
+        setTransferDone(
+          `全部 ${successCount} 个文件上传完成！（已保存至 ${check.path || trimmed || 'Desktop\\ISSH-Transfers'}）`,
+        );
+      } else {
+        setTransferError(`上传完成：成功 ${successCount}/${files.length} 个文件`);
+      }
+    } catch (err) {
+      setTransferError(err instanceof Error ? err.message : String(err));
+    } finally {
+      setTransferBusy(false);
+      setToolbarBadge(null);
+    }
+  };
+
+  const handleModalDownload = async (targetPath: string) => {
+    const ctrl = controlRef.current;
+    if (!ctrl) {
+      setTransferError('控制通道未连接，请先连接主机');
+      return;
+    }
+    const trimmed = targetPath.trim();
+    if (!trimmed) {
+      setTransferError('请先设置本机保存路径');
+      return;
+    }
+    const exists = await checkLocalDirExists(trimmed).catch(() => false);
+    if (!exists) {
+      setTransferError(`本机保存路径不存在：${trimmed}`);
+      return;
+    }
+    try {
+      localStorage.setItem('issh.stream.downloadDir.v1', trimmed);
+    } catch {
+      // ignore
+    }
+
+    dlBuffersRef.current.clear();
+    dlSavedCountRef.current = 0;
+    setTransferBusy(true);
+    setTransferError(null);
+    setTransferDone(null);
+    setProgressItems([]);
+    ctrl.requestDownloadSelected();
   };
 
   const selectCls =
     'rounded-lg border border-white/10 bg-[#0d131f] px-2.5 py-1.5 text-xs text-slate-200 outline-none focus:border-emerald-500/60';
 
-  // In-Tab Embedded Streaming View (seamless native D3D11 rendering inside ISSH!)
+  // In-Tab Embedded Streaming View
   if (streaming && prefs.displayMode === 'embedded') {
     return (
-      <div className="flex h-full flex-col bg-black text-slate-200">
-        {/* Compact ISSH Stream Control Strip */}
-        <div className="flex shrink-0 items-center justify-between gap-2 border-b border-white/10 bg-[#0c121c] px-3 py-1.5 text-xs">
-          <div className="flex items-center gap-2">
-            <span className="h-2 w-2 rounded-full bg-emerald-400" />
-            <span className="font-semibold text-white">{host.name}</span>
-            {activeDimsLabel && (
-              <span className="rounded bg-emerald-500/15 px-1.5 py-0.5 font-mono text-[10.5px] text-emerald-300">
-                {activeDimsLabel}
-              </span>
-            )}
-            {activeHostIp && (
-              <span className="hidden font-mono text-[10.5px] text-slate-500 sm:inline">
-                LAN {activeHostIp}
-              </span>
-            )}
-            {transferToast && (
-              <span className="ml-2 inline-flex items-center gap-1 rounded bg-emerald-500/15 px-2 py-0.5 text-[11px] text-emerald-300">
-                <Check className="h-3 w-3" />
-                {transferToast}
-              </span>
-            )}
-          </div>
-
-          <div className="flex items-center gap-1.5">
-            <input
-              ref={fileInputRef}
-              type="file"
-              multiple
-              className="hidden"
-              onChange={(e) => void handleFileSelected(e)}
-            />
-            <button
-              type="button"
-              disabled={uploadProgress !== null}
-              onClick={() => fileInputRef.current?.click()}
-              className="inline-flex items-center gap-1 rounded-md border border-white/10 bg-white/5 px-2 py-1 text-[11px] text-slate-200 transition hover:bg-white/10 disabled:opacity-50"
-              title="发送文件到远程桌面"
-            >
-              <Upload className="h-3 w-3 text-emerald-400" />
-              {uploadProgress !== null ? `${uploadProgress}%` : '发文件'}
-            </button>
-            <button
-              type="button"
-              onClick={() => void handleToggleFullscreen()}
-              className="inline-flex items-center gap-1 rounded-md border border-white/10 bg-white/5 px-2 py-1 text-[11px] text-slate-200 transition hover:bg-white/10"
-              title={isFullscreen ? '退出全屏' : '全屏'}
-            >
-              {isFullscreen ? (
-                <Minimize2 className="h-3 w-3" />
-              ) : (
-                <Maximize2 className="h-3 w-3" />
+      <div ref={containerRef} className="relative flex h-full flex-col bg-black text-slate-200">
+        {/* Top Toolbar (matches RDP controls; collapses to floating pill when hidden or fullscreen) */}
+        {!toolbarHidden ? (
+          <div className="flex shrink-0 items-center justify-between gap-2 border-b border-white/10 bg-[#0c121c] px-3 py-1.5 text-xs">
+            <div className="flex items-center gap-2">
+              <span className="h-2 w-2 rounded-full bg-emerald-400" />
+              <span className="font-semibold text-white">{host.name}</span>
+              {activeDimsLabel && (
+                <span className="rounded bg-emerald-500/15 px-1.5 py-0.5 font-mono text-[10.5px] text-emerald-300">
+                  {activeDimsLabel}
+                </span>
               )}
-              {isFullscreen ? '退出全屏' : '全屏'}
-            </button>
+              {activeHostIp && (
+                <span className="hidden font-mono text-[10.5px] text-slate-500 sm:inline">
+                  LAN {activeHostIp}
+                </span>
+              )}
+              {toolbarBadge && (
+                <span className="rounded bg-sky-500/15 px-2 py-0.5 text-[10.5px] text-sky-300">
+                  {toolbarBadge}
+                </span>
+              )}
+            </div>
+
+            <div className="flex items-center gap-1">
+              <button
+                type="button"
+                onClick={() => openTransferModal('upload')}
+                className="rounded-md p-1.5 text-emerald-400 transition hover:bg-white/10"
+                title="上传文件到远程电脑"
+              >
+                <Upload className="h-3.5 w-3.5" />
+              </button>
+              <button
+                type="button"
+                onClick={() => openTransferModal('download')}
+                className="rounded-md p-1.5 text-sky-400 transition hover:bg-white/10"
+                title="从远程电脑下载选中文件"
+              >
+                <Download className="h-3.5 w-3.5" />
+              </button>
+              <button
+                type="button"
+                onClick={() => void handleTogglePerfOverlay()}
+                className={`rounded-md p-1.5 transition hover:bg-white/10 ${
+                  prefs.showPerfOverlay ? 'bg-emerald-500/20 text-emerald-300' : 'text-slate-300'
+                }`}
+                title={prefs.showPerfOverlay ? '隐藏实时帧率与延迟' : '显示实时帧率与延迟'}
+              >
+                <Gauge className="h-3.5 w-3.5" />
+              </button>
+              <button
+                type="button"
+                onClick={() => setToolbarHidden(true)}
+                className="rounded-md p-1.5 text-slate-300 transition hover:bg-white/10"
+                title="隐藏工具栏"
+              >
+                <Eye className="h-3.5 w-3.5" />
+              </button>
+              <button
+                type="button"
+                onClick={handleToggleFullscreen}
+                className={`rounded-md p-1.5 transition hover:bg-white/10 ${
+                  isFullscreen ? 'text-emerald-300' : 'text-slate-300'
+                }`}
+                title={isFullscreen ? '退出全屏' : '全屏'}
+              >
+                {isFullscreen ? (
+                  <Minimize2 className="h-3.5 w-3.5" />
+                ) : (
+                  <Maximize2 className="h-3.5 w-3.5" />
+                )}
+              </button>
+              <button
+                type="button"
+                onClick={() => void connectAndLaunch()}
+                className="rounded-md p-1.5 text-slate-300 transition hover:bg-white/10"
+                title="重新连接"
+              >
+                <RefreshCw className="h-3.5 w-3.5" />
+              </button>
+              <button
+                type="button"
+                onClick={() => void handleDisconnect()}
+                className="rounded-md p-1.5 text-rose-400 transition hover:bg-rose-500/20"
+                title="断开连接"
+              >
+                <Unplug className="h-3.5 w-3.5" />
+              </button>
+            </div>
+          </div>
+        ) : (
+          <div className="flex shrink-0 items-center justify-center bg-[#0c121c] py-0.5">
             <button
               type="button"
-              onClick={() => void handleDisconnect()}
-              className="inline-flex items-center gap-1 rounded-md border border-rose-500/40 bg-rose-500/15 px-2.5 py-1 text-[11px] font-medium text-rose-300 transition hover:bg-rose-500 hover:text-white"
+              onClick={() => setToolbarHidden(false)}
+              className="inline-flex items-center gap-1 rounded-full border border-white/15 bg-white/10 px-3 py-0.5 text-[10.5px] text-slate-200 transition hover:bg-white/20"
             >
-              <Square className="h-3 w-3" />
-              断开
+              <SlidersHorizontal className="h-3 w-3 text-emerald-400" />
+              展开工具栏
             </button>
           </div>
-        </div>
+        )}
 
         {/* Exact viewport host region where the native GPU-rendered child window is embedded */}
-        <div ref={viewportRef} className="relative flex-1 bg-black" />
+        <div
+          ref={viewportRef}
+          onMouseDown={() => void focusStreamClient()}
+          className="relative flex-1 bg-black"
+        />
+
+        <RemoteTransferModal
+          open={transferModal !== null}
+          mode={transferModal ?? 'upload'}
+          defaultPath={transferModal === 'upload' ? uploadDir : downloadDir}
+          pathLabel={transferModal === 'upload' ? '远程目标上传路径' : '本机下载保存路径'}
+          pathPlaceholder={
+            transferModal === 'upload'
+              ? '留空默认保存到远程桌面 ISSH-Transfers 目录，或填写如 D:\\Downloads'
+              : '例如 C:\\Users\\你的用户名\\Downloads'
+          }
+          pathHint={
+            transferModal === 'upload'
+              ? '若填写自定义路径，上传前会自动校验远程路径是否存在'
+              : '下载前会自动校验本机路径是否存在'
+          }
+          busy={transferBusy}
+          error={transferError}
+          doneMessage={transferDone}
+          progressItems={progressItems}
+          onClose={closeTransferModal}
+          onChangePath={(v) => {
+            if (transferModal === 'upload') setUploadDir(v);
+            else setDownloadDir(v);
+          }}
+          onStartUpload={(files, p) => void handleModalUpload(files, p)}
+          onStartDownload={(p) => void handleModalDownload(p)}
+        />
       </div>
     );
   }
 
-  // Pre-connect Configuration Panel (user configures first, then clicks Connect!)
+  // Pre-connect Configuration Panel
   return (
     <div className="flex h-full flex-col overflow-y-auto bg-[#080c13] p-6 text-slate-200">
       <div className="mx-auto flex w-full max-w-2xl flex-col gap-5">
-        {/* Header Status Card */}
         <div className="rounded-2xl border border-white/10 bg-[#0e1420] p-5 shadow-xl">
           <div className="flex items-start justify-between gap-4">
             <div className="flex items-center gap-3">
@@ -676,7 +1005,9 @@ export function StreamPane({ host, active, isMobile, onStatusChange }: StreamPan
           {streaming && (
             <div className="mt-4 flex flex-wrap items-center justify-between gap-2 rounded-xl border border-emerald-500/20 bg-emerald-500/5 px-3.5 py-2.5 text-[11px] text-emerald-300">
               <span>
-                独立串流窗口运行中（按 <kbd className="rounded bg-black/40 px-1.5 py-0.5 font-mono">Ctrl+Alt+Shift+Q</kbd> 可随时退出返回 ISSH）
+                独立串流窗口运行中（按{' '}
+                <kbd className="rounded bg-black/40 px-1.5 py-0.5 font-mono">Ctrl+Alt+Shift+Q</kbd>{' '}
+                可随时退出返回 ISSH）
               </span>
               <button
                 type="button"
@@ -770,10 +1101,28 @@ export function StreamPane({ host, active, isMobile, onStatusChange }: StreamPan
                 <option value={120}>120 Mbps（4K / 极限原画）</option>
               </select>
             </div>
+
+            <div className="sm:col-span-2">
+              <label className="mb-1.5 block text-[11px] text-slate-400">视频编码格式</label>
+              <select
+                value={prefs.videoCodec}
+                onChange={(e) =>
+                  updatePrefs({
+                    videoCodec: e.target.value as 'auto' | 'H.264' | 'HEVC' | 'AV1',
+                  })
+                }
+                className={`w-full ${selectCls}`}
+              >
+                <option value="auto">自动协商（推荐，支持 H.265 / H.264）</option>
+                <option value="HEVC">HEVC / H.265（画质更锐利，支持 4:4:4）</option>
+                <option value="H.264">H.264（兼容性最好，极低延迟）</option>
+                <option value="AV1">AV1（需双方新世代显卡支持）</option>
+              </select>
+            </div>
           </div>
         </div>
 
-        {/* Peripherals, Audio, Clipboard & File Transfer */}
+        {/* Peripherals, Audio, Clipboard & Privacy */}
         <div className="rounded-2xl border border-white/10 bg-[#0e1420] p-5">
           <div className="mb-3 text-xs font-semibold text-white">画质增强、外设与跨设备协同</div>
           <div className="divide-y divide-white/5">
@@ -797,11 +1146,47 @@ export function StreamPane({ host, active, isMobile, onStatusChange }: StreamPan
 
             <div className="flex items-center justify-between py-2.5">
               <div className="flex items-center gap-2.5">
+                <EyeOff className="h-4 w-4 text-emerald-400" />
+                <div>
+                  <div className="text-xs font-medium text-slate-200">
+                    串流时关闭被控端原屏幕（防窥模式）
+                  </div>
+                  <div className="text-[11px] text-slate-500">
+                    开启后连接时自动息屏防窥且 1:1 匹配本机高分辨率，断开自动恢复；关闭则保留原屏幕同步亮屏
+                  </div>
+                </div>
+              </div>
+              <JellySwitch
+                checked={prefs.hidePhysicalDisplay}
+                onChange={(v) => updatePrefs({ hidePhysicalDisplay: v })}
+              />
+            </div>
+
+            <div className="flex items-center justify-between py-2.5">
+              <div className="flex items-center gap-2.5">
+                <Gauge className="h-4 w-4 text-cyan-400" />
+                <div>
+                  <div className="text-xs font-medium text-slate-200">显示实时帧率与延迟统计</div>
+                  <div className="text-[11px] text-slate-500">
+                    在画面左上角叠加显示实时 FPS、网络延迟与解码耗时
+                  </div>
+                </div>
+              </div>
+              <JellySwitch
+                checked={prefs.showPerfOverlay}
+                onChange={(v) => updatePrefs({ showPerfOverlay: v })}
+              />
+            </div>
+
+            <div className="flex items-center justify-between py-2.5">
+              <div className="flex items-center gap-2.5">
                 <Monitor className="h-4 w-4 text-violet-400" />
                 <div>
-                  <div className="text-xs font-medium text-slate-200">文字超清锐利模式（无损色度 4:4:4）</div>
+                  <div className="text-xs font-medium text-slate-200">
+                    文字超清锐利模式（无损色度 4:4:4）
+                  </div>
                   <div className="text-[11px] text-slate-500">
-                    消除彩色小字边缘发虚，适合代码与文档办公（需双方显卡支持硬解，卡顿时可关闭）
+                    消除彩色小字边缘发虚，适合代码与文档办公（需双方显卡支持 HEVC 4:4:4）
                   </div>
                 </div>
               </div>
@@ -842,44 +1227,7 @@ export function StreamPane({ host, active, isMobile, onStatusChange }: StreamPan
                 onChange={(v) => updatePrefs({ enableClipboard: v })}
               />
             </div>
-
-            <div className="flex items-center justify-between pt-3">
-              <div className="flex items-center gap-2.5">
-                <Upload className="h-4 w-4 text-indigo-400" />
-                <div>
-                  <div className="text-xs font-medium text-slate-200">跨设备文件传输</div>
-                  <div className="text-[11px] text-slate-500">
-                    连接后可一键发送本机文件到远程桌面（Desktop\ISSH-Transfers）
-                  </div>
-                </div>
-              </div>
-              <div className="flex items-center gap-2">
-                <input
-                  ref={fileInputRef}
-                  type="file"
-                  multiple
-                  className="hidden"
-                  onChange={(e) => void handleFileSelected(e)}
-                />
-                <button
-                  type="button"
-                  disabled={!controlRef.current || uploadProgress !== null}
-                  onClick={() => fileInputRef.current?.click()}
-                  className="inline-flex items-center gap-1.5 rounded-lg border border-white/10 bg-white/5 px-3 py-1.5 text-xs font-medium text-slate-200 transition hover:bg-white/10 disabled:opacity-40"
-                >
-                  <Upload className="h-3.5 w-3.5 text-emerald-400" />
-                  {uploadProgress !== null ? `发送中 ${uploadProgress}%` : '发送文件'}
-                </button>
-              </div>
-            </div>
           </div>
-
-          {transferToast && (
-            <div className="mt-3 flex items-center gap-1.5 rounded-lg border border-emerald-500/30 bg-emerald-500/10 px-3 py-2 text-xs text-emerald-300">
-              <Check className="h-3.5 w-3.5 shrink-0" />
-              <span>{transferToast}</span>
-            </div>
-          )}
         </div>
       </div>
     </div>

@@ -15,6 +15,8 @@ use windows::Win32::Foundation::{HWND, LPARAM};
 use windows::Win32::Graphics::Gdi::{
     EnumDisplaySettingsW, DEVMODEW, ENUM_CURRENT_SETTINGS, ENUM_DISPLAY_SETTINGS_MODE,
 };
+use windows::Win32::System::Threading::AttachThreadInput;
+use windows::Win32::UI::Input::KeyboardAndMouse::SetFocus;
 use windows::Win32::UI::WindowsAndMessaging::{
     EnumWindows, GetWindowLongPtrW, GetWindowThreadProcessId, IsWindow, SetParent,
     SetWindowLongPtrW, SetWindowPos, ShowWindow, GWL_EXSTYLE, GWL_STYLE, HWND_TOP,
@@ -303,6 +305,7 @@ fn generate_four_digit_pin() -> String {
 
 static ACTIVE_PAIR_PID: AtomicU32 = AtomicU32::new(0);
 static EMBEDDED_HWND: AtomicIsize = AtomicIsize::new(0);
+static ATTACHED_TIDS: Mutex<Option<(u32, u32)>> = Mutex::new(None);
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -352,6 +355,20 @@ fn hide_all_windows_of_pid(pid: u32) {
     for hwnd in find_windows_by_pid(pid) {
         unsafe {
             let _ = ShowWindow(hwnd, SW_HIDE);
+        }
+    }
+}
+
+/// Explicitly restores keyboard focus to the embedded native stream window.
+pub fn focus_embedded_window() {
+    let raw = EMBEDDED_HWND.load(Ordering::SeqCst);
+    if raw == 0 {
+        return;
+    }
+    let hwnd = HWND(raw as *mut _);
+    unsafe {
+        if IsWindow(Some(hwnd)).as_bool() {
+            let _ = SetFocus(Some(hwnd));
         }
     }
 }
@@ -551,6 +568,8 @@ pub struct StreamLaunchRequest {
     pub mute_host_audio: bool,
     pub enable_gamepad: bool,
     pub enable_yuv444: bool,
+    pub show_perf_overlay: bool,
+    pub video_codec: Option<String>, // "auto" | "H.264" | "HEVC" | "AV1"
     pub embed_bounds: Option<EmbedBounds>,
 }
 
@@ -558,6 +577,13 @@ static ACTIVE_CLIENT: Mutex<Option<Child>> = Mutex::new(None);
 
 pub fn stop_active_client() {
     EMBEDDED_HWND.store(0, Ordering::SeqCst);
+    if let Ok(mut guard) = ATTACHED_TIDS.lock() {
+        if let Some((parent_tid, child_tid)) = guard.take() {
+            unsafe {
+                let _ = AttachThreadInput(parent_tid, child_tid, false);
+            }
+        }
+    }
     let pair_pid = ACTIVE_PAIR_PID.swap(0, Ordering::SeqCst);
     if pair_pid != 0 {
         let _ = Command::new("taskkill")
@@ -640,10 +666,31 @@ pub fn launch_stream_session(
         args.push("--no-multi-controller".into());
     }
 
+    let effective_codec = match req.video_codec.as_deref().unwrap_or("auto") {
+        "H.264" => "H.264",
+        "HEVC" => "HEVC",
+        "AV1" => "AV1",
+        _ => {
+            if req.enable_yuv444 {
+                "HEVC"
+            } else {
+                "auto"
+            }
+        }
+    };
+    args.push("--video-codec".into());
+    args.push(effective_codec.into());
+
     if req.enable_yuv444 {
         args.push("--yuv444".into());
     } else {
         args.push("--no-yuv444".into());
+    }
+
+    if req.show_perf_overlay {
+        args.push("--performance-overlay".into());
+    } else {
+        args.push("--no-performance-overlay".into());
     }
 
     args.push("stream".into());
@@ -661,7 +708,8 @@ pub fn launch_stream_session(
         *guard = Some(child);
     }
 
-    // If embedded mode is active, reparent the native D3D11/SDL2 window right inside ISSH's main window
+    // If embedded mode is active, continuously watch for top-level windows of `child_pid`
+    // because Moonlight spawns Window #1 (Qt loading screen) first, then spawns Window #2 (SDL2 video stream)!
     if is_embedded {
         let parent_raw: isize = app
             .get_webview_window("main")
@@ -672,14 +720,27 @@ pub fn launch_stream_session(
             let app_embed = app.clone();
             std::thread::spawn(move || {
                 let parent_hwnd = HWND(parent_raw as *mut _);
-                let deadline = std::time::Instant::now() + std::time::Duration::from_secs(12);
-                let mut attached = false;
-                while std::time::Instant::now() < deadline {
+                let mut embedded_set: std::collections::HashSet<isize> =
+                    std::collections::HashSet::new();
+                loop {
+                    // Stop watching once the client process exits
+                    let still_running = ACTIVE_CLIENT
+                        .lock()
+                        .ok()
+                        .and_then(|g| g.as_ref().map(|c| c.id() == child_pid))
+                        .unwrap_or(false);
+                    if !still_running {
+                        break;
+                    }
+
                     let wins = find_windows_by_pid(child_pid);
                     for hwnd in wins {
+                        let raw = hwnd.0 as isize;
+                        if embedded_set.contains(&raw) {
+                            continue;
+                        }
                         unsafe {
                             let style = GetWindowLongPtrW(hwnd, GWL_STYLE) as u32;
-                            // Wait until the actual visible SDL2/Qt stream window appears
                             if (style & WS_VISIBLE.0) == 0 {
                                 continue;
                             }
@@ -704,7 +765,30 @@ pub fn launch_stream_session(
                             );
 
                             let _ = SetParent(hwnd, Some(parent_hwnd));
-                            EMBEDDED_HWND.store(hwnd.0 as isize, Ordering::SeqCst);
+
+                            // Attach thread input queues across processes so keyboard input routes cleanly into the embedded child window!
+                            let parent_tid = GetWindowThreadProcessId(parent_hwnd, None);
+                            let child_tid = GetWindowThreadProcessId(hwnd, None);
+                            if parent_tid != 0 && child_tid != 0 && parent_tid != child_tid {
+                                if let Ok(mut g) = ATTACHED_TIDS.lock() {
+                                    if let Some((old_p, old_c)) = g.take() {
+                                        let _ = AttachThreadInput(old_p, old_c, false);
+                                    }
+                                    let _ = AttachThreadInput(parent_tid, child_tid, true);
+                                    *g = Some((parent_tid, child_tid));
+                                }
+                            }
+                            let _ = SetFocus(Some(hwnd));
+
+                            // Hide any previously embedded loading window when the new SDL2 stream window arrives
+                            let prev_raw = EMBEDDED_HWND.swap(raw, Ordering::SeqCst);
+                            if prev_raw != 0 && prev_raw != raw {
+                                let prev_hwnd = HWND(prev_raw as *mut _);
+                                if IsWindow(Some(prev_hwnd)).as_bool() {
+                                    let _ = ShowWindow(prev_hwnd, SW_HIDE);
+                                }
+                            }
+                            embedded_set.insert(raw);
 
                             if let Ok(guard) = LAST_EMBED_BOUNDS.lock() {
                                 if let Some(b) = *guard {
@@ -724,14 +808,9 @@ pub fn launch_stream_session(
                                 }
                             }
                             let _ = app_embed.emit("stream-embedded-ready", ());
-                            attached = true;
-                            break;
                         }
                     }
-                    if attached {
-                        break;
-                    }
-                    std::thread::sleep(std::time::Duration::from_millis(30));
+                    std::thread::sleep(std::time::Duration::from_millis(50));
                 }
             });
         }

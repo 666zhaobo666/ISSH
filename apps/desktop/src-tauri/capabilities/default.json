@@ -5,6 +5,7 @@
   "windows": ["main", "ai-workbench"],
   "permissions": [
     "core:default",
+    "core:window:allow-set-fullscreen",
     "process:default"
   ]
 }
