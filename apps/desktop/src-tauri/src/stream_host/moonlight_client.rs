@@ -11,18 +11,19 @@ use std::sync::{Arc, Mutex};
 use serde::{Deserialize, Serialize};
 use tauri::{Emitter, Manager};
 use windows::core::{BOOL, PCWSTR};
-use windows::Win32::Foundation::{HWND, LPARAM};
+use windows::Win32::Foundation::{HWND, LPARAM, POINT, WPARAM};
 use windows::Win32::Graphics::Gdi::{
     EnumDisplaySettingsW, DEVMODEW, ENUM_CURRENT_SETTINGS, ENUM_DISPLAY_SETTINGS_MODE,
 };
-use windows::Win32::System::Threading::AttachThreadInput;
-use windows::Win32::UI::Input::KeyboardAndMouse::SetFocus;
+use windows::Win32::System::Threading::{AttachThreadInput, GetCurrentThreadId};
+use windows::Win32::UI::Input::KeyboardAndMouse::{GetAsyncKeyState, SetFocus};
 use windows::Win32::UI::WindowsAndMessaging::{
-    EnumWindows, GetWindowLongPtrW, GetWindowThreadProcessId, IsWindow, SetParent,
-    SetWindowLongPtrW, SetWindowPos, ShowWindow, GWL_EXSTYLE, GWL_STYLE, HWND_TOP,
-    SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_SHOWWINDOW, SW_HIDE, SW_SHOW, WS_BORDER, WS_CAPTION,
-    WS_CHILD, WS_CLIPSIBLINGS, WS_EX_APPWINDOW, WS_MAXIMIZEBOX, WS_MINIMIZEBOX, WS_POPUP,
-    WS_SYSMENU, WS_THICKFRAME, WS_VISIBLE,
+    EnumWindows, GetCursorPos, GetGUIThreadInfo, GetWindowLongPtrW, GetWindowThreadProcessId,
+    IsChild, IsWindow, PostMessageW, SetParent, SetWindowLongPtrW, SetWindowPos, ShowWindow,
+    GUITHREADINFO, GWL_EXSTYLE, GWL_STYLE, HWND_TOP, SWP_FRAMECHANGED, SWP_NOACTIVATE,
+    SWP_SHOWWINDOW, SW_HIDE, SW_SHOW, WM_ACTIVATE, WS_BORDER, WS_CAPTION, WS_CHILD,
+    WS_CLIPSIBLINGS, WS_EX_APPWINDOW, WS_MAXIMIZEBOX, WS_MINIMIZEBOX, WS_POPUP, WS_SYSMENU,
+    WS_THICKFRAME, WS_VISIBLE,
 };
 
 const CREATE_NO_WINDOW_FLAG: u32 = 0x08000000;
@@ -359,18 +360,40 @@ fn hide_all_windows_of_pid(pid: u32) {
     }
 }
 
+use windows::Win32::UI::WindowsAndMessaging::WindowFromPoint;
+
+/// Gives keyboard focus to a cross-process child HWND by temporarily attaching the calling
+/// thread's input queue to the target window's thread (required by Win32 `SetFocus`).
+fn focus_hwnd_cross_thread(hwnd: HWND) {
+    unsafe {
+        if !IsWindow(Some(hwnd)).as_bool() {
+            return;
+        }
+        let cur_tid = GetCurrentThreadId();
+        let target_tid = GetWindowThreadProcessId(hwnd, None);
+        if target_tid == 0 {
+            return;
+        }
+        let attached = if cur_tid != target_tid {
+            AttachThreadInput(cur_tid, target_tid, true).as_bool()
+        } else {
+            false
+        };
+        let _ = SetFocus(Some(hwnd));
+        let _ = PostMessageW(Some(hwnd), WM_ACTIVATE, WPARAM(1), LPARAM(0));
+        if attached {
+            let _ = AttachThreadInput(cur_tid, target_tid, false);
+        }
+    }
+}
+
 /// Explicitly restores keyboard focus to the embedded native stream window.
 pub fn focus_embedded_window() {
     let raw = EMBEDDED_HWND.load(Ordering::SeqCst);
     if raw == 0 {
         return;
     }
-    let hwnd = HWND(raw as *mut _);
-    unsafe {
-        if IsWindow(Some(hwnd)).as_bool() {
-            let _ = SetFocus(Some(hwnd));
-        }
-    }
+    focus_hwnd_cross_thread(HWND(raw as *mut _));
 }
 
 /// Updates position/size/visibility of the embedded native stream window inside ISSH's tab.
@@ -662,8 +685,10 @@ pub fn launch_stream_session(
 
     if req.enable_gamepad {
         args.push("--multi-controller".into());
+        args.push("--background-gamepad".into());
     } else {
         args.push("--no-multi-controller".into());
+        args.push("--no-background-gamepad".into());
     }
 
     let effective_codec = match req.video_codec.as_deref().unwrap_or("auto") {
@@ -766,19 +791,8 @@ pub fn launch_stream_session(
 
                             let _ = SetParent(hwnd, Some(parent_hwnd));
 
-                            // Attach thread input queues across processes so keyboard input routes cleanly into the embedded child window!
-                            let parent_tid = GetWindowThreadProcessId(parent_hwnd, None);
-                            let child_tid = GetWindowThreadProcessId(hwnd, None);
-                            if parent_tid != 0 && child_tid != 0 && parent_tid != child_tid {
-                                if let Ok(mut g) = ATTACHED_TIDS.lock() {
-                                    if let Some((old_p, old_c)) = g.take() {
-                                        let _ = AttachThreadInput(old_p, old_c, false);
-                                    }
-                                    let _ = AttachThreadInput(parent_tid, child_tid, true);
-                                    *g = Some((parent_tid, child_tid));
-                                }
-                            }
-                            let _ = SetFocus(Some(hwnd));
+                            // Focus the newly embedded SDL2 stream window using cross-thread input attachment
+                            focus_hwnd_cross_thread(hwnd);
 
                             // Hide any previously embedded loading window when the new SDL2 stream window arrives
                             let prev_raw = EMBEDDED_HWND.swap(raw, Ordering::SeqCst);
@@ -810,6 +824,36 @@ pub fn launch_stream_session(
                             let _ = app_embed.emit("stream-embedded-ready", ());
                         }
                     }
+                    // Click-to-focus: if user clicks inside the embedded SDL2 child window while focus is elsewhere,
+                    // route Win32 keyboard focus straight back to the embedded stream window!
+                    let cur_embedded = EMBEDDED_HWND.load(Ordering::SeqCst);
+                    if cur_embedded != 0 {
+                        let target_hwnd = HWND(cur_embedded as *mut _);
+                        unsafe {
+                            // VK_LBUTTON = 0x01, VK_RBUTTON = 0x02
+                            if (GetAsyncKeyState(0x01) as u16 & 0x8000) != 0
+                                || (GetAsyncKeyState(0x02) as u16 & 0x8000) != 0
+                            {
+                                let mut pt = POINT::default();
+                                if GetCursorPos(&mut pt).is_ok() {
+                                    let under = WindowFromPoint(pt);
+                                    if under == target_hwnd || IsChild(target_hwnd, under).as_bool() {
+                                        let tid = GetWindowThreadProcessId(target_hwnd, None);
+                                        let mut gui = GUITHREADINFO {
+                                            cbSize: std::mem::size_of::<GUITHREADINFO>() as u32,
+                                            ..Default::default()
+                                        };
+                                        let already_focused = GetGUIThreadInfo(tid, &mut gui).is_ok()
+                                            && gui.hwndFocus == target_hwnd;
+                                        if !already_focused {
+                                            focus_hwnd_cross_thread(target_hwnd);
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+
                     std::thread::sleep(std::time::Duration::from_millis(50));
                 }
             });

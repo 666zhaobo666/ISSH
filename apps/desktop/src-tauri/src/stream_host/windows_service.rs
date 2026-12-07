@@ -324,7 +324,7 @@ try {{
     'dd_configuration_option' = 'ensure_only_display'
     'dd_resolution_option' = 'auto'
     'dd_refresh_rate_option' = 'auto'
-    'hevc_mode' = '3'
+    'hevc_mode' = '0'
   }}
   foreach ($k in $kv.Keys) {{
     $val = $kv[$k]
@@ -567,13 +567,13 @@ $loginBody = (@{{ username = '{user}'; password = '{pass}' }} | ConvertTo-Json -
 $null = Invoke-WebRequest -UseBasicParsing -Uri 'https://127.0.0.1:47990/api/login' -Method Post -ContentType 'application/json' -Body $loginBody -SessionVariable sess -TimeoutSec 5
 if (-not $sess) {{ exit 0 }}
 $cfg = Invoke-RestMethod -Uri 'https://127.0.0.1:47990/api/config' -WebSession $sess -TimeoutSec 5
-if ($cfg.dd_configuration_option -eq '{target_opt}' -and $cfg.headless_mode -eq 'enabled' -and $cfg.hevc_mode -eq '3') {{ exit 0 }}
+if ($cfg.dd_configuration_option -eq '{target_opt}' -and $cfg.headless_mode -eq 'enabled' -and $cfg.hevc_mode -eq '0') {{ exit 0 }}
 $patch = @{{
   headless_mode = 'enabled'
   dd_configuration_option = '{target_opt}'
   dd_resolution_option = 'auto'
   dd_refresh_rate_option = 'auto'
-  hevc_mode = '3'
+  hevc_mode = '0'
 }} | ConvertTo-Json -Compress
 $null = Invoke-RestMethod -Uri 'https://127.0.0.1:47990/api/config' -Method Post -WebSession $sess -ContentType 'application/json' -Body $patch -TimeoutSec 5
 $null = Invoke-RestMethod -Uri 'https://127.0.0.1:47990/api/restart' -Method Post -WebSession $sess -TimeoutSec 5
