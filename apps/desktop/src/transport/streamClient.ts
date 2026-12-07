@@ -60,6 +60,7 @@ export interface StreamEmbedBounds {
   width: number;
   height: number;
   visible: boolean;
+  showPill?: boolean;
 }
 
 export interface StreamLaunchOptions {
@@ -321,6 +322,26 @@ export async function focusStreamClient(): Promise<void> {
   await invoke('stream_client_focus').catch(() => {});
 }
 
+export interface LocalExpandedFile {
+  fullPath: string;
+  relativePath: string;
+  size: number;
+}
+
+export async function getStreamDefaultDownloadDir(): Promise<string> {
+  if (!isTauriRuntime()) return '';
+  return invoke<string>('stream_get_default_download_dir');
+}
+
+export async function expandLocalPaths(paths: string[]): Promise<LocalExpandedFile[]> {
+  if (!isTauriRuntime()) return [];
+  return invoke<LocalExpandedFile[]>('local_expand_paths', { paths });
+}
+
+export async function readLocalFileBase64(path: string): Promise<string> {
+  return invoke<string>('local_read_file_base64', { path });
+}
+
 export async function checkLocalDirExists(path: string): Promise<boolean> {
   if (!isTauriRuntime()) return true;
   return invoke<boolean>('local_check_dir_exists', { path });
@@ -342,6 +363,11 @@ export async function stopStreamClient(): Promise<void> {
 export async function listenStreamEmbeddedReady(handler: () => void): Promise<UnlistenFn> {
   if (!isTauriRuntime()) return () => {};
   return listen('stream-embedded-ready', () => handler());
+}
+
+export async function listenStreamShowToolbar(handler: () => void): Promise<UnlistenFn> {
+  if (!isTauriRuntime()) return () => {};
+  return listen('stream-show-toolbar', () => handler());
 }
 
 export async function listenStreamClientStatus(
@@ -703,12 +729,21 @@ export class StreamControlSession {
     });
   }
 
-  sendDisplayPrivacy(hidePhysical: boolean) {
+  sendDisplayPrivacy(hidePhysical: boolean, targetFps: number) {
     if (this.closed) return;
     streamPresenceHub.sendRaw({
       type: 'ice',
       sessionId: this.sessionId,
-      candidate: { kind: 'set_display_privacy', hidePhysical },
+      candidate: { kind: 'set_display_privacy', hidePhysical, targetFps },
+    });
+  }
+
+  sendEnforcePrivacyDisplay() {
+    if (this.closed) return;
+    streamPresenceHub.sendRaw({
+      type: 'ice',
+      sessionId: this.sessionId,
+      candidate: { kind: 'enforce_privacy_display' },
     });
   }
 
@@ -750,13 +785,27 @@ export class StreamControlSession {
     });
   }
 
-  async uploadFile(
-    file: File,
+  async uploadRawBase64(
+    relativePath: string,
+    fullBase64: string,
     onProgress?: (pct: number) => void,
     destDir?: string,
   ): Promise<{ transferId: string }> {
     if (this.closed) throw new Error('控制通道已断开');
-    if (file.size > 50 * 1024 * 1024) {
+    const binaryStr = atob(fullBase64);
+    const bytes = new Uint8Array(binaryStr.length);
+    for (let i = 0; i < binaryStr.length; i++) bytes[i] = binaryStr.charCodeAt(i);
+    return this.uploadUint8Array(relativePath, bytes, onProgress, destDir);
+  }
+
+  async uploadUint8Array(
+    relativePath: string,
+    buf: Uint8Array,
+    onProgress?: (pct: number) => void,
+    destDir?: string,
+  ): Promise<{ transferId: string }> {
+    if (this.closed) throw new Error('控制通道已断开');
+    if (buf.length > 50 * 1024 * 1024) {
       throw new Error('单次文件传输上限为 50MB');
     }
     const transferId = `ft-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
@@ -766,12 +815,11 @@ export class StreamControlSession {
       candidate: {
         kind: 'file_start',
         transferId,
-        name: file.name,
+        name: relativePath,
         destDir: destDir?.trim() || '',
       },
     });
 
-    const buf = new Uint8Array(await file.arrayBuffer());
     const chunkSize = 48 * 1024;
     for (let offset = 0; offset < buf.length; offset += chunkSize) {
       if (this.closed) throw new Error('传输已中断');
@@ -784,7 +832,9 @@ export class StreamControlSession {
         sessionId: this.sessionId,
         candidate: { kind: 'file_chunk', transferId, data: b64 },
       });
-      onProgress?.(Math.min(99, Math.round(((offset + slice.length) / Math.max(1, buf.length)) * 100)));
+      onProgress?.(
+        Math.min(99, Math.round(((offset + slice.length) / Math.max(1, buf.length)) * 100)),
+      );
       await new Promise((r) => setTimeout(r, 4));
     }
 
@@ -795,6 +845,16 @@ export class StreamControlSession {
     });
     onProgress?.(100);
     return { transferId };
+  }
+
+  async uploadFile(
+    file: File,
+    onProgress?: (pct: number) => void,
+    destDir?: string,
+    relativePath?: string,
+  ): Promise<{ transferId: string }> {
+    const buf = new Uint8Array(await file.arrayBuffer());
+    return this.uploadUint8Array(relativePath || file.name, buf, onProgress, destDir);
   }
 
   close() {

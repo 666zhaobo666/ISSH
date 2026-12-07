@@ -533,17 +533,16 @@ Write-Output 'PAIR_OK'
     }
 }
 
-/// Ensures existing Apollo installations have exclusive virtual display mode enabled
-/// (`dd_configuration_option = ensure_only_display`, `headless_mode = enabled`, `dd_resolution_option = auto`,
-/// `dd_refresh_rate_option = auto`) so Windows never duplicates a lower-res physical screen onto the virtual display.
+/// Ensures existing Apollo installations have exclusive virtual display mode enabled.
 pub fn ensure_optimal_display_config() {
-    let _ = set_display_privacy_mode(true);
+    let _ = set_display_privacy_mode(true, 144);
 }
 
-/// Switches the host's physical display behavior during streaming:
-/// - `hide_physical = true`  -> `ensure_only_display` (turns off host physical screen during stream: private + 1:1 native 2K/4K)
+/// Switches the host's physical display behavior and locked global minimum FPS during streaming:
+/// - `hide_physical = true`  -> `ensure_only_display` (turns off host physical screen: private + 1:1 native 2K/4K)
 /// - `hide_physical = false` -> `ensure_active` (keeps host physical screen turned on)
-pub fn set_display_privacy_mode(hide_physical: bool) -> Result<(), String> {
+/// - `target_fps`            -> sets `minimum_fps_target` so Apollo continuously outputs locked global 144Hz/240Hz
+pub fn set_display_privacy_mode(hide_physical: bool, target_fps: u32) -> Result<(), String> {
     let Some(creds) = load_host_creds() else {
         return Ok(());
     };
@@ -552,6 +551,7 @@ pub fn set_display_privacy_mode(hide_physical: bool) -> Result<(), String> {
     } else {
         "ensure_active"
     };
+    let min_fps = target_fps.clamp(30, 480);
     let ps = format!(
         r#"$ErrorActionPreference = 'Stop'
 add-type @"
@@ -567,21 +567,23 @@ $loginBody = (@{{ username = '{user}'; password = '{pass}' }} | ConvertTo-Json -
 $null = Invoke-WebRequest -UseBasicParsing -Uri 'https://127.0.0.1:47990/api/login' -Method Post -ContentType 'application/json' -Body $loginBody -SessionVariable sess -TimeoutSec 5
 if (-not $sess) {{ exit 0 }}
 $cfg = Invoke-RestMethod -Uri 'https://127.0.0.1:47990/api/config' -WebSession $sess -TimeoutSec 5
-if ($cfg.dd_configuration_option -eq '{target_opt}' -and $cfg.headless_mode -eq 'enabled' -and $cfg.hevc_mode -eq '0') {{ exit 0 }}
+if ($cfg.dd_configuration_option -eq '{target_opt}' -and $cfg.headless_mode -eq 'enabled' -and $cfg.hevc_mode -eq '0' -and "$($cfg.minimum_fps_target)" -eq '{min_fps}') {{ exit 0 }}
 $patch = @{{
   headless_mode = 'enabled'
   dd_configuration_option = '{target_opt}'
   dd_resolution_option = 'auto'
   dd_refresh_rate_option = 'auto'
   hevc_mode = '0'
+  minimum_fps_target = '{min_fps}'
 }} | ConvertTo-Json -Compress
 $null = Invoke-RestMethod -Uri 'https://127.0.0.1:47990/api/config' -Method Post -WebSession $sess -ContentType 'application/json' -Body $patch -TimeoutSec 5
 $null = Invoke-RestMethod -Uri 'https://127.0.0.1:47990/api/restart' -Method Post -WebSession $sess -TimeoutSec 5
-Start-Sleep -Milliseconds 1200
+Start-Sleep -Milliseconds 1800
 "#,
         user = creds.username.replace('\'', "''"),
         pass = creds.password.replace('\'', "''"),
         target_opt = target_opt,
+        min_fps = min_fps,
     );
 
     let out = std::process::Command::new("powershell")
@@ -594,6 +596,16 @@ Start-Sleep -Milliseconds 1200
     } else {
         Err(String::from_utf8_lossy(&out.stderr).trim().to_string())
     }
+}
+
+/// Explicitly switches Windows display topology to "Second screen only" (`DisplaySwitch.exe /external`)
+/// when the virtual display adapter is active, guaranteeing the host's physical laptop screen turns OFF
+/// (true privacy) and Windows renders the virtual screen at 1:1 native 2K/4K resolution instead of duplicating 1080p.
+pub fn enforce_exclusive_virtual_display() {
+    let _ = std::process::Command::new("DisplaySwitch.exe")
+        .arg("/external")
+        .creation_flags(CREATE_NO_WINDOW_FLAG)
+        .spawn();
 }
 
 // ============================================================================

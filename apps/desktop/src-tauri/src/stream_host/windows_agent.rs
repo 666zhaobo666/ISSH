@@ -368,11 +368,16 @@ async fn run_host_control_loop(
                                                 .get("hidePhysical")
                                                 .and_then(|v| v.as_bool())
                                                 .unwrap_or(true);
+                                            let target_fps = cand
+                                                .get("targetFps")
+                                                .and_then(|v| v.as_u64())
+                                                .unwrap_or(144) as u32;
                                             let tx = out_tx.clone();
                                             tokio::spawn(async move {
                                                 let _ = tokio::task::spawn_blocking(move || {
                                                     windows_service::set_display_privacy_mode(
                                                         hide_physical,
+                                                        target_fps,
                                                     )
                                                 })
                                                 .await;
@@ -384,6 +389,15 @@ async fn run_host_control_loop(
                                                     })
                                                     .to_string(),
                                                 );
+                                            });
+                                        }
+                                        "enforce_privacy_display" => {
+                                            tokio::spawn(async move {
+                                                tokio::time::sleep(Duration::from_millis(1600)).await;
+                                                let _ = tokio::task::spawn_blocking(
+                                                    windows_service::enforce_exclusive_virtual_display,
+                                                )
+                                                .await;
                                             });
                                         }
                                         "clipboard_set" => {
@@ -436,7 +450,7 @@ async fn run_host_control_loop(
                                                             "sessionId": sid,
                                                             "candidate": {
                                                                 "kind": "download_err",
-                                                                "error": "未选择文件（请先在远程电脑中选中一个或多个文件并按 Ctrl+C 复制）",
+                                                                "error": "未选择文件（请先在远程电脑中选中一个或多个文件/文件夹并按 Ctrl+C 复制）",
                                                             }
                                                         })
                                                         .to_string(),
@@ -444,15 +458,11 @@ async fn run_host_control_loop(
                                                     return;
                                                 }
                                                 let total_files = files.len();
-                                                for (idx, path) in files.into_iter().enumerate() {
+                                                for (idx, (path, rel_name)) in files.into_iter().enumerate() {
                                                     if !path.is_file() {
                                                         continue;
                                                     }
-                                                    let fname = path
-                                                        .file_name()
-                                                        .and_then(|s| s.to_str())
-                                                        .unwrap_or("file.bin")
-                                                        .to_string();
+                                                    let fname = rel_name;
                                                     let Ok(bytes) = std::fs::read(&path) else {
                                                         continue;
                                                     };
@@ -630,21 +640,28 @@ async fn run_host_control_loop(
 }
 
 fn sanitize_filename(name: &str) -> String {
-    let base = std::path::Path::new(name)
-        .file_name()
-        .and_then(|s| s.to_str())
-        .unwrap_or("file.bin");
-    let cleaned: String = base
-        .chars()
-        .map(|c| match c {
-            '<' | '>' | ':' | '"' | '/' | '\\' | '|' | '?' | '*' => '_',
-            _ => c,
-        })
-        .collect();
-    if cleaned.trim().is_empty() {
+    // Support safe relative paths (e.g. "MyFolder/sub/file.txt") while blocking path traversal ("..")
+    let mut parts: Vec<String> = Vec::new();
+    for seg in name.split(['/', '\\']) {
+        let trimmed = seg.trim();
+        if trimmed.is_empty() || trimmed == "." || trimmed == ".." {
+            continue;
+        }
+        let cleaned: String = trimmed
+            .chars()
+            .map(|c| match c {
+                '<' | '>' | ':' | '"' | '|' | '?' | '*' => '_',
+                _ => c,
+            })
+            .collect();
+        if !cleaned.is_empty() {
+            parts.push(cleaned);
+        }
+    }
+    if parts.is_empty() {
         "file.bin".to_string()
     } else {
-        cleaned
+        parts.join(std::path::MAIN_SEPARATOR_STR)
     }
 }
 
@@ -669,12 +686,45 @@ fn save_received_file(filename: &str, dest_dir: Option<&str>, data: &[u8]) -> Re
         }
     };
     let target = dir.join(filename);
+    if let Some(parent) = target.parent() {
+        std::fs::create_dir_all(parent).map_err(|e| format!("创建子目录失败: {e}"))?;
+    }
     std::fs::write(&target, data).map_err(|e| format!("写入文件失败: {e}"))?;
     Ok(target)
 }
 
-/// Reads file paths copied to the Windows clipboard (`CF_HDROP`, format 15) on the controlled PC.
-fn read_windows_clipboard_hdrop_files() -> Vec<PathBuf> {
+fn collect_files_recursive(
+    base_root: &std::path::Path,
+    cur: &std::path::Path,
+    out: &mut Vec<(PathBuf, String)>,
+) {
+    if out.len() >= 500 {
+        return;
+    }
+    if cur.is_file() {
+        let rel = cur
+            .strip_prefix(base_root)
+            .ok()
+            .map(|p| p.to_string_lossy().replace('\\', "/"))
+            .unwrap_or_else(|| {
+                cur.file_name()
+                    .and_then(|s| s.to_str())
+                    .unwrap_or("file.bin")
+                    .to_string()
+            });
+        out.push((cur.to_path_buf(), rel));
+    } else if cur.is_dir() {
+        if let Ok(entries) = std::fs::read_dir(cur) {
+            for entry in entries.flatten() {
+                collect_files_recursive(base_root, &entry.path(), out);
+            }
+        }
+    }
+}
+
+/// Reads files AND folders copied to the Windows clipboard (`CF_HDROP`, format 15) on the controlled PC,
+/// recursively expanding folders while preserving relative paths.
+fn read_windows_clipboard_hdrop_files() -> Vec<(PathBuf, String)> {
     use windows::Win32::System::DataExchange::{CloseClipboard, GetClipboardData, OpenClipboard};
     use windows::Win32::UI::Shell::{DragQueryFileW, HDROP};
 
@@ -695,9 +745,8 @@ fn read_windows_clipboard_hdrop_files() -> Vec<PathBuf> {
                         if written > 0 {
                             let s = String::from_utf16_lossy(&buf[..written as usize]);
                             let p = PathBuf::from(s);
-                            if p.is_file() {
-                                result.push(p);
-                            }
+                            let root = p.parent().unwrap_or_else(|| std::path::Path::new(""));
+                            collect_files_recursive(root, &p, &mut result);
                         }
                     }
                 }

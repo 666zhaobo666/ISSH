@@ -96,6 +96,8 @@ pub struct StreamEmbedBoundsDto {
     pub width: i32,
     pub height: i32,
     pub visible: bool,
+    #[serde(default)]
+    pub show_pill: bool,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -452,6 +454,7 @@ pub async fn stream_client_launch(
                 width: b.width,
                 height: b.height,
                 visible: b.visible,
+                show_pill: b.show_pill,
             }),
         };
         tokio::task::spawn_blocking(move || {
@@ -477,6 +480,7 @@ pub async fn stream_client_set_bounds(bounds: StreamEmbedBoundsDto) -> Result<()
             width: bounds.width,
             height: bounds.height,
             visible: bounds.visible,
+            show_pill: bounds.show_pill,
         });
     }
     #[cfg(not(target_os = "windows"))]
@@ -491,6 +495,85 @@ pub async fn stream_client_focus() -> Result<(), String> {
         moonlight_client::focus_embedded_window();
     }
     Ok(())
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct LocalExpandedFileDto {
+    pub full_path: String,
+    pub relative_path: String,
+    pub size: u64,
+}
+
+fn expand_local_path_recursive(
+    root: &std::path::Path,
+    cur: &std::path::Path,
+    out: &mut Vec<LocalExpandedFileDto>,
+) {
+    if out.len() >= 500 {
+        return;
+    }
+    if cur.is_file() {
+        let size = std::fs::metadata(cur).map(|m| m.len()).unwrap_or(0);
+        let rel = cur
+            .strip_prefix(root)
+            .ok()
+            .map(|p| p.to_string_lossy().replace('\\', "/"))
+            .unwrap_or_else(|| {
+                cur.file_name()
+                    .and_then(|s| s.to_str())
+                    .unwrap_or("file.bin")
+                    .to_string()
+            });
+        out.push(LocalExpandedFileDto {
+            full_path: cur.display().to_string(),
+            relative_path: rel,
+            size,
+        });
+    } else if cur.is_dir() {
+        if let Ok(entries) = std::fs::read_dir(cur) {
+            for entry in entries.flatten() {
+                expand_local_path_recursive(root, &entry.path(), out);
+            }
+        }
+    }
+}
+
+#[tauri::command]
+pub fn stream_get_default_download_dir() -> Result<String, String> {
+    let home = std::env::var("USERPROFILE")
+        .or_else(|_| std::env::var("HOME"))
+        .unwrap_or_else(|_| ".".to_string());
+    let dir = std::path::PathBuf::from(home)
+        .join("Downloads")
+        .join("ISSH-Stream");
+    let _ = std::fs::create_dir_all(&dir);
+    Ok(dir.display().to_string())
+}
+
+#[tauri::command]
+pub fn local_expand_paths(paths: Vec<String>) -> Result<Vec<LocalExpandedFileDto>, String> {
+    let mut out = Vec::new();
+    for raw in paths {
+        let p = std::path::PathBuf::from(raw.trim());
+        if !p.exists() {
+            continue;
+        }
+        let root = p.parent().unwrap_or_else(|| std::path::Path::new(""));
+        expand_local_path_recursive(root, &p, &mut out);
+    }
+    Ok(out)
+}
+
+#[tauri::command]
+pub fn local_read_file_base64(path: String) -> Result<String, String> {
+    use base64::Engine as _;
+    let meta = std::fs::metadata(&path).map_err(|e| format!("无法读取文件: {e}"))?;
+    if meta.len() > 50 * 1024 * 1024 {
+        return Err("单文件不能超过 50MB".to_string());
+    }
+    let bytes = std::fs::read(&path).map_err(|e| format!("读取文件失败: {e}"))?;
+    Ok(base64::engine::general_purpose::STANDARD.encode(bytes))
 }
 
 #[tauri::command]
@@ -513,14 +596,26 @@ pub fn local_save_downloaded_file(
     if !target_dir.is_dir() {
         return Err(format!("本地保存路径不存在: {}", dir.trim()));
     }
-    let safe_name = std::path::Path::new(&filename)
-        .file_name()
-        .and_then(|s| s.to_str())
-        .unwrap_or("file.bin");
+    let mut parts: Vec<String> = Vec::new();
+    for seg in filename.split(['/', '\\']) {
+        let t = seg.trim();
+        if t.is_empty() || t == "." || t == ".." {
+            continue;
+        }
+        parts.push(t.to_string());
+    }
+    let rel = if parts.is_empty() {
+        std::path::PathBuf::from("file.bin")
+    } else {
+        parts.iter().collect::<std::path::PathBuf>()
+    };
     let bytes = base64::engine::general_purpose::STANDARD
         .decode(data_base64.as_bytes())
         .map_err(|e| format!("解码下载数据失败: {e}"))?;
-    let out_path = target_dir.join(safe_name);
+    let out_path = target_dir.join(rel);
+    if let Some(parent) = out_path.parent() {
+        std::fs::create_dir_all(parent).map_err(|e| format!("创建子目录失败: {e}"))?;
+    }
     std::fs::write(&out_path, bytes).map_err(|e| format!("保存下载文件失败: {e}"))?;
     Ok(out_path.display().to_string())
 }

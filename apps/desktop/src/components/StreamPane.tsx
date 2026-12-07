@@ -12,7 +12,6 @@ import {
   Monitor,
   Play,
   RefreshCw,
-  SlidersHorizontal,
   Square,
   Unplug,
   Upload,
@@ -22,21 +21,27 @@ import {
 } from 'lucide-react';
 import type { ConnectionStatus, HostConfig } from '@issh/core';
 import { JellySwitch } from './JellyControls';
-import { RemoteTransferModal, type TransferProgressItem } from './RemoteTransferModal';
+import {
+  RemoteTransferModal,
+  type TransferProgressItem,
+  type UploadSourceItem,
+} from './RemoteTransferModal';
 import { isTauriRuntime } from '../transport/runtime';
-import { rdpGetDefaultDownloadDir } from '../transport/rdpClient';
 import {
   checkLocalDirExists,
   checkStreamPair,
   ensureStreamClientReady,
   focusStreamClient,
   getLocalDisplayCapabilities,
+  getStreamDefaultDownloadDir,
   launchStreamClient,
   listenStreamClientStatus,
   listenStreamEmbeddedReady,
   listenStreamPairPin,
   listenStreamSessionEnded,
+  listenStreamShowToolbar,
   readLocalClipboardText,
+  readLocalFileBase64,
   saveLocalDownloadedFile,
   setStreamClientBounds,
   startStreamAutoPair,
@@ -193,7 +198,7 @@ export function StreamPane({ host, active, isMobile, onStatusChange }: StreamPan
       .then((localCaps) => setCaps(localCaps))
       .catch(() => {});
     if (!downloadDir) {
-      void rdpGetDefaultDownloadDir()
+      void getStreamDefaultDownloadDir()
         .then((dir) => {
           if (dir) setDownloadDir(dir);
         })
@@ -256,27 +261,32 @@ export function StreamPane({ host, active, isMobile, onStatusChange }: StreamPan
     ];
   }, [caps]);
 
-  const computeViewportBounds = useCallback((visible: boolean): StreamEmbedBounds => {
-    const el = viewportRef.current;
-    const dpr = window.devicePixelRatio || 1;
-    if (!el) {
+  const computeViewportBounds = useCallback(
+    (visible: boolean, showPill = false): StreamEmbedBounds => {
+      const el = viewportRef.current;
+      const dpr = window.devicePixelRatio || 1;
+      if (!el) {
+        return {
+          x: 0,
+          y: 80,
+          width: Math.round(window.innerWidth * dpr),
+          height: Math.round((window.innerHeight - 80) * dpr),
+          visible,
+          showPill,
+        };
+      }
+      const rect = el.getBoundingClientRect();
       return {
-        x: 0,
-        y: 80,
-        width: Math.round(window.innerWidth * dpr),
-        height: Math.round((window.innerHeight - 80) * dpr),
+        x: Math.round(rect.left * dpr),
+        y: Math.round(rect.top * dpr),
+        width: Math.max(0, Math.round(rect.width * dpr)),
+        height: Math.max(0, Math.round(rect.height * dpr)),
         visible,
+        showPill,
       };
-    }
-    const rect = el.getBoundingClientRect();
-    return {
-      x: Math.round(rect.left * dpr),
-      y: Math.round(rect.top * dpr),
-      width: Math.max(0, Math.round(rect.width * dpr)),
-      height: Math.max(0, Math.round(rect.height * dpr)),
-      visible,
-    };
-  }, []);
+    },
+    [],
+  );
 
   // Hide embedded Win32 child window whenever a modal is open so HTML modals are never occluded!
   const shouldShowEmbedded = active && transferModal === null;
@@ -285,9 +295,9 @@ export function StreamPane({ host, active, isMobile, onStatusChange }: StreamPan
     (visibleOverride?: boolean) => {
       if (!streaming || prefsRef.current.displayMode !== 'embedded') return;
       const vis = visibleOverride ?? shouldShowEmbedded;
-      void setStreamClientBounds(computeViewportBounds(vis)).catch(() => {});
+      void setStreamClientBounds(computeViewportBounds(vis, vis && toolbarHidden)).catch(() => {});
     },
-    [computeViewportBounds, shouldShowEmbedded, streaming],
+    [computeViewportBounds, shouldShowEmbedded, streaming, toolbarHidden],
   );
 
   useEffect(() => {
@@ -312,11 +322,19 @@ export function StreamPane({ host, active, isMobile, onStatusChange }: StreamPan
       unlistenReady = fn;
     });
 
+    let unlistenPill: (() => void) | null = null;
+    void listenStreamShowToolbar(() => {
+      setToolbarHidden(false);
+    }).then((fn) => {
+      unlistenPill = fn;
+    });
+
     return () => {
       window.cancelAnimationFrame(raf);
       window.removeEventListener('resize', onResize);
       ro?.disconnect();
       unlistenReady?.();
+      unlistenPill?.();
     };
   }, [streaming, prefs.displayMode, shouldShowEmbedded, toolbarHidden, isFullscreen, syncBounds]);
 
@@ -534,16 +552,17 @@ export function StreamPane({ host, active, isMobile, onStatusChange }: StreamPan
       }
       setActiveHostIp(targetIp);
 
+      const { fps: effectiveFps } = resolveEffectiveDisplay(prefsRef.current, localCaps);
       await new Promise<void>((resolve) => {
         const timer = window.setTimeout(() => {
           resolvePrivacy = null;
           resolve();
-        }, 3500);
+        }, 4500);
         resolvePrivacy = () => {
           window.clearTimeout(timer);
           resolve();
         };
-        ctrl.sendDisplayPrivacy(prefsRef.current.hidePhysicalDisplay);
+        ctrl.sendDisplayPrivacy(prefsRef.current.hidePhysicalDisplay, effectiveFps);
       });
 
       unlistenStatus = await listenStreamClientStatus((msg) => setStageText(msg));
@@ -586,6 +605,9 @@ export function StreamPane({ host, active, isMobile, onStatusChange }: StreamPan
       setTargetAppName(preferredApp);
 
       await launchNativeWindow(targetIp, preferredApp, localCaps);
+      if (prefsRef.current.hidePhysicalDisplay) {
+        ctrl.sendEnforcePrivacyDisplay();
+      }
     } catch (err) {
       const msg = err instanceof Error ? err.message : String(err);
       setStatus('error');
@@ -679,7 +701,7 @@ export function StreamPane({ host, active, isMobile, onStatusChange }: StreamPan
     window.setTimeout(() => void focusStreamClient(), 120);
   };
 
-  const handleModalUpload = async (files: File[], targetPath: string) => {
+  const handleModalUpload = async (items: UploadSourceItem[], targetPath: string) => {
     const ctrl = controlRef.current;
     if (!ctrl) {
       setTransferError('控制通道未连接，请先连接主机');
@@ -703,48 +725,50 @@ export function StreamPane({ host, active, isMobile, onStatusChange }: StreamPan
         // ignore
       }
 
-      const items: TransferProgressItem[] = files.map((f) => ({
-        name: f.name,
+      const progressList: TransferProgressItem[] = items.map((it) => ({
+        name: it.relativePath,
         pct: 0,
         status: 'pending',
       }));
-      setProgressItems(items);
+      setProgressItems(progressList);
 
       let successCount = 0;
-      for (let i = 0; i < files.length; i++) {
-        const f = files[i];
-        setToolbarBadge(`上传中 ${i + 1}/${files.length}`);
+      for (let i = 0; i < items.length; i++) {
+        const it = items[i];
+        setToolbarBadge(`上传中 ${i + 1}/${items.length}`);
         setProgressItems((prev) =>
-          prev.map((it, idx) => (idx === i ? { ...it, status: 'active', pct: 2 } : it)),
+          prev.map((row, idx) => (idx === i ? { ...row, status: 'active', pct: 2 } : row)),
         );
         try {
-          await ctrl.uploadFile(
-            f,
-            (pct) => {
-              setProgressItems((prev) =>
-                prev.map((it, idx) => (idx === i ? { ...it, pct } : it)),
-              );
-            },
-            trimmed,
-          );
+          const onProg = (pct: number) => {
+            setProgressItems((prev) =>
+              prev.map((row, idx) => (idx === i ? { ...row, pct } : row)),
+            );
+          };
+          if (it.kind === 'browser') {
+            await ctrl.uploadFile(it.file, onProg, trimmed, it.relativePath);
+          } else {
+            const b64 = await readLocalFileBase64(it.fullPath);
+            await ctrl.uploadRawBase64(it.relativePath, b64, onProg, trimmed);
+          }
           successCount++;
           setProgressItems((prev) =>
-            prev.map((it, idx) => (idx === i ? { ...it, pct: 100, status: 'done' } : it)),
+            prev.map((row, idx) => (idx === i ? { ...row, pct: 100, status: 'done' } : row)),
           );
         } catch (err) {
           const msg = err instanceof Error ? err.message : String(err);
           setProgressItems((prev) =>
-            prev.map((it, idx) => (idx === i ? { ...it, status: 'error', detail: msg } : it)),
+            prev.map((row, idx) => (idx === i ? { ...row, status: 'error', detail: msg } : row)),
           );
         }
       }
       setToolbarBadge(null);
-      if (successCount === files.length) {
+      if (successCount === items.length) {
         setTransferDone(
           `全部 ${successCount} 个文件上传完成！（已保存至 ${check.path || trimmed || 'Desktop\\ISSH-Transfers'}）`,
         );
       } else {
-        setTransferError(`上传完成：成功 ${successCount}/${files.length} 个文件`);
+        setTransferError(`上传完成：成功 ${successCount}/${items.length} 个文件`);
       }
     } catch (err) {
       setTransferError(err instanceof Error ? err.message : String(err));
@@ -792,8 +816,8 @@ export function StreamPane({ host, active, isMobile, onStatusChange }: StreamPan
   if (streaming && prefs.displayMode === 'embedded') {
     return (
       <div ref={containerRef} className="relative flex h-full flex-col bg-black text-slate-200">
-        {/* Top Toolbar (matches RDP controls; collapses to floating pill when hidden or fullscreen) */}
-        {!toolbarHidden ? (
+        {/* Top Toolbar: completely removed when hidden/fullscreen (tiny 46x18px native floating pill floats over top-center) */}
+        {!toolbarHidden && (
           <div className="flex shrink-0 items-center justify-between gap-2 border-b border-white/10 bg-[#0c121c] px-3 py-1.5 text-xs">
             <div className="flex items-center gap-2">
               <span className="h-2 w-2 rounded-full bg-emerald-400" />
@@ -846,7 +870,7 @@ export function StreamPane({ host, active, isMobile, onStatusChange }: StreamPan
                 type="button"
                 onClick={() => setToolbarHidden(true)}
                 className="rounded-md p-1.5 text-slate-300 transition hover:bg-white/10"
-                title="隐藏工具栏"
+                title="隐藏工具栏（仅保留顶部极小控件）"
               >
                 <Eye className="h-3.5 w-3.5" />
               </button>
@@ -882,17 +906,6 @@ export function StreamPane({ host, active, isMobile, onStatusChange }: StreamPan
               </button>
             </div>
           </div>
-        ) : (
-          <div className="flex shrink-0 items-center justify-center bg-[#0c121c] py-0.5">
-            <button
-              type="button"
-              onClick={() => setToolbarHidden(false)}
-              className="inline-flex items-center gap-1 rounded-full border border-white/15 bg-white/10 px-3 py-0.5 text-[10.5px] text-slate-200 transition hover:bg-white/20"
-            >
-              <SlidersHorizontal className="h-3 w-3 text-emerald-400" />
-              展开工具栏
-            </button>
-          </div>
         )}
 
         {/* Exact viewport host region where the native GPU-rendered child window is embedded */}
@@ -923,10 +936,23 @@ export function StreamPane({ host, active, isMobile, onStatusChange }: StreamPan
           progressItems={progressItems}
           onClose={closeTransferModal}
           onChangePath={(v) => {
-            if (transferModal === 'upload') setUploadDir(v);
-            else setDownloadDir(v);
+            if (transferModal === 'upload') {
+              setUploadDir(v);
+              try {
+                localStorage.setItem(`issh.stream.uploadDir.${host.id}`, v);
+              } catch {
+                // ignore
+              }
+            } else {
+              setDownloadDir(v);
+              try {
+                localStorage.setItem('issh.stream.downloadDir.v1', v);
+              } catch {
+                // ignore
+              }
+            }
           }}
-          onStartUpload={(files, p) => void handleModalUpload(files, p)}
+          onStartUpload={(items, p) => void handleModalUpload(items, p)}
           onStartDownload={(p) => void handleModalDownload(p)}
         />
       </div>

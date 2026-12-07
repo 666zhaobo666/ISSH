@@ -60,9 +60,14 @@ import { isTouchDevice } from '../utils/touchEnv';
 import {
   checkLocalDirExists,
   getLocalDisplayCapabilities,
+  readLocalFileBase64,
   type LocalDisplayCapabilities,
 } from '../transport/streamClient';
-import { RemoteTransferModal, type TransferProgressItem } from './RemoteTransferModal';
+import {
+  RemoteTransferModal,
+  type TransferProgressItem,
+  type UploadSourceItem,
+} from './RemoteTransferModal';
 
 interface RdpPaneProps {
   host: HostConfig;
@@ -286,9 +291,13 @@ export function RdpPane({
   const [transferToast, setTransferToast] = useState<RdpFileProgressPayload | null>(null);
   const [infoToast, setInfoToast] = useState<string | null>(null);
   const [rdpTransferModal, setRdpTransferModal] = useState<'upload' | 'download' | null>(null);
-  const [rdpUploadDirInput, setRdpUploadDirInput] = useState<string>(
-    () => host.rdp?.uploadDir ?? '',
-  );
+  const [rdpUploadDirInput, setRdpUploadDirInput] = useState<string>(() => {
+    try {
+      return localStorage.getItem(`issh.rdp.uploadDir.${host.id}`) ?? host.rdp?.uploadDir ?? '';
+    } catch {
+      return host.rdp?.uploadDir ?? '';
+    }
+  });
   const [rdpModalBusy, setRdpModalBusy] = useState(false);
   const [rdpModalError, setRdpModalError] = useState<string | null>(null);
   const [rdpModalDone, setRdpModalDone] = useState<string | null>(null);
@@ -2297,8 +2306,14 @@ export function RdpPane({
           setRdpTransferModal(null);
         }}
         onChangePath={(v) => {
-          if (rdpTransferModal === 'upload') setRdpUploadDirInput(v);
-          else {
+          if (rdpTransferModal === 'upload') {
+            setRdpUploadDirInput(v);
+            try {
+              localStorage.setItem(`issh.rdp.uploadDir.${host.id}`, v);
+            } catch {
+              // ignore
+            }
+          } else {
             setDownloadDir(v);
             try {
               if (v.trim()) localStorage.setItem('issh.rdp_download_dir.v1', v.trim());
@@ -2307,7 +2322,7 @@ export function RdpPane({
             }
           }
         }}
-        onStartUpload={async (files) => {
+        onStartUpload={async (items: UploadSourceItem[]) => {
           if (!sessionIdRef.current) {
             setRdpModalError('RDP 会话未连接');
             return;
@@ -2315,18 +2330,27 @@ export function RdpPane({
           setRdpModalBusy(true);
           setRdpModalError(null);
           setRdpModalDone(null);
-          setRdpModalProgress(files.map((f) => ({ name: f.name, pct: 10, status: 'active' })));
+          setRdpModalProgress(
+            items.map((it) => ({ name: it.relativePath, pct: 10, status: 'active' })),
+          );
           try {
             const payload: RdpUploadFileItem[] = [];
-            for (const f of files) {
-              const buf = new Uint8Array(await f.arrayBuffer());
-              let bin = '';
-              for (let i = 0; i < buf.length; i++) bin += String.fromCharCode(buf[i]);
-              payload.push({ name: f.name, dataB64: btoa(bin) });
+            for (const it of items) {
+              if (it.kind === 'browser') {
+                const buf = new Uint8Array(await it.file.arrayBuffer());
+                let bin = '';
+                for (let i = 0; i < buf.length; i++) bin += String.fromCharCode(buf[i]);
+                payload.push({ name: it.relativePath, dataB64: btoa(bin) });
+              } else {
+                const dataB64 = await readLocalFileBase64(it.fullPath);
+                payload.push({ name: it.relativePath, dataB64 });
+              }
             }
             await rdpUploadFiles(sessionIdRef.current, payload);
-            setRdpModalProgress(files.map((f) => ({ name: f.name, pct: 100, status: 'done' })));
-            setRdpModalDone(`已推送 ${files.length} 个文件到远程桌面，正在自动粘贴`);
+            setRdpModalProgress(
+              items.map((it) => ({ name: it.relativePath, pct: 100, status: 'done' })),
+            );
+            setRdpModalDone(`已推送 ${items.length} 个文件到远程桌面，正在自动粘贴`);
           } catch (err) {
             setRdpModalError(err instanceof Error ? err.message : String(err));
           } finally {

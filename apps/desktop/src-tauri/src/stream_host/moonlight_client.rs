@@ -10,19 +10,25 @@ use std::sync::{Arc, Mutex};
 
 use serde::{Deserialize, Serialize};
 use tauri::{Emitter, Manager};
-use windows::core::{BOOL, PCWSTR};
-use windows::Win32::Foundation::{HWND, LPARAM, POINT, WPARAM};
+use windows::core::{w, BOOL, PCWSTR};
+use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
 use windows::Win32::Graphics::Gdi::{
-    EnumDisplaySettingsW, DEVMODEW, ENUM_CURRENT_SETTINGS, ENUM_DISPLAY_SETTINGS_MODE,
+    BeginPaint, CreateSolidBrush, DeleteObject, DrawTextW, EndPaint, EnumDisplaySettingsW,
+    FillRect, SetBkMode, SetTextColor, DEVMODEW, DT_CENTER, DT_SINGLELINE, DT_VCENTER,
+    ENUM_CURRENT_SETTINGS, ENUM_DISPLAY_SETTINGS_MODE, PAINTSTRUCT, TRANSPARENT,
 };
+use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::System::Threading::{AttachThreadInput, GetCurrentThreadId};
 use windows::Win32::UI::Input::KeyboardAndMouse::{GetAsyncKeyState, SetFocus};
 use windows::Win32::UI::WindowsAndMessaging::{
-    EnumWindows, GetCursorPos, GetGUIThreadInfo, GetWindowLongPtrW, GetWindowThreadProcessId,
-    IsChild, IsWindow, PostMessageW, SetParent, SetWindowLongPtrW, SetWindowPos, ShowWindow,
-    GUITHREADINFO, GWL_EXSTYLE, GWL_STYLE, HWND_TOP, SWP_FRAMECHANGED, SWP_NOACTIVATE,
-    SWP_SHOWWINDOW, SW_HIDE, SW_SHOW, WM_ACTIVATE, WS_BORDER, WS_CAPTION, WS_CHILD,
-    WS_CLIPSIBLINGS, WS_EX_APPWINDOW, WS_MAXIMIZEBOX, WS_MINIMIZEBOX, WS_POPUP, WS_SYSMENU,
+    CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, EnumWindows, GetCursorPos,
+    GetGUIThreadInfo, GetMessageW, GetWindowLongPtrW, GetWindowRect, GetWindowThreadProcessId,
+    IsChild, IsWindow, LoadCursorW, PostMessageW, RegisterClassW, SetParent, SetWindowLongPtrW,
+    SetWindowPos, ShowWindow, TranslateMessage, WindowFromPoint, GUITHREADINFO, GWL_EXSTYLE,
+    GWL_STYLE, HWND_TOP, HWND_TOPMOST, IDC_HAND, MSG, SWP_FRAMECHANGED, SWP_NOACTIVATE,
+    SWP_SHOWWINDOW, SW_HIDE, SW_SHOW, WM_ACTIVATE, WM_CLOSE, WM_LBUTTONUP, WM_PAINT, WNDCLASSW,
+    WS_BORDER, WS_CAPTION, WS_CHILD, WS_CLIPSIBLINGS, WS_EX_APPWINDOW, WS_EX_NOACTIVATE,
+    WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_MAXIMIZEBOX, WS_MINIMIZEBOX, WS_POPUP, WS_SYSMENU,
     WS_THICKFRAME, WS_VISIBLE,
 };
 
@@ -306,6 +312,8 @@ fn generate_four_digit_pin() -> String {
 
 static ACTIVE_PAIR_PID: AtomicU32 = AtomicU32::new(0);
 static EMBEDDED_HWND: AtomicIsize = AtomicIsize::new(0);
+static PILL_HWND: AtomicIsize = AtomicIsize::new(0);
+static PILL_APP: std::sync::OnceLock<tauri::AppHandle> = std::sync::OnceLock::new();
 static ATTACHED_TIDS: Mutex<Option<(u32, u32)>> = Mutex::new(None);
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize)]
@@ -316,6 +324,8 @@ pub struct EmbedBounds {
     pub width: i32,
     pub height: i32,
     pub visible: bool,
+    #[serde(default)]
+    pub show_pill: bool,
 }
 
 static LAST_EMBED_BOUNDS: Mutex<Option<EmbedBounds>> = Mutex::new(None);
@@ -360,7 +370,125 @@ fn hide_all_windows_of_pid(pid: u32) {
     }
 }
 
-use windows::Win32::UI::WindowsAndMessaging::WindowFromPoint;
+unsafe extern "system" fn pill_wnd_proc(
+    hwnd: HWND,
+    msg: u32,
+    wparam: WPARAM,
+    lparam: LPARAM,
+) -> LRESULT {
+    match msg {
+        WM_PAINT => {
+            let mut ps = PAINTSTRUCT::default();
+            let hdc = BeginPaint(hwnd, &mut ps);
+            let brush = CreateSolidBrush(windows::Win32::Foundation::COLORREF(0x00241812));
+            let _ = FillRect(hdc, &ps.rcPaint, brush);
+            let _ = DeleteObject(brush.into());
+            SetBkMode(hdc, TRANSPARENT);
+            SetTextColor(hdc, windows::Win32::Foundation::COLORREF(0x00A7F3D0));
+            let mut label: Vec<u16> = "···\0".encode_utf16().collect();
+            let mut rc = ps.rcPaint;
+            let _ = DrawTextW(
+                hdc,
+                &mut label[..3],
+                &mut rc,
+                DT_CENTER | DT_VCENTER | DT_SINGLELINE,
+            );
+            let _ = EndPaint(hwnd, &ps);
+            LRESULT(0)
+        }
+        WM_LBUTTONUP => {
+            if let Some(app) = PILL_APP.get() {
+                let _ = app.emit("stream-show-toolbar", ());
+            }
+            LRESULT(0)
+        }
+        WM_CLOSE => {
+            let _ = DestroyWindow(hwnd);
+            PILL_HWND.store(0, Ordering::SeqCst);
+            LRESULT(0)
+        }
+        _ => DefWindowProcW(hwnd, msg, wparam, lparam),
+    }
+}
+
+fn ensure_floating_pill_window(app: &tauri::AppHandle, parent_hwnd: HWND) {
+    let _ = PILL_APP.set(app.clone());
+    if PILL_HWND.load(Ordering::SeqCst) != 0 {
+        return;
+    }
+    let parent_raw = parent_hwnd.0 as isize;
+    std::thread::spawn(move || unsafe {
+        let hinst = GetModuleHandleW(None).unwrap_or_default();
+        let class_name = w!("ISSHStreamFloatingPill");
+        let wc = WNDCLASSW {
+            lpfnWndProc: Some(pill_wnd_proc),
+            hInstance: hinst.into(),
+            hCursor: LoadCursorW(None, IDC_HAND).unwrap_or_default(),
+            lpszClassName: class_name,
+            ..Default::default()
+        };
+        let _ = RegisterClassW(&wc);
+        let hwnd = CreateWindowExW(
+            WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE,
+            class_name,
+            w!(""),
+            WS_POPUP,
+            0,
+            0,
+            46,
+            18,
+            Some(HWND(parent_raw as *mut _)),
+            None,
+            Some(hinst.into()),
+            None,
+        );
+        if let Ok(h) = hwnd {
+            PILL_HWND.store(h.0 as isize, Ordering::SeqCst);
+            let mut msg = MSG::default();
+            while GetMessageW(&mut msg, None, 0, 0).as_bool() {
+                let _ = TranslateMessage(&msg);
+                DispatchMessageW(&msg);
+            }
+            PILL_HWND.store(0, Ordering::SeqCst);
+        }
+    });
+}
+
+fn update_floating_pill_position(show: bool) {
+    let pill_raw = PILL_HWND.load(Ordering::SeqCst);
+    if pill_raw == 0 {
+        return;
+    }
+    let pill = HWND(pill_raw as *mut _);
+    unsafe {
+        if !IsWindow(Some(pill)).as_bool() {
+            PILL_HWND.store(0, Ordering::SeqCst);
+            return;
+        }
+        if !show {
+            let _ = ShowWindow(pill, SW_HIDE);
+            return;
+        }
+        let emb_raw = EMBEDDED_HWND.load(Ordering::SeqCst);
+        if emb_raw != 0 {
+            let mut rc = RECT::default();
+            if GetWindowRect(HWND(emb_raw as *mut _), &mut rc).is_ok() {
+                let cx = rc.left + (rc.right - rc.left) / 2 - 23;
+                let cy = rc.top;
+                let _ = SetWindowPos(
+                    pill,
+                    Some(HWND_TOPMOST),
+                    cx,
+                    cy,
+                    46,
+                    18,
+                    SWP_NOACTIVATE | SWP_SHOWWINDOW,
+                );
+                let _ = ShowWindow(pill, SW_SHOW);
+            }
+        }
+    }
+}
 
 /// Gives keyboard focus to a cross-process child HWND by temporarily attaching the calling
 /// thread's input queue to the target window's thread (required by Win32 `SetFocus`).
@@ -413,6 +541,7 @@ pub fn set_embedded_bounds(bounds: EmbedBounds) {
         }
         if !bounds.visible || bounds.width <= 0 || bounds.height <= 0 {
             let _ = ShowWindow(hwnd, SW_HIDE);
+            update_floating_pill_position(false);
         } else {
             let _ = ShowWindow(hwnd, SW_SHOW);
             let _ = SetWindowPos(
@@ -424,6 +553,7 @@ pub fn set_embedded_bounds(bounds: EmbedBounds) {
                 bounds.height,
                 SWP_NOACTIVATE | SWP_SHOWWINDOW,
             );
+            update_floating_pill_position(bounds.show_pill);
         }
     }
 }
@@ -600,6 +730,7 @@ static ACTIVE_CLIENT: Mutex<Option<Child>> = Mutex::new(None);
 
 pub fn stop_active_client() {
     EMBEDDED_HWND.store(0, Ordering::SeqCst);
+    update_floating_pill_position(false);
     if let Ok(mut guard) = ATTACHED_TIDS.lock() {
         if let Some((parent_tid, child_tid)) = guard.take() {
             unsafe {
@@ -668,7 +799,7 @@ pub fn launch_stream_session(
         "--absolute-mouse".into(),
         "--quit-after".into(),
         "--capture-system-keys".into(),
-        "fullscreen".into(),
+        "always".into(),
         "--audio-config".into(),
         "stereo".into(),
     ];
@@ -742,6 +873,7 @@ pub fn launch_stream_session(
             .map(|h| h.0 as isize)
             .unwrap_or(0);
         if parent_raw != 0 {
+            ensure_floating_pill_window(app, HWND(parent_raw as *mut _));
             let app_embed = app.clone();
             std::thread::spawn(move || {
                 let parent_hwnd = HWND(parent_raw as *mut _);
