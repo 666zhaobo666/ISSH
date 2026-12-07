@@ -1,9 +1,12 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { getCurrentWindow } from '@tauri-apps/api/window';
 import {
   Check,
   ClipboardCopy,
   Gamepad2,
   Loader2,
+  Maximize2,
+  Minimize2,
   Monitor,
   Play,
   RefreshCw,
@@ -22,15 +25,18 @@ import {
   getLocalDisplayCapabilities,
   launchStreamClient,
   listenStreamClientStatus,
+  listenStreamEmbeddedReady,
   listenStreamPairPin,
   listenStreamSessionEnded,
   readLocalClipboardText,
+  setStreamClientBounds,
   startStreamAutoPair,
   stopStreamClient,
   StreamControlSession,
   writeLocalClipboardText,
   type LocalDisplayCapabilities,
   type RemoteHostHandshakeMeta,
+  type StreamEmbedBounds,
 } from '../transport/streamClient';
 
 interface StreamPaneProps {
@@ -45,7 +51,7 @@ interface StreamPrefs {
   resolution: string; // 'auto' | '1920x1080' | '2560x1440' | ...
   fps: number; // 0 = auto (local max)
   bitrateMbps: number;
-  displayMode: 'borderless' | 'fullscreen' | 'windowed';
+  displayMode: 'embedded' | 'borderless' | 'fullscreen' | 'windowed';
   enableAudio: boolean;
   muteHostAudio: boolean;
   enableGamepad: boolean;
@@ -61,7 +67,7 @@ function loadStreamPrefs(hostId: string): StreamPrefs {
         resolution: 'auto',
         fps: 0,
         bitrateMbps: 80,
-        displayMode: 'borderless',
+        displayMode: 'embedded',
         enableAudio: true,
         muteHostAudio: true,
         enableGamepad: true,
@@ -77,7 +83,7 @@ function loadStreamPrefs(hostId: string): StreamPrefs {
     resolution: 'auto',
     fps: 0,
     bitrateMbps: 80,
-    displayMode: 'borderless',
+    displayMode: 'embedded',
     enableAudio: true,
     muteHostAudio: true,
     enableGamepad: true,
@@ -105,19 +111,23 @@ const STANDARD_RES_PRESETS: Array<[number, number]> = [
   [3840, 2160],
 ];
 
-export function StreamPane({ host, isMobile, onStatusChange }: StreamPaneProps) {
-  const [status, setStatus] = useState<ConnectionStatus>('connecting');
-  const [stageText, setStageText] = useState<string>('正在检测本机显示能力与连接目标设备...');
+export function StreamPane({ host, active, isMobile, onStatusChange }: StreamPaneProps) {
+  // Configure-first: do NOT auto-connect when entering the tab
+  const [status, setStatus] = useState<ConnectionStatus>('disconnected');
+  const [stageText, setStageText] = useState<string>('请确认以下串流参数后，点击「开始串流连接」');
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
   const [streaming, setStreaming] = useState(false);
+  const [isFullscreen, setIsFullscreen] = useState(false);
   const [caps, setCaps] = useState<LocalDisplayCapabilities | null>(null);
   const [remoteMeta, setRemoteMeta] = useState<RemoteHostHandshakeMeta | null>(null);
   const [activeHostIp, setActiveHostIp] = useState<string>('');
   const [targetAppName, setTargetAppName] = useState<string>('Virtual Display');
+  const [activeDimsLabel, setActiveDimsLabel] = useState<string>('');
   const [prefs, setPrefs] = useState<StreamPrefs>(() => loadStreamPrefs(host.id));
 
   // File upload state
   const fileInputRef = useRef<HTMLInputElement | null>(null);
+  const viewportRef = useRef<HTMLDivElement | null>(null);
   const [uploadProgress, setUploadProgress] = useState<number | null>(null);
   const [transferToast, setTransferToast] = useState<string | null>(null);
 
@@ -135,6 +145,13 @@ export function StreamPane({ host, isMobile, onStatusChange }: StreamPaneProps) 
       return next;
     });
   };
+
+  // Load local display capabilities quietly on mount (without auto-connecting)
+  useEffect(() => {
+    void getLocalDisplayCapabilities()
+      .then((localCaps) => setCaps(localCaps))
+      .catch(() => {});
+  }, []);
 
   // Filtered resolution options: never exceed controller's max physical resolution
   const resolutionOptions = useMemo(() => {
@@ -181,6 +198,64 @@ export function StreamPane({ host, isMobile, onStatusChange }: StreamPaneProps) 
     ];
   }, [caps]);
 
+  const computeViewportBounds = useCallback(
+    (visible: boolean): StreamEmbedBounds => {
+      const el = viewportRef.current;
+      const dpr = window.devicePixelRatio || 1;
+      if (!el) {
+        return { x: 0, y: 80, width: Math.round(window.innerWidth * dpr), height: Math.round((window.innerHeight - 80) * dpr), visible };
+      }
+      const rect = el.getBoundingClientRect();
+      return {
+        x: Math.round(rect.left * dpr),
+        y: Math.round(rect.top * dpr),
+        width: Math.max(0, Math.round(rect.width * dpr)),
+        height: Math.max(0, Math.round(rect.height * dpr)),
+        visible,
+      };
+    },
+    [],
+  );
+
+  const syncBounds = useCallback(
+    (visibleOverride?: boolean) => {
+      if (!streaming || prefsRef.current.displayMode !== 'embedded') return;
+      const vis = visibleOverride ?? active;
+      void setStreamClientBounds(computeViewportBounds(vis)).catch(() => {});
+    },
+    [active, computeViewportBounds, streaming],
+  );
+
+  // Continuously sync embedded native window bounds with ISSH viewport & tab visibility
+  useEffect(() => {
+    if (!streaming || prefs.displayMode !== 'embedded') return;
+    syncBounds(active);
+    const raf = window.requestAnimationFrame(() => syncBounds(active));
+
+    const onResize = () => syncBounds(active);
+    window.addEventListener('resize', onResize);
+
+    let ro: ResizeObserver | null = null;
+    if (viewportRef.current && typeof ResizeObserver !== 'undefined') {
+      ro = new ResizeObserver(() => syncBounds(active));
+      ro.observe(viewportRef.current);
+    }
+
+    let unlistenReady: (() => void) | null = null;
+    void listenStreamEmbeddedReady(() => {
+      syncBounds(active);
+    }).then((fn) => {
+      unlistenReady = fn;
+    });
+
+    return () => {
+      window.cancelAnimationFrame(raf);
+      window.removeEventListener('resize', onResize);
+      ro?.disconnect();
+      unlistenReady?.();
+    };
+  }, [streaming, prefs.displayMode, active, syncBounds]);
+
   const resolveEffectiveDisplay = useCallback(
     (p: StreamPrefs, c: LocalDisplayCapabilities | null) => {
       const curW = c?.currentWidth ?? 1920;
@@ -208,7 +283,16 @@ export function StreamPane({ host, isMobile, onStatusChange }: StreamPaneProps) 
     async (hostIp: string, appName: string, c: LocalDisplayCapabilities | null) => {
       const p = prefsRef.current;
       const { width, height, fps } = resolveEffectiveDisplay(p, c);
-      setStageText(`正在拉起原生高刷窗口 (${width}×${height} @ ${fps}Hz)...`);
+      setActiveDimsLabel(`${width}×${height} @ ${fps}Hz`);
+      setStageText(`正在启动高刷串流 (${width}×${height} @ ${fps}Hz)...`);
+
+      // Switch to embedded viewport first so we can measure its exact rectangle
+      setStreaming(true);
+      await new Promise((r) => window.requestAnimationFrame(() => window.requestAnimationFrame(r)));
+
+      const embedBounds =
+        p.displayMode === 'embedded' ? computeViewportBounds(true) : undefined;
+
       await launchStreamClient({
         hostIp,
         appName,
@@ -221,13 +305,13 @@ export function StreamPane({ host, isMobile, onStatusChange }: StreamPaneProps) 
         muteHostAudio: p.muteHostAudio,
         enableGamepad: p.enableGamepad,
         enableYuv444: p.enableYuv444,
+        embedBounds,
       });
-      setStreaming(true);
       setStatus('connected');
-      setStageText(`原生高刷串流运行中 · ${width}×${height} @ ${fps}Hz`);
+      setStageText(`高刷串流运行中 · ${width}×${height} @ ${fps}Hz`);
       onStatusChangeRef.current?.('connected');
     },
-    [resolveEffectiveDisplay],
+    [computeViewportBounds, resolveEffectiveDisplay],
   );
 
   const connectAndLaunch = useCallback(async () => {
@@ -240,7 +324,7 @@ export function StreamPane({ host, isMobile, onStatusChange }: StreamPaneProps) 
 
     if (isMobile) {
       setStatus('disconnected');
-      setStageText('移动端请使用 ISSH 伴生高刷串流客户端连接局域网主机');
+      setStageText('移动端高刷串流即将支持，当前可使用 RDP 远程桌面');
       return;
     }
 
@@ -255,8 +339,7 @@ export function StreamPane({ host, isMobile, onStatusChange }: StreamPaneProps) 
     let unlistenPin: (() => void) | null = null;
 
     try {
-      setStageText('正在检测本机显示器分辨率与最高刷新率...');
-      const localCaps = await getLocalDisplayCapabilities();
+      const localCaps = caps ?? (await getLocalDisplayCapabilities());
       setCaps(localCaps);
 
       const deviceId = host.stream?.deviceId || host.host;
@@ -274,10 +357,10 @@ export function StreamPane({ host, isMobile, onStatusChange }: StreamPaneProps) 
         },
         onPairResult: (ok, err) => {
           if (ok) {
-            setStageText('安全配对已自动批准，正在进入高刷串流...');
+            setStageText('安全认证已自动通过，正在建立画面...');
           } else if (err) {
             hostPairError = err;
-            setStageText(`被控端自动配对异常：${err}`);
+            setStageText(`被控端自动认证异常：${err}`);
           }
         },
         onFileResult: (_tid, ok, pathOrErr) => {
@@ -312,10 +395,10 @@ export function StreamPane({ host, isMobile, onStatusChange }: StreamPaneProps) 
       setStageText('正在准备高刷串流引擎...');
       await ensureStreamClientReady();
 
-      setStageText(`正在检测与 ${targetIp} 的安全配对状态...`);
+      setStageText(`正在建立与 ${targetIp} 的安全连接...`);
       let pairCheck = await checkStreamPair(targetIp);
       if (!pairCheck.paired) {
-        setStageText('首次连接，正在进行同账号免密自动安全配对...');
+        setStageText('首次连接，正在后台静默完成同账号安全认证...');
         let pairErr: string | null = null;
         unlistenPin = await listenStreamPairPin(({ pin }) => {
           setStageText('正在自动完成双向安全授权...');
@@ -334,13 +417,12 @@ export function StreamPane({ host, isMobile, onStatusChange }: StreamPaneProps) 
           const detail = hostPairError || pairErr;
           throw new Error(
             detail
-              ? `自动安全配对失败：${detail}`
-              : '自动安全配对未完成，请确认目标电脑被控服务运行正常且防火墙放行局域网端口',
+              ? `自动安全认证失败：${detail}`
+              : '自动安全认证未完成，请确认目标电脑被控服务运行正常且防火墙放行局域网端口',
           );
         }
       }
 
-      // Prefer Apollo's built-in "Virtual Display" (auto-matches client resolution & Hz!), fallback to "Desktop"
       const preferredApp =
         pairCheck.apps.find((a) => /virtual\s*display/i.test(a)) ??
         pairCheck.apps.find((a) => /^desktop$/i.test(a)) ??
@@ -359,16 +441,15 @@ export function StreamPane({ host, isMobile, onStatusChange }: StreamPaneProps) 
       unlistenStatus?.();
       unlistenPin?.();
     }
-  }, [host.host, host.stream?.accessCode, host.stream?.deviceId, isMobile, launchNativeWindow]);
+  }, [caps, host.host, host.stream?.accessCode, host.stream?.deviceId, isMobile, launchNativeWindow]);
 
-  // Initial connect & listen for native window exit
+  // Listen for native stream exit & cleanup on tab unmount
   useEffect(() => {
-    void connectAndLaunch();
     let unlistenEnd: (() => void) | null = null;
     void listenStreamSessionEnded(() => {
       setStreaming(false);
       setStatus('disconnected');
-      setStageText('原生高刷串流窗口已关闭，可随时点击下方按钮重新拉起');
+      setStageText('串流已断开，可调整下方参数后重新连接');
       onStatusChangeRef.current?.('disconnected');
     }).then((fn) => {
       unlistenEnd = fn;
@@ -380,7 +461,7 @@ export function StreamPane({ host, isMobile, onStatusChange }: StreamPaneProps) 
       controlRef.current = null;
       void stopStreamClient();
     };
-  }, [connectAndLaunch]);
+  }, []);
 
   // Bidirectional clipboard sync while streaming is active
   useEffect(() => {
@@ -401,23 +482,30 @@ export function StreamPane({ host, isMobile, onStatusChange }: StreamPaneProps) 
   }, [streaming, prefs.enableClipboard]);
 
   const handleDisconnect = async () => {
+    if (isFullscreen) {
+      try {
+        await getCurrentWindow().setFullscreen(false);
+        setIsFullscreen(false);
+      } catch {
+        // ignore
+      }
+    }
     await stopStreamClient();
     setStreaming(false);
     setStatus('disconnected');
-    setStageText('已断开串流会话');
+    setStageText('串流已断开，可调整参数后随时重新连接');
     onStatusChangeRef.current?.('disconnected');
   };
 
-  const handleApplyAndRelaunch = async () => {
-    if (!activeHostIp) {
-      await connectAndLaunch();
-      return;
-    }
+  const handleToggleFullscreen = async () => {
     try {
-      setErrorMsg(null);
-      await launchNativeWindow(activeHostIp, targetAppName, caps);
-    } catch (err) {
-      setErrorMsg(err instanceof Error ? err.message : String(err));
+      const win = getCurrentWindow();
+      const next = !isFullscreen;
+      await win.setFullscreen(next);
+      setIsFullscreen(next);
+      window.setTimeout(() => syncBounds(true), 120);
+    } catch {
+      // ignore
     }
   };
 
@@ -440,6 +528,82 @@ export function StreamPane({ host, isMobile, onStatusChange }: StreamPaneProps) 
   const selectCls =
     'rounded-lg border border-white/10 bg-[#0d131f] px-2.5 py-1.5 text-xs text-slate-200 outline-none focus:border-emerald-500/60';
 
+  // In-Tab Embedded Streaming View (seamless native D3D11 rendering inside ISSH!)
+  if (streaming && prefs.displayMode === 'embedded') {
+    return (
+      <div className="flex h-full flex-col bg-black text-slate-200">
+        {/* Compact ISSH Stream Control Strip */}
+        <div className="flex shrink-0 items-center justify-between gap-2 border-b border-white/10 bg-[#0c121c] px-3 py-1.5 text-xs">
+          <div className="flex items-center gap-2">
+            <span className="h-2 w-2 rounded-full bg-emerald-400" />
+            <span className="font-semibold text-white">{host.name}</span>
+            {activeDimsLabel && (
+              <span className="rounded bg-emerald-500/15 px-1.5 py-0.5 font-mono text-[10.5px] text-emerald-300">
+                {activeDimsLabel}
+              </span>
+            )}
+            {activeHostIp && (
+              <span className="hidden font-mono text-[10.5px] text-slate-500 sm:inline">
+                LAN {activeHostIp}
+              </span>
+            )}
+            {transferToast && (
+              <span className="ml-2 inline-flex items-center gap-1 rounded bg-emerald-500/15 px-2 py-0.5 text-[11px] text-emerald-300">
+                <Check className="h-3 w-3" />
+                {transferToast}
+              </span>
+            )}
+          </div>
+
+          <div className="flex items-center gap-1.5">
+            <input
+              ref={fileInputRef}
+              type="file"
+              multiple
+              className="hidden"
+              onChange={(e) => void handleFileSelected(e)}
+            />
+            <button
+              type="button"
+              disabled={uploadProgress !== null}
+              onClick={() => fileInputRef.current?.click()}
+              className="inline-flex items-center gap-1 rounded-md border border-white/10 bg-white/5 px-2 py-1 text-[11px] text-slate-200 transition hover:bg-white/10 disabled:opacity-50"
+              title="发送文件到远程桌面"
+            >
+              <Upload className="h-3 w-3 text-emerald-400" />
+              {uploadProgress !== null ? `${uploadProgress}%` : '发文件'}
+            </button>
+            <button
+              type="button"
+              onClick={() => void handleToggleFullscreen()}
+              className="inline-flex items-center gap-1 rounded-md border border-white/10 bg-white/5 px-2 py-1 text-[11px] text-slate-200 transition hover:bg-white/10"
+              title={isFullscreen ? '退出全屏' : '全屏'}
+            >
+              {isFullscreen ? (
+                <Minimize2 className="h-3 w-3" />
+              ) : (
+                <Maximize2 className="h-3 w-3" />
+              )}
+              {isFullscreen ? '退出全屏' : '全屏'}
+            </button>
+            <button
+              type="button"
+              onClick={() => void handleDisconnect()}
+              className="inline-flex items-center gap-1 rounded-md border border-rose-500/40 bg-rose-500/15 px-2.5 py-1 text-[11px] font-medium text-rose-300 transition hover:bg-rose-500 hover:text-white"
+            >
+              <Square className="h-3 w-3" />
+              断开
+            </button>
+          </div>
+        </div>
+
+        {/* Exact viewport host region where the native GPU-rendered child window is embedded */}
+        <div ref={viewportRef} className="relative flex-1 bg-black" />
+      </div>
+    );
+  }
+
+  // Pre-connect Configuration Panel (user configures first, then clicks Connect!)
   return (
     <div className="flex h-full flex-col overflow-y-auto bg-[#080c13] p-6 text-slate-200">
       <div className="mx-auto flex w-full max-w-2xl flex-col gap-5">
@@ -470,10 +634,10 @@ export function StreamPane({ host, isMobile, onStatusChange }: StreamPaneProps) 
                   </span>
                 </div>
                 <p className="mt-0.5 text-xs text-slate-400">{stageText}</p>
-                {activeHostIp && (
+                {caps && (
                   <p className="mt-1 font-mono text-[11px] text-slate-500">
-                    局域网直连 {activeHostIp}
-                    {caps ? ` · 本机显示上限 ${caps.maxWidth}×${caps.maxHeight} @ ${caps.maxRefreshRate}Hz` : ''}
+                    本机显示上限 {caps.maxWidth}×{caps.maxHeight} @ {caps.maxRefreshRate}Hz
+                    {activeHostIp ? ` · 局域网 ${activeHostIp}` : ''}
                   </p>
                 )}
               </div>
@@ -494,10 +658,10 @@ export function StreamPane({ host, isMobile, onStatusChange }: StreamPaneProps) 
                   type="button"
                   disabled={status === 'connecting'}
                   onClick={() => void connectAndLaunch()}
-                  className="inline-flex items-center gap-1.5 rounded-lg bg-emerald-500 px-3.5 py-1.5 text-xs font-medium text-white transition hover:bg-emerald-400 disabled:opacity-50"
+                  className="inline-flex items-center gap-1.5 rounded-lg bg-emerald-500 px-4 py-2 text-xs font-semibold text-white shadow-lg shadow-emerald-500/20 transition hover:bg-emerald-400 disabled:opacity-50"
                 >
                   <Play className="h-3.5 w-3.5" />
-                  {status === 'connecting' ? '连接中…' : '启动高刷串流'}
+                  {status === 'connecting' ? '连接中…' : '开始串流连接'}
                 </button>
               )}
             </div>
@@ -512,11 +676,11 @@ export function StreamPane({ host, isMobile, onStatusChange }: StreamPaneProps) 
           {streaming && (
             <div className="mt-4 flex flex-wrap items-center justify-between gap-2 rounded-xl border border-emerald-500/20 bg-emerald-500/5 px-3.5 py-2.5 text-[11px] text-emerald-300">
               <span>
-                原生无边框高刷窗口已独立运行（按 <kbd className="rounded bg-black/40 px-1.5 py-0.5 font-mono">Ctrl+Alt+Shift+Q</kbd> 可随时退出返回 ISSH）
+                独立串流窗口运行中（按 <kbd className="rounded bg-black/40 px-1.5 py-0.5 font-mono">Ctrl+Alt+Shift+Q</kbd> 可随时退出返回 ISSH）
               </span>
               <button
                 type="button"
-                onClick={() => void handleApplyAndRelaunch()}
+                onClick={() => void launchNativeWindow(activeHostIp, targetAppName, caps)}
                 className="inline-flex items-center gap-1 rounded-md bg-emerald-500/20 px-2 py-1 text-[11px] text-emerald-200 hover:bg-emerald-500/30"
               >
                 <RefreshCw className="h-3 w-3" />
@@ -541,6 +705,28 @@ export function StreamPane({ host, isMobile, onStatusChange }: StreamPaneProps) 
           </div>
 
           <div className="grid grid-cols-1 gap-3.5 sm:grid-cols-2">
+            <div>
+              <label className="mb-1.5 block text-[11px] text-slate-400">显示模式</label>
+              <select
+                value={prefs.displayMode}
+                onChange={(e) =>
+                  updatePrefs({
+                    displayMode: e.target.value as
+                      | 'embedded'
+                      | 'borderless'
+                      | 'fullscreen'
+                      | 'windowed',
+                  })
+                }
+                className={`w-full ${selectCls}`}
+              >
+                <option value="embedded">ISSH 标签页内嵌（推荐）</option>
+                <option value="borderless">独立无边框全屏</option>
+                <option value="fullscreen">独立独占全屏</option>
+                <option value="windowed">独立窗口</option>
+              </select>
+            </div>
+
             <div>
               <label className="mb-1.5 block text-[11px] text-slate-400">显示分辨率</label>
               <select
@@ -572,23 +758,6 @@ export function StreamPane({ host, isMobile, onStatusChange }: StreamPaneProps) 
             </div>
 
             <div>
-              <label className="mb-1.5 block text-[11px] text-slate-400">窗口模式</label>
-              <select
-                value={prefs.displayMode}
-                onChange={(e) =>
-                  updatePrefs({
-                    displayMode: e.target.value as 'borderless' | 'fullscreen' | 'windowed',
-                  })
-                }
-                className={`w-full ${selectCls}`}
-              >
-                <option value="borderless">无边框全屏（推荐）</option>
-                <option value="fullscreen">独占全屏</option>
-                <option value="windowed">独立窗口</option>
-              </select>
-            </div>
-
-            <div>
               <label className="mb-1.5 block text-[11px] text-slate-400">视频码率上限</label>
               <select
                 value={prefs.bitrateMbps}
@@ -596,8 +765,8 @@ export function StreamPane({ host, isMobile, onStatusChange }: StreamPaneProps) 
                 className={`w-full ${selectCls}`}
               >
                 <option value={20}>20 Mbps（高清均衡）</option>
-                <option value={40}>40 Mbps（2K 高刷推荐）</option>
-                <option value={80}>80 Mbps（超清无损感）</option>
+                <option value={40}>40 Mbps（2K 高刷）</option>
+                <option value={80}>80 Mbps（超清无损感 · 推荐）</option>
                 <option value={120}>120 Mbps（4K / 极限原画）</option>
               </select>
             </div>
@@ -606,7 +775,7 @@ export function StreamPane({ host, isMobile, onStatusChange }: StreamPaneProps) 
 
         {/* Peripherals, Audio, Clipboard & File Transfer */}
         <div className="rounded-2xl border border-white/10 bg-[#0e1420] p-5">
-          <div className="mb-3 text-xs font-semibold text-white">外设、声音与跨设备协同</div>
+          <div className="mb-3 text-xs font-semibold text-white">画质增强、外设与跨设备协同</div>
           <div className="divide-y divide-white/5">
             <div className="flex items-center justify-between py-2.5">
               <div className="flex items-center gap-2.5">
@@ -680,7 +849,7 @@ export function StreamPane({ host, isMobile, onStatusChange }: StreamPaneProps) 
                 <div>
                   <div className="text-xs font-medium text-slate-200">跨设备文件传输</div>
                   <div className="text-[11px] text-slate-500">
-                    快速将本机文件发送到远程电脑桌面（Desktop\ISSH-Transfers）
+                    连接后可一键发送本机文件到远程桌面（Desktop\ISSH-Transfers）
                   </div>
                 </div>
               </div>

@@ -5,13 +5,22 @@ use std::io::{BufRead, BufReader};
 use std::os::windows::process::CommandExt;
 use std::path::PathBuf;
 use std::process::{Child, Command, Stdio};
-use std::sync::Mutex;
+use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicU32, Ordering};
+use std::sync::{Arc, Mutex};
 
 use serde::{Deserialize, Serialize};
-use tauri::Emitter;
-use windows::core::PCWSTR;
+use tauri::{Emitter, Manager};
+use windows::core::{BOOL, PCWSTR};
+use windows::Win32::Foundation::{HWND, LPARAM};
 use windows::Win32::Graphics::Gdi::{
     EnumDisplaySettingsW, DEVMODEW, ENUM_CURRENT_SETTINGS, ENUM_DISPLAY_SETTINGS_MODE,
+};
+use windows::Win32::UI::WindowsAndMessaging::{
+    EnumWindows, GetWindowLongPtrW, GetWindowThreadProcessId, IsWindow, SetParent,
+    SetWindowLongPtrW, SetWindowPos, ShowWindow, GWL_EXSTYLE, GWL_STYLE, HWND_TOP,
+    SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_SHOWWINDOW, SW_HIDE, SW_SHOW, WS_BORDER, WS_CAPTION,
+    WS_CHILD, WS_CLIPSIBLINGS, WS_EX_APPWINDOW, WS_MAXIMIZEBOX, WS_MINIMIZEBOX, WS_POPUP,
+    WS_SYSMENU, WS_THICKFRAME, WS_VISIBLE,
 };
 
 const CREATE_NO_WINDOW_FLAG: u32 = 0x08000000;
@@ -292,15 +301,99 @@ fn generate_four_digit_pin() -> String {
     format!("{n:04}")
 }
 
-static ACTIVE_PAIR_PID: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+static ACTIVE_PAIR_PID: AtomicU32 = AtomicU32::new(0);
+static EMBEDDED_HWND: AtomicIsize = AtomicIsize::new(0);
 
-/// Runs `Moonlight.exe pair <host_ip> --pin <PIN>` with a predefined 4-digit PIN,
-/// emits `stream-pair-pin` as soon as the pairing handshake starts (`getservercert` or 1.6s fallback)
+#[derive(Debug, Clone, Copy, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct EmbedBounds {
+    pub x: i32,
+    pub y: i32,
+    pub width: i32,
+    pub height: i32,
+    pub visible: bool,
+}
+
+static LAST_EMBED_BOUNDS: Mutex<Option<EmbedBounds>> = Mutex::new(None);
+
+struct EnumPidCtx {
+    pid: u32,
+    hwnds: Vec<isize>,
+}
+
+unsafe extern "system" fn enum_windows_by_pid_cb(hwnd: HWND, lparam: LPARAM) -> BOOL {
+    let ctx = &mut *(lparam.0 as *mut EnumPidCtx);
+    let mut win_pid = 0u32;
+    GetWindowThreadProcessId(hwnd, Some(&mut win_pid));
+    if win_pid == ctx.pid {
+        ctx.hwnds.push(hwnd.0 as isize);
+    }
+    BOOL(1)
+}
+
+fn find_windows_by_pid(pid: u32) -> Vec<HWND> {
+    let mut ctx = EnumPidCtx {
+        pid,
+        hwnds: Vec::new(),
+    };
+    unsafe {
+        let _ = EnumWindows(
+            Some(enum_windows_by_pid_cb),
+            LPARAM(&mut ctx as *mut EnumPidCtx as isize),
+        );
+    }
+    ctx.hwnds
+        .into_iter()
+        .map(|raw| HWND(raw as *mut _))
+        .collect()
+}
+
+fn hide_all_windows_of_pid(pid: u32) {
+    for hwnd in find_windows_by_pid(pid) {
+        unsafe {
+            let _ = ShowWindow(hwnd, SW_HIDE);
+        }
+    }
+}
+
+/// Updates position/size/visibility of the embedded native stream window inside ISSH's tab.
+pub fn set_embedded_bounds(bounds: EmbedBounds) {
+    if let Ok(mut guard) = LAST_EMBED_BOUNDS.lock() {
+        *guard = Some(bounds);
+    }
+    let raw = EMBEDDED_HWND.load(Ordering::SeqCst);
+    if raw == 0 {
+        return;
+    }
+    let hwnd = HWND(raw as *mut _);
+    unsafe {
+        if !IsWindow(Some(hwnd)).as_bool() {
+            EMBEDDED_HWND.store(0, Ordering::SeqCst);
+            return;
+        }
+        if !bounds.visible || bounds.width <= 0 || bounds.height <= 0 {
+            let _ = ShowWindow(hwnd, SW_HIDE);
+        } else {
+            let _ = ShowWindow(hwnd, SW_SHOW);
+            let _ = SetWindowPos(
+                hwnd,
+                Some(HWND_TOP),
+                bounds.x,
+                bounds.y,
+                bounds.width,
+                bounds.height,
+                SWP_NOACTIVATE | SWP_SHOWWINDOW,
+            );
+        }
+    }
+}
+
+/// Runs `Moonlight.exe pair <host_ip> --pin <PIN>` completely hidden (no popup window!)
+/// with a predefined 4-digit PIN, emitting `stream-pair-pin` as soon as the handshake starts
 /// so the remote ISSH host auto-approves it via local API with ZERO user interaction.
 pub fn run_auto_pair(app: &tauri::AppHandle, host_ip: &str) -> Result<(), String> {
     let exe = ensure_client_engine_ready(app)?;
-    // Kill any leftover pairing window (e.g. from React StrictMode double-mount or retry)
-    let prev_pid = ACTIVE_PAIR_PID.swap(0, std::sync::atomic::Ordering::SeqCst);
+    let prev_pid = ACTIVE_PAIR_PID.swap(0, Ordering::SeqCst);
     if prev_pid != 0 {
         let _ = Command::new("taskkill")
             .args(["/F", "/PID", &prev_pid.to_string()])
@@ -318,7 +411,18 @@ pub fn run_auto_pair(app: &tauri::AppHandle, host_ip: &str) -> Result<(), String
         .creation_flags(CREATE_NO_WINDOW_FLAG)
         .spawn()
         .map_err(|e| format!("启动安全配对进程失败: {e}"))?;
-    ACTIVE_PAIR_PID.store(child.id(), std::sync::atomic::Ordering::SeqCst);
+    let pair_pid = child.id();
+    ACTIVE_PAIR_PID.store(pair_pid, Ordering::SeqCst);
+
+    // Continuously hide any Qt pairing window so the user never sees a third-party pairing dialog
+    let hide_stop = Arc::new(AtomicBool::new(false));
+    let hide_stop_t = Arc::clone(&hide_stop);
+    std::thread::spawn(move || {
+        while !hide_stop_t.load(Ordering::Relaxed) {
+            hide_all_windows_of_pid(pair_pid);
+            std::thread::sleep(std::time::Duration::from_millis(15));
+        }
+    });
 
     let emitted = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
 
@@ -393,14 +497,19 @@ pub fn run_auto_pair(app: &tauri::AppHandle, host_ip: &str) -> Result<(), String
             Ok(Some(st)) => break st,
             Ok(None) => {
                 if start.elapsed() > std::time::Duration::from_secs(20) {
+                    hide_stop.store(true, Ordering::Relaxed);
                     let _ = child.kill();
                     return Err("自动安全配对超时，请确认目标电脑已通过 ISSH 安装并启动被控服务".to_string());
                 }
                 std::thread::sleep(std::time::Duration::from_millis(150));
             }
-            Err(e) => return Err(format!("等待配对结果失败: {e}")),
+            Err(e) => {
+                hide_stop.store(true, Ordering::Relaxed);
+                return Err(format!("等待配对结果失败: {e}"));
+            }
         }
     };
+    hide_stop.store(true, Ordering::Relaxed);
 
     let out_text = stdout_handle
         .and_then(|h| h.join().ok())
@@ -437,17 +546,19 @@ pub struct StreamLaunchRequest {
     pub height: u32,
     pub fps: u32,
     pub bitrate_kbps: u32,
-    pub display_mode: String, // "borderless" | "fullscreen" | "windowed"
+    pub display_mode: String, // "embedded" | "borderless" | "fullscreen" | "windowed"
     pub enable_audio: bool,
     pub mute_host_audio: bool,
     pub enable_gamepad: bool,
     pub enable_yuv444: bool,
+    pub embed_bounds: Option<EmbedBounds>,
 }
 
 static ACTIVE_CLIENT: Mutex<Option<Child>> = Mutex::new(None);
 
 pub fn stop_active_client() {
-    let pair_pid = ACTIVE_PAIR_PID.swap(0, std::sync::atomic::Ordering::SeqCst);
+    EMBEDDED_HWND.store(0, Ordering::SeqCst);
+    let pair_pid = ACTIVE_PAIR_PID.swap(0, Ordering::SeqCst);
     if pair_pid != 0 {
         let _ = Command::new("taskkill")
             .args(["/F", "/PID", &pair_pid.to_string()])
@@ -462,7 +573,8 @@ pub fn stop_active_client() {
     }
 }
 
-/// Launches the native low-latency streaming window directly (skipping any client launcher UI).
+/// Launches the native low-latency stream, embedding it seamlessly inside ISSH's main window
+/// when `display_mode == "embedded"` (or running as borderless/fullscreen/windowed if chosen).
 pub fn launch_stream_session(
     app: &tauri::AppHandle,
     req: StreamLaunchRequest,
@@ -470,9 +582,16 @@ pub fn launch_stream_session(
     let exe = ensure_client_engine_ready(app)?;
     stop_active_client();
 
-    let display_mode = match req.display_mode.as_str() {
+    let is_embedded = req.display_mode == "embedded";
+    if let Some(b) = req.embed_bounds {
+        if let Ok(mut guard) = LAST_EMBED_BOUNDS.lock() {
+            *guard = Some(b);
+        }
+    }
+
+    let cli_display_mode = match req.display_mode.as_str() {
         "fullscreen" => "fullscreen",
-        "windowed" => "windowed",
+        "windowed" | "embedded" => "windowed",
         _ => "borderless",
     };
 
@@ -496,7 +615,7 @@ pub fn launch_stream_session(
         "--bitrate".into(),
         bitrate.to_string(),
         "--display-mode".into(),
-        display_mode.into(),
+        cli_display_mode.into(),
         "--absolute-mouse".into(),
         "--quit-after".into(),
         "--capture-system-keys".into(),
@@ -536,9 +655,86 @@ pub fn launch_stream_session(
         .current_dir(client_engine_dir())
         .spawn()
         .map_err(|e| format!("启动原生高刷串流窗口失败: {e}"))?;
+    let child_pid = child.id();
 
     if let Ok(mut guard) = ACTIVE_CLIENT.lock() {
         *guard = Some(child);
+    }
+
+    // If embedded mode is active, reparent the native D3D11/SDL2 window right inside ISSH's main window
+    if is_embedded {
+        let parent_raw: isize = app
+            .get_webview_window("main")
+            .and_then(|w| w.hwnd().ok())
+            .map(|h| h.0 as isize)
+            .unwrap_or(0);
+        if parent_raw != 0 {
+            let app_embed = app.clone();
+            std::thread::spawn(move || {
+                let parent_hwnd = HWND(parent_raw as *mut _);
+                let deadline = std::time::Instant::now() + std::time::Duration::from_secs(12);
+                let mut attached = false;
+                while std::time::Instant::now() < deadline {
+                    let wins = find_windows_by_pid(child_pid);
+                    for hwnd in wins {
+                        unsafe {
+                            let style = GetWindowLongPtrW(hwnd, GWL_STYLE) as u32;
+                            // Wait until the actual visible SDL2/Qt stream window appears
+                            if (style & WS_VISIBLE.0) == 0 {
+                                continue;
+                            }
+                            let clean_style = (style
+                                & !(WS_CAPTION.0
+                                    | WS_THICKFRAME.0
+                                    | WS_MINIMIZEBOX.0
+                                    | WS_MAXIMIZEBOX.0
+                                    | WS_SYSMENU.0
+                                    | WS_POPUP.0
+                                    | WS_BORDER.0))
+                                | WS_CHILD.0
+                                | WS_VISIBLE.0
+                                | WS_CLIPSIBLINGS.0;
+                            SetWindowLongPtrW(hwnd, GWL_STYLE, clean_style as isize);
+
+                            let ex_style = GetWindowLongPtrW(hwnd, GWL_EXSTYLE) as u32;
+                            SetWindowLongPtrW(
+                                hwnd,
+                                GWL_EXSTYLE,
+                                (ex_style & !WS_EX_APPWINDOW.0) as isize,
+                            );
+
+                            let _ = SetParent(hwnd, Some(parent_hwnd));
+                            EMBEDDED_HWND.store(hwnd.0 as isize, Ordering::SeqCst);
+
+                            if let Ok(guard) = LAST_EMBED_BOUNDS.lock() {
+                                if let Some(b) = *guard {
+                                    if b.visible && b.width > 0 && b.height > 0 {
+                                        let _ = SetWindowPos(
+                                            hwnd,
+                                            Some(HWND_TOP),
+                                            b.x,
+                                            b.y,
+                                            b.width,
+                                            b.height,
+                                            SWP_FRAMECHANGED | SWP_SHOWWINDOW,
+                                        );
+                                    } else {
+                                        let _ = ShowWindow(hwnd, SW_HIDE);
+                                    }
+                                }
+                            }
+                            let _ = app_embed.emit("stream-embedded-ready", ());
+                            attached = true;
+                            break;
+                        }
+                    }
+                    if attached {
+                        break;
+                    }
+                    std::thread::sleep(std::time::Duration::from_millis(30));
+                }
+            });
+        }
     }
 
     let app_clone = app.clone();
@@ -550,6 +746,7 @@ pub fn launch_stream_session(
                     match child.try_wait() {
                         Ok(Some(_)) | Err(_) => {
                             *guard = None;
+                            EMBEDDED_HWND.store(0, Ordering::SeqCst);
                             true
                         }
                         Ok(None) => false,

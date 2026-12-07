@@ -73,6 +73,7 @@ pub struct StreamSystemInfraDto {
     pub supported: bool,
     pub service_installed: bool,
     pub service_running: bool,
+    pub presence_service_running: bool,
     pub vdd_installed: bool,
     pub vdd_name: String,
     pub has_service_config: bool,
@@ -85,6 +86,16 @@ pub struct StreamPairCheckDto {
     pub paired: bool,
     pub apps: Vec<String>,
     pub message: Option<String>,
+}
+
+#[derive(Debug, Clone, Copy, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct StreamEmbedBoundsDto {
+    pub x: i32,
+    pub y: i32,
+    pub width: i32,
+    pub height: i32,
+    pub visible: bool,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -102,6 +113,7 @@ pub struct StreamLaunchDto {
     pub enable_gamepad: bool,
     #[serde(default)]
     pub enable_yuv444: bool,
+    pub embed_bounds: Option<StreamEmbedBoundsDto>,
 }
 
 pub struct StreamHostManager {
@@ -219,6 +231,7 @@ pub async fn stream_get_system_infra() -> Result<StreamSystemInfraDto, String> {
             supported: st.supported,
             service_installed: st.service_installed,
             service_running: st.service_running,
+            presence_service_running: st.presence_service_running,
             vdd_installed: st.vdd_installed,
             vdd_name: st.vdd_name,
             has_service_config: st.has_service_config,
@@ -231,6 +244,7 @@ pub async fn stream_get_system_infra() -> Result<StreamSystemInfraDto, String> {
             supported: false,
             service_installed: false,
             service_running: false,
+            presence_service_running: false,
             vdd_installed: false,
             vdd_name: String::new(),
             has_service_config: false,
@@ -267,6 +281,7 @@ pub async fn stream_install_service(
             supported: st.supported,
             service_installed: st.service_installed,
             service_running: st.service_running,
+            presence_service_running: st.presence_service_running,
             vdd_installed: st.vdd_installed,
             vdd_name: st.vdd_name,
             has_service_config: st.has_service_config,
@@ -291,6 +306,7 @@ pub async fn stream_uninstall_service() -> Result<StreamSystemInfraDto, String> 
             supported: st.supported,
             service_installed: st.service_installed,
             service_running: st.service_running,
+            presence_service_running: st.presence_service_running,
             vdd_installed: st.vdd_installed,
             vdd_name: st.vdd_name,
             has_service_config: st.has_service_config,
@@ -425,6 +441,13 @@ pub async fn stream_client_launch(
             mute_host_audio: req.mute_host_audio,
             enable_gamepad: req.enable_gamepad,
             enable_yuv444: req.enable_yuv444,
+            embed_bounds: req.embed_bounds.map(|b| moonlight_client::EmbedBounds {
+                x: b.x,
+                y: b.y,
+                width: b.width,
+                height: b.height,
+                visible: b.visible,
+            }),
         };
         tokio::task::spawn_blocking(move || {
             moonlight_client::launch_stream_session(&app, launch_req)
@@ -437,6 +460,23 @@ pub async fn stream_client_launch(
         let _ = (app, req);
         Err("当前平台不支持桌面原生串流引擎".to_string())
     }
+}
+
+#[tauri::command]
+pub async fn stream_client_set_bounds(bounds: StreamEmbedBoundsDto) -> Result<(), String> {
+    #[cfg(target_os = "windows")]
+    {
+        moonlight_client::set_embedded_bounds(moonlight_client::EmbedBounds {
+            x: bounds.x,
+            y: bounds.y,
+            width: bounds.width,
+            height: bounds.height,
+            visible: bounds.visible,
+        });
+    }
+    #[cfg(not(target_os = "windows"))]
+    let _ = bounds;
+    Ok(())
 }
 
 #[tauri::command]

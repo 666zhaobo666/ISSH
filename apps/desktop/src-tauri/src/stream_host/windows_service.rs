@@ -2,14 +2,24 @@
 
 use std::os::windows::process::CommandExt;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::OnceLock;
 use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
-use windows::core::PCWSTR;
+use windows::core::{PCWSTR, PWSTR};
 use windows::Win32::Foundation::HINSTANCE;
+use windows::Win32::System::Services::{
+    RegisterServiceCtrlHandlerExW, SetServiceStatus, StartServiceCtrlDispatcherW,
+    SERVICE_ACCEPT_SHUTDOWN, SERVICE_ACCEPT_STOP, SERVICE_CONTROL_SHUTDOWN, SERVICE_CONTROL_STOP,
+    SERVICE_RUNNING, SERVICE_START_PENDING, SERVICE_STATUS, SERVICE_STATUS_CURRENT_STATE,
+    SERVICE_STATUS_HANDLE, SERVICE_STOPPED, SERVICE_STOP_PENDING, SERVICE_TABLE_ENTRYW,
+    SERVICE_WIN32_OWN_PROCESS,
+};
 use windows::Win32::UI::Shell::ShellExecuteW;
 use windows::Win32::UI::WindowsAndMessaging::SW_HIDE;
 
+const PRESENCE_SERVICE_NAME: &str = "ISSHPresenceService";
 const CREATE_NO_WINDOW_FLAG: u32 = 0x08000000;
 const APOLLO_FALLBACK_URL: &str =
     "https://github.com/ClassicOldSong/Apollo/releases/download/v0.4.6/Apollo-0.4.6.exe";
@@ -37,6 +47,7 @@ pub struct SystemInfraStatus {
     pub supported: bool,
     pub service_installed: bool,
     pub service_running: bool,
+    pub presence_service_running: bool,
     pub vdd_installed: bool,
     pub vdd_name: String,
     pub has_service_config: bool,
@@ -116,11 +127,13 @@ pub fn query_system_infra_status() -> SystemInfraStatus {
     let dir_present = find_apollo_install_dir().is_some();
     let installed = a_inst || s_inst || dir_present;
     let running = a_run || s_run;
+    let (_p_inst, p_run) = query_sc_service(PRESENCE_SERVICE_NAME);
 
     SystemInfraStatus {
         supported: true,
         service_installed: installed,
         service_running: running,
+        presence_service_running: p_run,
         vdd_installed: installed,
         vdd_name: if installed {
             "ISSH 自适应虚拟显示引擎".to_string()
@@ -188,6 +201,9 @@ pub fn install_system_service(cfg: &ServiceConfig) -> Result<SystemInfraStatus, 
     std::fs::write(host_creds_path(), creds_json)
         .map_err(|e| format!("写入本地凭证失败: {e}"))?;
 
+    let exe_path = std::env::current_exe().map_err(|e| format!("获取当前程序路径失败: {e}"))?;
+    let presence_bin = format!("\"{}\" --service", exe_path.display());
+
     let ps = format!(
         r#"$ErrorActionPreference = 'Stop'
 $workDir = '{work_dir}'
@@ -196,6 +212,8 @@ $donePath = '{done_path}'
 $credUser = '{cred_user}'
 $credPass = '{cred_pass}'
 $fallbackUrl = '{fallback_url}'
+$presenceSvc = '{presence_svc}'
+$presenceBin = '{presence_bin}'
 
 function Write-Log([string]$msg) {{
   $ts = (Get-Date).ToString('HH:mm:ss')
@@ -329,6 +347,18 @@ try {{
     Start-Sleep -Seconds 2
   }}
 
+  # 3. Install & start ISSHPresenceService (LocalSystem) so this PC stays online even before Windows login/unlock
+  Write-Log '正在注册开机免登录在线守护服务...'
+  if (Get-Service -Name $presenceSvc -ErrorAction SilentlyContinue) {{
+    sc.exe stop $presenceSvc | Out-Null
+    Start-Sleep -Milliseconds 600
+    sc.exe config $presenceSvc binPath= $presenceBin start= auto obj= LocalSystem | Out-Null
+  }} else {{
+    sc.exe create $presenceSvc binPath= $presenceBin start= auto obj= LocalSystem DisplayName= 'ISSH Stream Presence Service' | Out-Null
+  }}
+  sc.exe failure $presenceSvc reset= 86400 actions= restart/3000/restart/3000/restart/5000 | Out-Null
+  sc.exe start $presenceSvc | Out-Null
+
   Write-Log 'ISSH 高刷串流被控服务安装并启动完成'
   Set-Content -Path $donePath -Value 'OK' -Encoding UTF8
 }} catch {{
@@ -343,6 +373,8 @@ try {{
         cred_user = creds.username.replace('\'', "''"),
         cred_pass = creds.password.replace('\'', "''"),
         fallback_url = APOLLO_FALLBACK_URL,
+        presence_svc = PRESENCE_SERVICE_NAME,
+        presence_bin = presence_bin.replace('\'', "''"),
     );
 
     run_elevated_powershell(&ps)?;
@@ -388,7 +420,7 @@ pub fn uninstall_system_service() -> Result<SystemInfraStatus, String> {
         r#"$ErrorActionPreference = 'SilentlyContinue'
 $donePath = '{done_path}'
 try {{
-  foreach ($s in @('ApolloService', 'SunshineService', 'ISSHStreamService')) {{
+  foreach ($s in @('ApolloService', 'SunshineService', 'ISSHStreamService', 'ISSHPresenceService')) {{
     if (Get-Service -Name $s -ErrorAction SilentlyContinue) {{
       Stop-Service -Name $s -Force -ErrorAction SilentlyContinue
       Start-Sleep -Milliseconds 500
@@ -404,7 +436,7 @@ try {{
       Start-Sleep -Seconds 2
     }}
   }}
-  foreach ($s in @('ApolloService', 'SunshineService', 'ISSHStreamService')) {{
+  foreach ($s in @('ApolloService', 'SunshineService', 'ISSHStreamService', 'ISSHPresenceService')) {{
     if (Get-Service -Name $s -ErrorAction SilentlyContinue) {{
       sc.exe delete $s | Out-Null
     }}
@@ -542,8 +574,115 @@ $null = Invoke-RestMethod -Uri 'https://127.0.0.1:47990/api/restart' -Method Pos
         .output();
 }
 
-/// Kept as no-op compatibility entrypoints for `--service` / `--host-worker` CLI args.
-pub fn run_windows_service_main() {}
+// ============================================================================
+// Lightweight Pre-Login Presence Service (`issh-desktop.exe --service`)
+// Keeps this PC online in ISSH cloud & handles auto-pair/WOL even at Lock Screen
+// ============================================================================
+
+static STOP_REQUESTED: AtomicBool = AtomicBool::new(false);
+static STATUS_HANDLE: OnceLock<isize> = OnceLock::new();
+
+pub fn run_windows_service_main() {
+    let mut name_wide: Vec<u16> = PRESENCE_SERVICE_NAME
+        .encode_utf16()
+        .chain(std::iter::once(0))
+        .collect();
+    let table = [
+        SERVICE_TABLE_ENTRYW {
+            lpServiceName: PWSTR(name_wide.as_mut_ptr()),
+            lpServiceProc: Some(service_main_entry),
+        },
+        SERVICE_TABLE_ENTRYW::default(),
+    ];
+    unsafe {
+        let _ = StartServiceCtrlDispatcherW(table.as_ptr());
+    }
+}
+
+unsafe extern "system" fn service_ctrl_handler(
+    ctrl: u32,
+    _event_type: u32,
+    _event_data: *mut std::ffi::c_void,
+    _context: *mut std::ffi::c_void,
+) -> u32 {
+    match ctrl {
+        SERVICE_CONTROL_STOP | SERVICE_CONTROL_SHUTDOWN => {
+            STOP_REQUESTED.store(true, Ordering::SeqCst);
+            report_service_status(SERVICE_STOP_PENDING, 0);
+            0
+        }
+        _ => 0,
+    }
+}
+
+fn report_service_status(state: SERVICE_STATUS_CURRENT_STATE, exit_code: u32) {
+    let Some(&raw_h) = STATUS_HANDLE.get() else {
+        return;
+    };
+    let handle = SERVICE_STATUS_HANDLE(raw_h as *mut _);
+    let status = SERVICE_STATUS {
+        dwServiceType: SERVICE_WIN32_OWN_PROCESS,
+        dwCurrentState: state,
+        dwControlsAccepted: if state == SERVICE_RUNNING {
+            SERVICE_ACCEPT_STOP | SERVICE_ACCEPT_SHUTDOWN
+        } else {
+            0
+        },
+        dwWin32ExitCode: exit_code,
+        dwServiceSpecificExitCode: 0,
+        dwCheckPoint: 0,
+        dwWaitHint: 3000,
+    };
+    unsafe {
+        let _ = SetServiceStatus(handle, &status);
+    }
+}
+
+unsafe extern "system" fn service_main_entry(_argc: u32, _argv: *mut PWSTR) {
+    let name_wide: Vec<u16> = PRESENCE_SERVICE_NAME
+        .encode_utf16()
+        .chain(std::iter::once(0))
+        .collect();
+    if let Ok(h) = RegisterServiceCtrlHandlerExW(
+        PCWSTR(name_wide.as_ptr()),
+        Some(service_ctrl_handler),
+        None,
+    ) {
+        let _ = STATUS_HANDLE.set(h.0 as isize);
+    }
+
+    report_service_status(SERVICE_START_PENDING, 0);
+    report_service_status(SERVICE_RUNNING, 0);
+
+    let _ = rustls::crypto::ring::default_provider().install_default();
+    if let Ok(rt) = tokio::runtime::Runtime::new() {
+        rt.block_on(async {
+            while !STOP_REQUESTED.load(Ordering::SeqCst) {
+                if let Some(cfg) = load_service_config() {
+                    let _ = tokio::select! {
+                        res = super::windows_agent::run_standalone_agent(
+                            cfg.server_url,
+                            cfg.token,
+                            cfg.name,
+                            cfg.access_code,
+                        ) => res,
+                        _ = async {
+                            while !STOP_REQUESTED.load(Ordering::SeqCst) {
+                                tokio::time::sleep(Duration::from_millis(500)).await;
+                            }
+                        } => Ok(()),
+                    };
+                }
+                if !STOP_REQUESTED.load(Ordering::SeqCst) {
+                    tokio::time::sleep(Duration::from_secs(3)).await;
+                }
+            }
+        });
+    }
+
+    report_service_status(SERVICE_STOPPED, 0);
+}
+
 pub fn is_apollo_installed() -> bool {
     let st = query_system_infra_status();
     st.service_installed

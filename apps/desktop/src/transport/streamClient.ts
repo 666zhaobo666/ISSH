@@ -25,6 +25,7 @@ export interface StreamSystemInfraStatus {
   supported: boolean;
   serviceInstalled: boolean;
   serviceRunning: boolean;
+  presenceServiceRunning: boolean;
   vddInstalled: boolean;
   vddName: string;
   hasServiceConfig: boolean;
@@ -53,6 +54,14 @@ export interface StreamPairCheckResult {
   message?: string | null;
 }
 
+export interface StreamEmbedBounds {
+  x: number;
+  y: number;
+  width: number;
+  height: number;
+  visible: boolean;
+}
+
 export interface StreamLaunchOptions {
   hostIp: string;
   appName?: string | null;
@@ -60,11 +69,12 @@ export interface StreamLaunchOptions {
   height: number;
   fps: number;
   bitrateKbps: number;
-  displayMode: 'borderless' | 'fullscreen' | 'windowed';
+  displayMode: 'embedded' | 'borderless' | 'fullscreen' | 'windowed';
   enableAudio: boolean;
   muteHostAudio: boolean;
   enableGamepad: boolean;
   enableYuv444?: boolean;
+  embedBounds?: StreamEmbedBounds;
 }
 
 export interface RemoteHostHandshakeMeta {
@@ -254,6 +264,7 @@ export async function getStreamSystemInfra(): Promise<StreamSystemInfraStatus> {
       supported: false,
       serviceInstalled: false,
       serviceRunning: false,
+      presenceServiceRunning: false,
       vddInstalled: false,
       vddName: '',
       hasServiceConfig: false,
@@ -298,9 +309,19 @@ export async function launchStreamClient(opts: StreamLaunchOptions): Promise<voi
   await invoke('stream_client_launch', { req: opts });
 }
 
+export async function setStreamClientBounds(bounds: StreamEmbedBounds): Promise<void> {
+  if (!isTauriRuntime()) return;
+  await invoke('stream_client_set_bounds', { bounds });
+}
+
 export async function stopStreamClient(): Promise<void> {
   if (!isTauriRuntime()) return;
   await invoke('stream_client_stop');
+}
+
+export async function listenStreamEmbeddedReady(handler: () => void): Promise<UnlistenFn> {
+  if (!isTauriRuntime()) return () => {};
+  return listen('stream-embedded-ready', () => handler());
 }
 
 export async function listenStreamClientStatus(

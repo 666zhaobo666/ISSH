@@ -170,9 +170,11 @@ export function HostsManagerPane({
       if (h.protocol === 'stream') {
         const devId = h.stream?.deviceId || h.host;
         if (devId) seenStreamIds.add(devId);
-        if (!h.group?.trim()) {
-          return { ...h, group: '串流' };
-        }
+        return {
+          ...h,
+          group: h.group?.trim() || '串流',
+          osType: h.osType?.trim() || 'windows',
+        };
       }
       return h;
     });
@@ -214,6 +216,7 @@ export function HostsManagerPane({
         host: dev.deviceId,
         port: 47989,
         username: dev.gpuName || dev.osType || 'Windows',
+        osType: dev.osType || 'windows',
         group: '串流',
         auth: { type: 'auto' },
         stream: {
@@ -787,11 +790,9 @@ export function HostsManagerPane({
 
               {/* Actions */}
               <div className="mt-3 flex items-center justify-between gap-2 border-t border-white/5 pt-2.5">
-                <span className="flex shrink-0 items-center gap-1 whitespace-nowrap text-[10px] text-slate-500">
+                <span className="flex min-w-0 items-center gap-1 truncate text-[10px] text-slate-500">
                   {h.protocol === 'stream' ? (
-                    <>
-                      <Server className="h-3 w-3 shrink-0 text-emerald-400" /> 同账号自动同步
-                    </>
+                    <span className="truncate">{h.username || 'Windows'}</span>
                   ) : h.auth.type === 'password' ? (
                     <>
                       <Lock className="h-3 w-3 shrink-0" /> 密码

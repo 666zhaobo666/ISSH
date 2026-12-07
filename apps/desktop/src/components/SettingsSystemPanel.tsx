@@ -134,13 +134,15 @@ export function SettingsSystemPanel() {
     }
   };
 
-  const statusText = info?.connected
-    ? info.activeSessions > 0
-      ? `在线 · ${info.activeSessions} 路连接中`
-      : '在线待连'
-    : info?.running
-      ? '连接云端中…'
-      : '未开启';
+  const statusText = infra?.presenceServiceRunning
+    ? '系统守护在线（支持开机未解锁直连）'
+    : info?.connected
+      ? info.activeSessions > 0
+        ? `在线 · ${info.activeSessions} 路连接中`
+        : '在线待连'
+      : info?.running
+        ? '连接云端中…'
+        : '未开启';
 
   const inputCls =
     'w-48 rounded-[var(--issh-radius-ctrl)] border border-[var(--issh-line)] bg-[var(--issh-workspace)] px-2.5 py-1.5 text-xs text-[var(--issh-text)] outline-none focus:border-emerald-500/60';
@@ -189,8 +191,8 @@ export function SettingsSystemPanel() {
               description={`开启后本机将自动出现在同账号设备的「主机 → 串流」分组中。当前状态：${statusText}`}
             >
               <JellySwitch
-                checked={Boolean(info.running)}
-                disabled={busy}
+                checked={Boolean(info.running || infra?.presenceServiceRunning)}
+                disabled={busy || Boolean(infra?.presenceServiceRunning)}
                 onChange={(v) => void toggleHost(v)}
               />
             </SettingRow>

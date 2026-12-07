@@ -343,6 +343,7 @@ pub fn run() {
             stream_host::stream_client_check_pair,
             stream_host::stream_client_start_pair,
             stream_host::stream_client_launch,
+            stream_host::stream_client_set_bounds,
             stream_host::stream_client_stop,
             desktop_shell::app_set_close_to_tray,
             desktop_shell::app_get_autostart,
