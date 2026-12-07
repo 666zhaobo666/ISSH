@@ -557,7 +557,7 @@ export function StreamPane({ host, active, isMobile, onStatusChange }: StreamPan
         const timer = window.setTimeout(() => {
           resolvePrivacy = null;
           resolve();
-        }, 4500);
+        }, 7000);
         resolvePrivacy = () => {
           window.clearTimeout(timer);
           resolve();
@@ -763,12 +763,8 @@ export function StreamPane({ host, active, isMobile, onStatusChange }: StreamPan
         }
       }
       setToolbarBadge(null);
-      if (successCount === items.length) {
-        setTransferDone(
-          `全部 ${successCount} 个文件上传完成！（已保存至 ${check.path || trimmed || 'Desktop\\ISSH-Transfers'}）`,
-        );
-      } else {
-        setTransferError(`上传完成：成功 ${successCount}/${items.length} 个文件`);
+      if (successCount < items.length) {
+        setTransferError(`部分文件上传失败（成功 ${successCount}/${items.length}）`);
       }
     } catch (err) {
       setTransferError(err instanceof Error ? err.message : String(err));

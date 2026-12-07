@@ -533,15 +533,28 @@ Write-Output 'PAIR_OK'
     }
 }
 
+fn compute_min_fps_target(target_fps: u32) -> u32 {
+    match target_fps {
+        0 => 0,
+        1..=59 => target_fps.saturating_sub(5).max(24),
+        60..=89 => 55,
+        90..=119 => 75,
+        120..=143 => 100,
+        144 => 120,
+        _ => ((target_fps as f32) * 0.84).round() as u32,
+    }
+}
+
 /// Ensures existing Apollo installations have exclusive virtual display mode enabled.
 pub fn ensure_optimal_display_config() {
     let _ = set_display_privacy_mode(true, 144);
 }
 
-/// Switches the host's physical display behavior and locked global minimum FPS during streaming:
+/// Switches the host's physical display behavior during streaming:
 /// - `hide_physical = true`  -> `ensure_only_display` (turns off host physical screen: private + 1:1 native 2K/4K)
 /// - `hide_physical = false` -> `ensure_active` (keeps host physical screen turned on)
-/// - `target_fps`            -> sets `minimum_fps_target` so Apollo continuously outputs locked global 144Hz/240Hz
+/// Sets `minimum_fps_target` with headroom (144->120, 120->100, 60->55) + `nvenc_preset = 1` (fastest NVENC)
+/// so 2K 144Hz never exceeds the 6.9ms frame budget or thermal-throttles laptop GPUs.
 pub fn set_display_privacy_mode(hide_physical: bool, target_fps: u32) -> Result<(), String> {
     let Some(creds) = load_host_creds() else {
         return Ok(());
@@ -551,7 +564,7 @@ pub fn set_display_privacy_mode(hide_physical: bool, target_fps: u32) -> Result<
     } else {
         "ensure_active"
     };
-    let min_fps = target_fps.clamp(30, 480);
+    let min_fps = compute_min_fps_target(target_fps);
     let ps = format!(
         r#"$ErrorActionPreference = 'Stop'
 add-type @"
@@ -567,7 +580,7 @@ $loginBody = (@{{ username = '{user}'; password = '{pass}' }} | ConvertTo-Json -
 $null = Invoke-WebRequest -UseBasicParsing -Uri 'https://127.0.0.1:47990/api/login' -Method Post -ContentType 'application/json' -Body $loginBody -SessionVariable sess -TimeoutSec 5
 if (-not $sess) {{ exit 0 }}
 $cfg = Invoke-RestMethod -Uri 'https://127.0.0.1:47990/api/config' -WebSession $sess -TimeoutSec 5
-if ($cfg.dd_configuration_option -eq '{target_opt}' -and $cfg.headless_mode -eq 'enabled' -and $cfg.hevc_mode -eq '0' -and "$($cfg.minimum_fps_target)" -eq '{min_fps}') {{ exit 0 }}
+if ($cfg.dd_configuration_option -eq '{target_opt}' -and $cfg.headless_mode -eq 'enabled' -and $cfg.hevc_mode -eq '0' -and "$($cfg.minimum_fps_target)" -eq '{min_fps}' -and "$($cfg.nvenc_preset)" -eq '1') {{ exit 0 }}
 $patch = @{{
   headless_mode = 'enabled'
   dd_configuration_option = '{target_opt}'
@@ -575,10 +588,20 @@ $patch = @{{
   dd_refresh_rate_option = 'auto'
   hevc_mode = '0'
   minimum_fps_target = '{min_fps}'
+  nvenc_preset = '1'
 }} | ConvertTo-Json -Compress
 $null = Invoke-RestMethod -Uri 'https://127.0.0.1:47990/api/config' -Method Post -WebSession $sess -ContentType 'application/json' -Body $patch -TimeoutSec 5
 $null = Invoke-RestMethod -Uri 'https://127.0.0.1:47990/api/restart' -Method Post -WebSession $sess -TimeoutSec 5
-Start-Sleep -Milliseconds 1800
+# Wait until Apollo finishes restarting so the client's very first connect never gets dropped
+Start-Sleep -Milliseconds 1200
+for ($i = 0; $i -lt 12; $i++) {{
+  try {{
+    $null = Invoke-WebRequest -UseBasicParsing -Uri 'https://127.0.0.1:47990/api/login' -Method Post -ContentType 'application/json' -Body $loginBody -TimeoutSec 2
+    break
+  }} catch {{
+    Start-Sleep -Milliseconds 400
+  }}
+}}
 "#,
         user = creds.username.replace('\'', "''"),
         pass = creds.password.replace('\'', "''"),

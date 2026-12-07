@@ -666,8 +666,29 @@ fn sanitize_filename(name: &str) -> String {
 }
 
 fn default_transfer_dir() -> PathBuf {
-    let home = std::env::var("USERPROFILE").unwrap_or_else(|_| r"C:\Users\Public".to_string());
-    PathBuf::from(home).join("Desktop").join("ISSH-Transfers")
+    // When running under LocalSystem (ISSHPresenceService), USERPROFILE points to systemprofile;
+    // detect the active logged-in interactive user's Desktop instead!
+    if let Ok(home) = std::env::var("USERPROFILE") {
+        let lower = home.to_lowercase();
+        if !lower.contains("systemprofile") && !lower.contains("serviceprofiles") {
+            return PathBuf::from(home).join("Desktop").join("ISSH-Transfers");
+        }
+    }
+    if let Ok(out) = std::process::Command::new("powershell")
+        .args([
+            "-NoProfile",
+            "-Command",
+            "$u = (Get-CimInstance Win32_ComputerSystem).UserName; if ($u) { $n = $u.Split('\\')[-1]; $p = Join-Path 'C:\\Users' $n; if (Test-Path $p) { Write-Output $p } }",
+        ])
+        .creation_flags(CREATE_NO_WINDOW_FLAG)
+        .output()
+    {
+        let s = String::from_utf8_lossy(&out.stdout).trim().to_string();
+        if !s.is_empty() {
+            return PathBuf::from(s).join("Desktop").join("ISSH-Transfers");
+        }
+    }
+    PathBuf::from(r"C:\Users\Public\Desktop\ISSH-Transfers")
 }
 
 fn save_received_file(filename: &str, dest_dir: Option<&str>, data: &[u8]) -> Result<PathBuf, String> {

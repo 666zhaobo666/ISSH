@@ -632,6 +632,7 @@ export class StreamControlSession {
   private closed = false;
   private cb: StreamControlCallbacks;
   private dirResolvers = new Map<string, (res: { exists: boolean; path: string }) => void>();
+  private fileResolvers = new Map<string, (res: { ok: boolean; detail: string }) => void>();
 
   constructor(
     private deviceId: string,
@@ -699,13 +700,23 @@ export class StreamControlSession {
               error: typeof cand.error === 'string' ? cand.error : undefined,
             });
           } else if (kind === 'file_ok') {
-            this.cb.onFileResult?.(String(cand.transferId ?? ''), true, String(cand.path ?? ''));
+            const tid = String(cand.transferId ?? '');
+            const path = String(cand.path ?? '');
+            const fn = this.fileResolvers.get(tid);
+            if (fn) {
+              this.fileResolvers.delete(tid);
+              fn({ ok: true, detail: path });
+            }
+            this.cb.onFileResult?.(tid, true, path);
           } else if (kind === 'file_err') {
-            this.cb.onFileResult?.(
-              String(cand.transferId ?? ''),
-              false,
-              String(cand.error ?? '文件保存失败'),
-            );
+            const tid = String(cand.transferId ?? '');
+            const err = String(cand.error ?? '文件保存失败');
+            const fn = this.fileResolvers.get(tid);
+            if (fn) {
+              this.fileResolvers.delete(tid);
+              fn({ ok: false, detail: err });
+            }
+            this.cb.onFileResult?.(tid, false, err);
           }
         }
       });
@@ -820,7 +831,7 @@ export class StreamControlSession {
       },
     });
 
-    const chunkSize = 48 * 1024;
+    const chunkSize = 16 * 1024;
     for (let offset = 0; offset < buf.length; offset += chunkSize) {
       if (this.closed) throw new Error('传输已中断');
       const slice = buf.subarray(offset, Math.min(offset + chunkSize, buf.length));
@@ -833,16 +844,32 @@ export class StreamControlSession {
         candidate: { kind: 'file_chunk', transferId, data: b64 },
       });
       onProgress?.(
-        Math.min(99, Math.round(((offset + slice.length) / Math.max(1, buf.length)) * 100)),
+        Math.min(96, Math.round(((offset + slice.length) / Math.max(1, buf.length)) * 96)),
       );
-      await new Promise((r) => setTimeout(r, 4));
+      await new Promise((r) => setTimeout(r, 8));
     }
+
+    const ackPromise = new Promise<{ ok: boolean; detail: string }>((resolve) => {
+      const timer = window.setTimeout(() => {
+        this.fileResolvers.delete(transferId);
+        resolve({ ok: false, detail: '远程写入确认超时' });
+      }, 15000);
+      this.fileResolvers.set(transferId, (res) => {
+        window.clearTimeout(timer);
+        resolve(res);
+      });
+    });
 
     streamPresenceHub.sendRaw({
       type: 'ice',
       sessionId: this.sessionId,
       candidate: { kind: 'file_end', transferId },
     });
+
+    const ack = await ackPromise;
+    if (!ack.ok) {
+      throw new Error(ack.detail || '远程保存失败');
+    }
     onProgress?.(100);
     return { transferId };
   }

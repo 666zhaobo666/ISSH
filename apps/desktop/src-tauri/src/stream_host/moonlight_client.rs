@@ -5,7 +5,7 @@ use std::io::{BufRead, BufReader};
 use std::os::windows::process::CommandExt;
 use std::path::PathBuf;
 use std::process::{Child, Command, Stdio};
-use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
 use serde::{Deserialize, Serialize};
@@ -313,6 +313,7 @@ fn generate_four_digit_pin() -> String {
 static ACTIVE_PAIR_PID: AtomicU32 = AtomicU32::new(0);
 static EMBEDDED_HWND: AtomicIsize = AtomicIsize::new(0);
 static PILL_HWND: AtomicIsize = AtomicIsize::new(0);
+static SESSION_GEN: AtomicU64 = AtomicU64::new(0);
 static PILL_APP: std::sync::OnceLock<tauri::AppHandle> = std::sync::OnceLock::new();
 static ATTACHED_TIDS: Mutex<Option<(u32, u32)>> = Mutex::new(None);
 
@@ -729,6 +730,7 @@ pub struct StreamLaunchRequest {
 static ACTIVE_CLIENT: Mutex<Option<Child>> = Mutex::new(None);
 
 pub fn stop_active_client() {
+    SESSION_GEN.fetch_add(1, Ordering::SeqCst);
     EMBEDDED_HWND.store(0, Ordering::SeqCst);
     update_floating_pill_position(false);
     if let Ok(mut guard) = ATTACHED_TIDS.lock() {
@@ -761,6 +763,7 @@ pub fn launch_stream_session(
 ) -> Result<(), String> {
     let exe = ensure_client_engine_ready(app)?;
     stop_active_client();
+    let my_gen = SESSION_GEN.fetch_add(1, Ordering::SeqCst) + 1;
 
     let is_embedded = req.display_mode == "embedded";
     if let Some(b) = req.embed_bounds {
@@ -803,6 +806,13 @@ pub fn launch_stream_session(
         "--audio-config".into(),
         "stereo".into(),
     ];
+
+    // Embedded WS_CHILD inside WebView2 fights DWM V-Sync and causes mouse-move micro-stutter;
+    // disabling SDL V-Sync in embedded mode keeps 144Hz mouse motion silky smooth.
+    if is_embedded {
+        args.push("--no-vsync".into());
+        args.push("--no-frame-pacing".into());
+    }
 
     if req.enable_audio {
         if req.mute_host_audio {
@@ -1014,7 +1024,9 @@ pub fn launch_stream_session(
             }
         };
         if exited {
-            let _ = app_clone.emit("stream-session-ended", ());
+            if SESSION_GEN.load(Ordering::SeqCst) == my_gen {
+                let _ = app_clone.emit("stream-session-ended", ());
+            }
             break;
         }
     });

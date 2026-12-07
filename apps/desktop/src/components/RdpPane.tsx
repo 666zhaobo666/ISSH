@@ -2331,26 +2331,47 @@ export function RdpPane({
           setRdpModalError(null);
           setRdpModalDone(null);
           setRdpModalProgress(
-            items.map((it) => ({ name: it.relativePath, pct: 10, status: 'active' })),
+            items.map((it) => ({ name: it.relativePath, pct: 0, status: 'pending' })),
           );
           try {
-            const payload: RdpUploadFileItem[] = [];
-            for (const it of items) {
-              if (it.kind === 'browser') {
-                const buf = new Uint8Array(await it.file.arrayBuffer());
-                let bin = '';
-                for (let i = 0; i < buf.length; i++) bin += String.fromCharCode(buf[i]);
-                payload.push({ name: it.relativePath, dataB64: btoa(bin) });
-              } else {
-                const dataB64 = await readLocalFileBase64(it.fullPath);
-                payload.push({ name: it.relativePath, dataB64 });
+            // Batch uploads (max 3MB or 5 files per Tauri IPC call) so large folders never freeze IPC
+            const MAX_BATCH_BYTES = 3 * 1024 * 1024;
+            const MAX_BATCH_FILES = 5;
+            let cursor = 0;
+            while (cursor < items.length) {
+              const batch: RdpUploadFileItem[] = [];
+              const batchIndices: number[] = [];
+              let batchBytes = 0;
+
+              while (cursor < items.length && batch.length < MAX_BATCH_FILES) {
+                const it = items[cursor];
+                if (batch.length > 0 && batchBytes + it.size > MAX_BATCH_BYTES) break;
+                const idx = cursor;
+                cursor++;
+                batchIndices.push(idx);
+                setRdpModalProgress((prev) =>
+                  prev.map((row, rIdx) => (rIdx === idx ? { ...row, pct: 25, status: 'active' } : row)),
+                );
+                if (it.kind === 'browser') {
+                  const buf = new Uint8Array(await it.file.arrayBuffer());
+                  let bin = '';
+                  for (let i = 0; i < buf.length; i++) bin += String.fromCharCode(buf[i]);
+                  batch.push({ name: it.relativePath, dataB64: btoa(bin) });
+                } else {
+                  const dataB64 = await readLocalFileBase64(it.fullPath);
+                  batch.push({ name: it.relativePath, dataB64 });
+                }
+                batchBytes += it.size;
               }
+
+              await rdpUploadFiles(sessionIdRef.current, batch);
+              setRdpModalProgress((prev) =>
+                prev.map((row, rIdx) =>
+                  batchIndices.includes(rIdx) ? { ...row, pct: 100, status: 'done' } : row,
+                ),
+              );
+              await new Promise((r) => setTimeout(r, 120));
             }
-            await rdpUploadFiles(sessionIdRef.current, payload);
-            setRdpModalProgress(
-              items.map((it) => ({ name: it.relativePath, pct: 100, status: 'done' })),
-            );
-            setRdpModalDone(`已推送 ${items.length} 个文件到远程桌面，正在自动粘贴`);
           } catch (err) {
             setRdpModalError(err instanceof Error ? err.message : String(err));
           } finally {
