@@ -413,7 +413,9 @@ struct ShadowFramebuffer {
 struct SessionShared {
     session_id: String,
     app: AppHandle,
+    hwnd: isize,
     fb: StdMutex<ShadowFramebuffer>,
+    frame_notify: tokio::sync::Notify,
     ws_tx: StdMutex<Option<mpsc::Sender<Vec<u8>>>>,
     ws_connected: Arc<AtomicBool>,
     stopped: AtomicBool,
@@ -423,6 +425,16 @@ struct SessionShared {
     raw_session: StdMutex<usize>,
     clip: StdMutex<ClipState>,
     cert_waiters: Arc<Mutex<HashMap<String, oneshot::Sender<String>>>>,
+}
+
+#[cfg(target_os = "windows")]
+fn window_hwnd(window: &tauri::WebviewWindow) -> isize {
+    window.hwnd().map(|h| h.0 as isize).unwrap_or(0)
+}
+
+#[cfg(not(target_os = "windows"))]
+fn window_hwnd(_window: &tauri::WebviewWindow) -> isize {
+    0
 }
 
 impl SessionShared {
@@ -453,6 +465,7 @@ impl RdpManager {
             .collect();
         for id in ids {
             if let Some(entry) = map.remove(&id) {
+                crate::rdp_kbd_hook::unregister_window_hook(entry.shared.hwnd);
                 let ptr = entry.shared.raw_ptr();
                 if !ptr.is_null() {
                     unsafe { issh_frdp_disconnect(ptr) };
@@ -464,6 +477,7 @@ impl RdpManager {
     pub async fn disconnect_all(&self) {
         let mut map = self.sessions.write().await;
         for (_, entry) in map.drain() {
+            crate::rdp_kbd_hook::unregister_window_hook(entry.shared.hwnd);
             let ptr = entry.shared.raw_ptr();
             if !ptr.is_null() {
                 unsafe { issh_frdp_disconnect(ptr) };
@@ -1082,6 +1096,16 @@ extern "C" fn cb_on_frame(
             right: dw.saturating_sub(1),
             bottom: dh.saturating_sub(1),
         });
+        drop(fb);
+        let _ = shared.app.emit(
+            "rdp-resize",
+            RdpResizePayload {
+                session_id: shared.session_id.clone(),
+                width: dw,
+                height: dh,
+            },
+        );
+        shared.frame_notify.notify_one();
         return;
     }
 
@@ -1100,6 +1124,8 @@ extern "C" fn cb_on_frame(
         right: rx.saturating_add(rw).saturating_sub(1),
         bottom: ry.saturating_add(rh).saturating_sub(1),
     });
+    drop(fb);
+    shared.frame_notify.notify_one();
 }
 
 extern "C" fn cb_on_transport(user_data: *mut c_void, is_udp: c_int) {
@@ -1677,10 +1703,13 @@ pub async fn rdp_connect(
     let _ = std::fs::create_dir_all(&dl_dir);
 
     let ws_connected = Arc::new(AtomicBool::new(false));
+    let hwnd = window_hwnd(&window);
     let shared = Arc::new(SessionShared {
         session_id: session_id.clone(),
         app: app.clone(),
+        hwnd,
         fb: StdMutex::new(ShadowFramebuffer::default()),
+        frame_notify: tokio::sync::Notify::new(),
         ws_tx: StdMutex::new(None),
         ws_connected: ws_connected.clone(),
         stopped: AtomicBool::new(false),
@@ -1801,14 +1830,40 @@ pub async fn rdp_connect(
         },
     );
 
-    // Dedicated 60fps lossless frame pacer: merges all dirty rects into ONE single `RDPF` WS packet
-    // per tick with lossless backpressure (never drops a single rect -> zero screen tearing/artifacts!).
+    // Register Windows low-level keyboard hook for standalone RDP windows so Win/Alt+Tab/etc. go to remote PC
+    if window.label().starts_with("rdp-") && hwnd != 0 {
+        let shared_kbd = shared.clone();
+        crate::rdp_kbd_hook::register_window_hook(
+            hwnd,
+            Arc::new(move |scancode, extended, pressed| {
+                let ptr = shared_kbd.raw_ptr();
+                if !ptr.is_null() {
+                    unsafe {
+                        issh_frdp_send_key(
+                            ptr,
+                            u16::from(scancode),
+                            if extended { 1 } else { 0 },
+                            if pressed { 1 } else { 0 },
+                        );
+                    }
+                }
+            }),
+        );
+    }
+
+    // Event-driven lossless frame pacer: wakes up immediately on new dirty rects (<1ms latency)
+    // and coalesces rapid bursts while never dropping a single pixel on backpressure.
     let shared_pacer = shared.clone();
     tokio::spawn(async move {
-        let mut ticker = tokio::time::interval(Duration::from_millis(16));
-        ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         while !shared_pacer.stopped.load(Ordering::Relaxed) {
-            ticker.tick().await;
+            let _ = tokio::time::timeout(
+                Duration::from_millis(50),
+                shared_pacer.frame_notify.notified(),
+            )
+            .await;
+            if shared_pacer.stopped.load(Ordering::Relaxed) {
+                break;
+            }
             if !shared_pacer.active.load(Ordering::Relaxed) {
                 continue;
             }
@@ -1817,7 +1872,9 @@ pub async fn rdp_connect(
                 let tx_opt = shared_pacer.ws_tx.lock().ok().and_then(|g| g.clone());
                 if let Some(tx) = tx_opt {
                     if tx.capacity() == 0 {
-                        // Backpressure: keep dirty_batch intact for next tick (zero dropped pixels!)
+                        // Backpressure: wait briefly and keep dirty_batch intact (zero dropped pixels!)
+                        tokio::time::sleep(Duration::from_millis(8)).await;
+                        shared_pacer.frame_notify.notify_one();
                         continue;
                     }
                     let packet_opt = {
@@ -1965,7 +2022,9 @@ pub async fn rdp_connect(
             let ptr = raw_addr as *mut IsshFrdpSession;
             unsafe {
                 issh_frdp_run_loop(ptr);
+                crate::rdp_kbd_hook::unregister_window_hook(shared_loop.hwnd);
                 shared_loop.stopped.store(true, Ordering::Relaxed);
+                shared_loop.frame_notify.notify_one();
                 *shared_loop.raw_session.lock().unwrap() = 0;
                 if let Ok(mut guard) = shared_loop.ws_tx.lock() {
                     *guard = None;
@@ -2047,6 +2106,7 @@ pub async fn rdp_disconnect(
     session_id: String,
 ) -> Result<(), String> {
     if let Some(entry) = state.sessions.write().await.remove(&session_id) {
+        crate::rdp_kbd_hook::unregister_window_hook(entry.shared.hwnd);
         let ptr = entry.shared.raw_ptr();
         if !ptr.is_null() {
             unsafe { issh_frdp_disconnect(ptr) };
@@ -2107,7 +2167,7 @@ pub async fn rdp_send_key(
     session_id: String,
     scancode: u8,
     extended: bool,
-    down: bool,
+    pressed: bool,
 ) -> Result<(), String> {
     if let Some(entry) = state.sessions.read().await.get(&session_id) {
         let ptr = entry.shared.raw_ptr();
@@ -2117,7 +2177,7 @@ pub async fn rdp_send_key(
                     ptr,
                     u16::from(scancode),
                     if extended { 1 } else { 0 },
-                    if down { 1 } else { 0 },
+                    if pressed { 1 } else { 0 },
                 );
             }
         }
@@ -2183,7 +2243,7 @@ pub async fn rdp_set_clipboard_text(
 pub async fn rdp_sync_local_clipboard(
     state: State<'_, RdpManager>,
     session_id: String,
-    paste_after: Option<bool>,
+    auto_paste: Option<bool>,
 ) -> Result<(), String> {
     let shared = {
         let sessions = state.sessions.read().await;
@@ -2212,7 +2272,7 @@ pub async fn rdp_sync_local_clipboard(
                     unsafe { issh_frdp_clip_announce_files(ptr) };
                 }
             }
-            if paste_after.unwrap_or(false) {
+            if auto_paste.unwrap_or(false) {
                 tokio::time::sleep(Duration::from_millis(60)).await;
                 let ptr = shared.raw_ptr();
                 if !ptr.is_null() {
@@ -2237,7 +2297,7 @@ pub async fn rdp_sync_local_clipboard(
                         unsafe { issh_frdp_clip_announce_text(ptr) };
                     }
                 }
-                if paste_after.unwrap_or(false) {
+                if auto_paste.unwrap_or(false) {
                     tokio::time::sleep(Duration::from_millis(40)).await;
                     let ptr = shared.raw_ptr();
                     if !ptr.is_null() {
@@ -2256,8 +2316,9 @@ pub async fn rdp_upload_files(
     session_id: String,
     files: Vec<RdpUploadFileItem>,
     auto_paste: Option<bool>,
-    _target_dir: Option<String>,
+    upload_dir: Option<String>,
 ) -> Result<(), String> {
+    let _ = upload_dir;
     let shared = {
         let sessions = state.sessions.read().await;
         let Some(entry) = sessions.get(&session_id) else {
@@ -2320,6 +2381,7 @@ pub async fn rdp_upload_files(
 pub async fn rdp_download_selected_files(
     state: State<'_, RdpManager>,
     session_id: String,
+    download_dir: Option<String>,
 ) -> Result<(), String> {
     let shared = {
         let sessions = state.sessions.read().await;
@@ -2333,6 +2395,11 @@ pub async fn rdp_download_selected_files(
         return Err("RDP 会话已断开".to_string());
     }
     if let Ok(mut clip) = shared.clip.lock() {
+        if let Some(dir) = download_dir.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+            let p = PathBuf::from(dir);
+            let _ = std::fs::create_dir_all(&p);
+            clip.download_dir = p;
+        }
         clip.download_triggered_by_button = true;
     }
     // Trigger Ctrl+C on remote desktop so Windows Explorer announces FileGroupDescriptorW
@@ -2344,10 +2411,10 @@ pub async fn rdp_download_selected_files(
 pub async fn rdp_set_download_dir(
     state: State<'_, RdpManager>,
     session_id: String,
-    dir: String,
+    download_dir: String,
 ) -> Result<(), String> {
     if let Some(entry) = state.sessions.read().await.get(&session_id) {
-        let trimmed = dir.trim();
+        let trimmed = download_dir.trim();
         let next = if trimmed.is_empty() {
             default_download_dir()
         } else {

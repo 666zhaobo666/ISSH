@@ -6,6 +6,7 @@ mod metrics;
 #[cfg(target_os = "windows")]
 mod mf_h264;
 mod protocols;
+mod rdp_kbd_hook;
 #[cfg(not(issh_freerdp))]
 mod rdp;
 #[cfg(issh_freerdp)]
@@ -299,10 +300,20 @@ pub fn run() {
         .on_window_event(|window, event| {
             let label = window.label().to_string();
             if label.starts_with("rdp-") {
+                #[cfg(target_os = "windows")]
+                if matches!(event, tauri::WindowEvent::Focused(false)) {
+                    if let Ok(hwnd) = window.hwnd() {
+                        rdp_kbd_hook::release_modifiers_for_window(hwnd.0 as isize);
+                    }
+                }
                 if matches!(
                     event,
                     tauri::WindowEvent::CloseRequested { .. } | tauri::WindowEvent::Destroyed
                 ) {
+                    #[cfg(target_os = "windows")]
+                    if let Ok(hwnd) = window.hwnd() {
+                        rdp_kbd_hook::unregister_window_hook(hwnd.0 as isize);
+                    }
                     let app = window.app_handle().clone();
                     tauri::async_runtime::spawn(async move {
                         let rdp_mgr = app.state::<rdp::RdpManager>();

@@ -322,7 +322,18 @@ enum ClipInternalEvent {
 pub struct RdpSessionHandle {
     target_key: String,
     window_label: String,
+    hwnd: isize,
     cmd_tx: mpsc::UnboundedSender<RdpCmd>,
+}
+
+#[cfg(target_os = "windows")]
+fn window_hwnd(window: &tauri::WebviewWindow) -> isize {
+    window.hwnd().map(|h| h.0 as isize).unwrap_or(0)
+}
+
+#[cfg(not(target_os = "windows"))]
+fn window_hwnd(_window: &tauri::WebviewWindow) -> isize {
+    0
 }
 
 struct InFlightEntry {
@@ -892,6 +903,7 @@ impl RdpManager {
                 .collect()
         };
         for s in matched {
+            crate::rdp_kbd_hook::unregister_window_hook(s.hwnd);
             let _ = s.cmd_tx.send(RdpCmd::Disconnect);
         }
     }
@@ -908,6 +920,7 @@ impl RdpManager {
         };
         if !active.is_empty() {
             for s in active {
+                crate::rdp_kbd_hook::unregister_window_hook(s.hwnd);
                 let _ = s.cmd_tx.send(RdpCmd::Disconnect);
             }
             // Allow spawned tasks brief time to transmit RDP Shutdown Request PDU cleanly
@@ -2003,9 +2016,24 @@ pub async fn rdp_connect(
 
     let (cmd_tx, mut cmd_rx) = mpsc::unbounded_channel::<RdpCmd>();
     let ws_cmd_tx = cmd_tx.clone();
+    let kbd_cmd_tx = cmd_tx.clone();
+    let hwnd = window_hwnd(&window);
+    if window.label().starts_with("rdp-") && hwnd != 0 {
+        crate::rdp_kbd_hook::register_window_hook(
+            hwnd,
+            Arc::new(move |scancode, extended, pressed| {
+                let _ = kbd_cmd_tx.send(RdpCmd::Key {
+                    scancode,
+                    extended,
+                    pressed,
+                });
+            }),
+        );
+    }
     let handle = Arc::new(RdpSessionHandle {
         target_key: flight_key,
         window_label: window.label().to_string(),
+        hwnd,
         cmd_tx,
     });
     state

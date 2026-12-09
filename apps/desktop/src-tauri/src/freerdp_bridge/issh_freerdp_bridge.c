@@ -9,6 +9,7 @@
 #include <stdio.h>
 
 #include <winpr/crt.h>
+#include <winpr/handle.h>
 #include <winpr/interlocked.h>
 #include <winpr/ssl.h>
 #include <winpr/synch.h>
@@ -55,6 +56,7 @@ struct IsshFrdpSession {
     uint32_t pending_w;
     uint32_t pending_h;
     uint32_t pending_scale;
+    HANDLE wake_event;
     int last_udp_reported;
 };
 
@@ -207,6 +209,39 @@ static UINT issh_clip_server_file_contents_response(CliprdrClientContext* clip, 
  * DISP Channel Callbacks
  * ============================================================================ */
 
+static void issh_flush_pending_resize_on_loop(IsshFrdpSession* s) {
+    if (!s) return;
+    DispClientContext* disp = NULL;
+    uint32_t w = 0, h = 0, sf = 100;
+    int do_send = 0;
+
+    EnterCriticalSection(&s->lock);
+    if (s->pending_resize && s->disp && s->has_disp_caps) {
+        disp = s->disp;
+        w = s->pending_w;
+        h = s->pending_h;
+        sf = s->pending_scale;
+        s->pending_resize = 0;
+        do_send = 1;
+    }
+    LeaveCriticalSection(&s->lock);
+
+    if (do_send && disp && disp->SendMonitorLayout) {
+        DISPLAY_CONTROL_MONITOR_LAYOUT layout = { 0 };
+        layout.Flags = DISPLAY_CONTROL_MONITOR_PRIMARY;
+        layout.Left = 0;
+        layout.Top = 0;
+        layout.Width = w;
+        layout.Height = h;
+        layout.PhysicalWidth = 0;
+        layout.PhysicalHeight = 0;
+        layout.Orientation = ORIENTATION_LANDSCAPE;
+        layout.DesktopScaleFactor = sf;
+        layout.DeviceScaleFactor = 100;
+        disp->SendMonitorLayout(disp, 1, &layout);
+    }
+}
+
 static UINT issh_disp_caps(DispClientContext* disp, UINT32 maxNumMonitors, UINT32 maxMonitorAreaFactorA, UINT32 maxMonitorAreaFactorB) {
     (void)maxNumMonitors;
     (void)maxMonitorAreaFactorA;
@@ -216,15 +251,11 @@ static UINT issh_disp_caps(DispClientContext* disp, UINT32 maxNumMonitors, UINT3
 
     EnterCriticalSection(&s->lock);
     s->has_disp_caps = 1;
-    int do_resize = s->pending_resize;
-    uint32_t w = s->pending_w;
-    uint32_t h = s->pending_h;
-    uint32_t sf = s->pending_scale;
-    s->pending_resize = 0;
+    HANDLE ev = s->wake_event;
     LeaveCriticalSection(&s->lock);
 
-    if (do_resize) {
-        issh_frdp_resize(s, w, h, sf);
+    if (ev) {
+        SetEvent(ev);
     }
     return CHANNEL_RC_OK;
 }
@@ -594,9 +625,11 @@ IsshFrdpSession* issh_frdp_connect(
     s->cbs = *cbs;
     s->clip_file_group_fmt_id = ISSH_CLIP_FMT_FILEGROUP_W;
     InitializeCriticalSection(&s->lock);
+    s->wake_event = CreateEvent(NULL, FALSE, FALSE, NULL);
 
     freerdp* instance = freerdp_new();
     if (!instance) {
+        if (s->wake_event) CloseHandle(s->wake_event);
         DeleteCriticalSection(&s->lock);
         free(s);
         write_err(err_buf, err_buf_len, "freerdp_new failed");
@@ -612,6 +645,7 @@ IsshFrdpSession* issh_frdp_connect(
 
     if (!freerdp_context_new(instance)) {
         freerdp_free(instance);
+        if (s->wake_event) CloseHandle(s->wake_event);
         DeleteCriticalSection(&s->lock);
         free(s);
         write_err(err_buf, err_buf_len, "freerdp_context_new failed");
@@ -712,6 +746,7 @@ IsshFrdpSession* issh_frdp_connect(
         write_err(err_buf, err_buf_len, msg);
         freerdp_context_free(instance);
         freerdp_free(instance);
+        if (s->wake_event) CloseHandle(s->wake_event);
         DeleteCriticalSection(&s->lock);
         free(s);
         return NULL;
@@ -737,19 +772,29 @@ void issh_frdp_run_loop(IsshFrdpSession* s) {
     }
 
     while (!InterlockedCompareExchange(&s->stopping, 0, 0) && !freerdp_shall_disconnect_context(ctx)) {
-        DWORD nCount = freerdp_get_event_handles(ctx, handles, 64);
+        issh_flush_pending_resize_on_loop(s);
+
+        DWORD nCount = freerdp_get_event_handles(ctx, handles, 63);
         if (nCount == 0) {
             is_error = 1;
             snprintf(reason, sizeof(reason), "无法获取 FreeRDP 事件句柄");
             break;
         }
-        DWORD status = WaitForMultipleObjects(nCount, handles, FALSE, 16);
+        DWORD totalCount = nCount;
+        if (s->wake_event && totalCount < 64) {
+            handles[totalCount++] = s->wake_event;
+        }
+        DWORD status = WaitForMultipleObjects(totalCount, handles, FALSE, 16);
         if (status == WAIT_FAILED) {
             is_error = 1;
             snprintf(reason, sizeof(reason), "FreeRDP 事件循环等待失败");
             break;
         }
+        issh_flush_pending_resize_on_loop(s);
         if (status == WAIT_TIMEOUT) {
+            continue;
+        }
+        if (s->wake_event && status == (WAIT_OBJECT_0 + nCount)) {
             continue;
         }
         if (!freerdp_check_event_handles(ctx)) {
@@ -772,6 +817,9 @@ void issh_frdp_run_loop(IsshFrdpSession* s) {
 void issh_frdp_disconnect(IsshFrdpSession* s) {
     if (!s || !s->instance || !s->instance->context) return;
     InterlockedExchange(&s->stopping, 1);
+    if (s->wake_event) {
+        SetEvent(s->wake_event);
+    }
     freerdp_abort_connect_context(s->instance->context);
 }
 
@@ -781,6 +829,10 @@ void issh_frdp_destroy(IsshFrdpSession* s) {
         freerdp_context_free(s->instance);
         freerdp_free(s->instance);
         s->instance = NULL;
+    }
+    if (s->wake_event) {
+        CloseHandle(s->wake_event);
+        s->wake_event = NULL;
     }
     DeleteCriticalSection(&s->lock);
     free(s);
@@ -811,32 +863,17 @@ int issh_frdp_resize(IsshFrdpSession* s, uint32_t width, uint32_t height, uint32
     uint32_t sf = (scale_factor >= 100 && scale_factor <= 500) ? scale_factor : 100;
 
     EnterCriticalSection(&s->lock);
-    DispClientContext* disp = s->disp;
-    int ready = s->has_disp_caps;
-    if (!disp || !ready) {
-        s->pending_resize = 1;
-        s->pending_w = w;
-        s->pending_h = h;
-        s->pending_scale = sf;
-        LeaveCriticalSection(&s->lock);
-        return 1;
-    }
+    s->pending_resize = 1;
+    s->pending_w = w;
+    s->pending_h = h;
+    s->pending_scale = sf;
+    HANDLE ev = s->wake_event;
     LeaveCriticalSection(&s->lock);
 
-    DISPLAY_CONTROL_MONITOR_LAYOUT layout = { 0 };
-    layout.Flags = DISPLAY_CONTROL_MONITOR_PRIMARY;
-    layout.Left = 0;
-    layout.Top = 0;
-    layout.Width = w;
-    layout.Height = h;
-    layout.Orientation = (w >= h) ? ORIENTATION_LANDSCAPE : ORIENTATION_PORTRAIT;
-    layout.DesktopScaleFactor = sf;
-    layout.DeviceScaleFactor = 100;
-
-    if (disp->SendMonitorLayout) {
-        return disp->SendMonitorLayout(disp, 1, &layout) == CHANNEL_RC_OK ? 1 : 0;
+    if (ev) {
+        SetEvent(ev);
     }
-    return 0;
+    return 1;
 }
 
 int issh_frdp_clip_announce_text(IsshFrdpSession* s) {

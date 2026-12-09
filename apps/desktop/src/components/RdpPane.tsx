@@ -200,9 +200,10 @@ function parseResolution(
     return { width: finalW, height: finalH };
   }
 
-  // Desktop 'auto' (自动跟随窗口): use exact CSS logical viewport dimensions (1:1 crisp icons)
-  const w = Math.max(640, Math.min(maxW, Math.round(cw))) & ~1;
-  const h = Math.max(480, Math.min(maxH, Math.round(ch))) & ~1;
+  // Desktop 'auto' (自动跟随窗口): match physical viewport pixels for native retina sharpness
+  const dpr = Math.max(1, window.devicePixelRatio || 1);
+  const w = Math.max(640, Math.min(maxW, Math.round(cw * dpr))) & ~1;
+  const h = Math.max(480, Math.min(maxH, Math.round(ch * dpr))) & ~1;
   return { width: w || 1600, height: h || 900 };
 }
 
@@ -306,6 +307,9 @@ export function RdpPane({
   });
   const touchModeEnv = isMobile || isTouchDevice();
   const [activeResPreset, setActiveResPreset] = useState<string>(() => {
+    if (standalone && !touchModeEnv) {
+      return host.rdp?.resolution || 'auto';
+    }
     const key = touchModeEnv ? `issh.rdp_res_mobile.${host.id}` : `issh.rdp_res.${host.id}`;
     try {
       const saved = localStorage.getItem(key);
@@ -571,6 +575,10 @@ export function RdpPane({
   };
 
   useEffect(() => {
+    if (standalone && !touchModeEnv) {
+      setActiveResPreset(host.rdp?.resolution || 'auto');
+      return;
+    }
     const key = touchModeEnv ? `issh.rdp_res_mobile.${host.id}` : `issh.rdp_res.${host.id}`;
     try {
       const saved = localStorage.getItem(key);
@@ -586,7 +594,7 @@ export function RdpPane({
       return;
     }
     setActiveResPreset('auto');
-  }, [host.id, host.rdp?.resolution, touchModeEnv]);
+  }, [host.id, host.rdp?.resolution, standalone, touchModeEnv]);
 
   const handleHotSwitchResolution = (preset: string) => {
     setResMenuOpen(false);
@@ -651,7 +659,7 @@ export function RdpPane({
           domain: rdpDomain,
           width,
           height,
-          scaleFactor: rdpResolution === 'auto' ? 100 : rdpScaleFactor,
+          scaleFactor: touchModeEnv ? 100 : rdpScaleFactor,
           audioPlayback: rdpAudioPlayback,
           clipboard: rdpClipboard,
           downloadDir: downloadDirRef.current || undefined,
@@ -812,7 +820,8 @@ export function RdpPane({
       }
       lastOrientationRef.current = orient;
 
-      if (activeResPreset !== 'auto' || status !== 'connected' || !sessionIdRef.current) return;
+      const isAutoRes = activeResPreset === 'auto' || activeResPreset === 'window';
+      if (!isAutoRes || status !== 'connected' || !sessionIdRef.current) return;
       if (timer !== null) window.clearTimeout(timer);
       timer = window.setTimeout(() => {
         timer = null;
@@ -823,7 +832,7 @@ export function RdpPane({
         const { width: w, height: h } = parseResolution('auto', touchModeEnv, latest.width, latest.height);
         const cur = desktopSizeRef.current;
         if (Math.abs(w - cur.width) >= 4 || Math.abs(h - cur.height) >= 4) {
-          rdpResize(sid, w, h, 100);
+          rdpResize(sid, w, h, touchModeEnv ? 100 : rdpScaleFactor);
         }
       }, delayMs);
     };
@@ -877,6 +886,19 @@ export function RdpPane({
       rdpSetActive(sessionIdRef.current, active);
     }
   }, [active]);
+
+  // Auto-focus RDP keyboard target on connect and whenever the window regains focus
+  useEffect(() => {
+    if (!active || status !== 'connected' || touchModeEnv) return;
+    const focusCanvas = () => {
+      const ae = document.activeElement as HTMLElement | null;
+      if (ae && (ae.tagName === 'INPUT' || ae.tagName === 'TEXTAREA')) return;
+      containerRef.current?.focus({ preventScroll: true });
+    };
+    focusCanvas();
+    window.addEventListener('focus', focusCanvas);
+    return () => window.removeEventListener('focus', focusCanvas);
+  }, [active, status, touchModeEnv]);
 
   // Auto-sync local clipboard (Windows CF_HDROP files + text) whenever the window regains focus
   const lastSyncedClipRef = useRef<string>('');
@@ -1662,7 +1684,13 @@ export function RdpPane({
     <div
       ref={containerRef}
       tabIndex={0}
-      onPointerDown={() => audioPlayerRef.current?.resume()}
+      onPointerDown={(e) => {
+        audioPlayerRef.current?.resume();
+        const tag = (e.target as HTMLElement)?.tagName;
+        if (!touchModeEnv && tag !== 'INPUT' && tag !== 'TEXTAREA' && tag !== 'SELECT') {
+          containerRef.current?.focus({ preventScroll: true });
+        }
+      }}
       onKeyDown={handleKeyDown}
       onKeyUp={handleKeyUp}
       onDragOver={(e) => {
