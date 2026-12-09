@@ -77,7 +77,8 @@ jobs:
             -DWITH_PCSC=OFF `
             -DWITH_PKCS11=OFF `
             -DWITH_GSSAPI=OFF `
-            -DWITH_URBDRC=OFF `
+            -DCHANNEL_URBDRC=OFF `
+            -DCHANNEL_URBDRC_CLIENT=OFF `
             -DWITH_SDL=OFF `
             -DWITH_CLIENT_SDL=OFF `
             -DWITH_CLIENT_WINDOWS=OFF `
@@ -208,7 +209,8 @@ jobs:
             -DWITH_PCSC=OFF \
             -DWITH_PKCS11=OFF \
             -DWITH_GSSAPI=OFF \
-            -DWITH_URBDRC=OFF \
+            -DCHANNEL_URBDRC=OFF \
+            -DCHANNEL_URBDRC_CLIENT=OFF \
             -DWITH_SDL=OFF \
             -DWITH_CLIENT_SDL=OFF \
             -DWITH_MANPAGES=OFF \
