@@ -43,7 +43,7 @@ jobs:
         uses: actions/cache@v4
         with:
           path: C:\freerdp3-win64
-          key: freerdp3-win64-3.10.3-mf-v2
+          key: freerdp3-win64-3.10.3-v1
 
       - name: Setup MSVC Developer Environment
         if: steps.cache-freerdp-win.outputs.cache-hit != 'true'
@@ -69,8 +69,6 @@ jobs:
             -DWITH_CLIENT_CHANNELS=ON `
             -DWITH_SERVER=OFF `
             -DWITH_SAMPLE=OFF `
-            -DWITH_GFX_H264=ON `
-            -DWITH_MEDIA_FOUNDATION=ON `
             -DWITH_OPENH264=ON `
             -DWITH_FFMPEG=OFF `
             -DWITH_SWSCALE=OFF `
@@ -159,7 +157,7 @@ jobs:
         uses: actions/cache@v4
         with:
           path: /tmp/freerdp3-android-arm64
-          key: freerdp3-android-arm64-3.10.3-mc-v2
+          key: freerdp3-android-arm64-3.10.3-v1
 
       - name: Build FreeRDP 3 (Android arm64-v8a + OpenSSL + UDP)
         if: steps.cache-freerdp-android.outputs.cache-hit != 'true'
@@ -204,8 +202,6 @@ jobs:
             -DWITH_CLIENT_ANDROID=OFF \
             -DWITH_SERVER=OFF \
             -DWITH_SAMPLE=OFF \
-            -DWITH_GFX_H264=ON \
-            -DWITH_MEDIACODEC=ON \
             -DWITH_FFMPEG=OFF \
             -DWITH_SWSCALE=OFF \
             -DWITH_CAIRO=OFF \
