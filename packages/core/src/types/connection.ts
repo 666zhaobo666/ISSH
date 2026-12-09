@@ -27,6 +27,8 @@ export interface RdpConfig {
   swapMouseButtons?: boolean;
   /** Display only the remote desktop canvas (hide RDP top bar) */
   hideToolbar?: boolean;
+  /** Show transparent green FPS counter in the top-left corner */
+  showFps?: boolean;
   /** Enable H.264 / AVC video encoding (default true) */
   enableH264?: boolean;
   /** Use TLS without NLA (CredSSP) */

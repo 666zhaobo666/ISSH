@@ -68,6 +68,7 @@ export function ConnectModal({
   const [rdpUploadDir, setRdpUploadDir] = useState('');
   const [rdpSwapMouseButtons, setRdpSwapMouseButtons] = useState(false);
   const [rdpHideToolbar, setRdpHideToolbar] = useState(false);
+  const [rdpShowFps, setRdpShowFps] = useState(false);
   const [rdpEnableH264, setRdpEnableH264] = useState(true);
   const [rdpTlsOnly, setRdpTlsOnly] = useState(false);
   const [rdpStandardSecurity, setRdpStandardSecurity] = useState(false);
@@ -226,6 +227,7 @@ export function ConnectModal({
       setRdpUploadDir(editingHost.rdp?.uploadDir ?? '');
       setRdpSwapMouseButtons(editingHost.rdp?.swapMouseButtons ?? false);
       setRdpHideToolbar(editingHost.rdp?.hideToolbar ?? false);
+      setRdpShowFps(editingHost.rdp?.showFps ?? false);
       setRdpEnableH264(editingHost.rdp?.enableH264 ?? true);
       setRdpTlsOnly(editingHost.rdp?.tlsOnly ?? false);
       setRdpStandardSecurity(editingHost.rdp?.standardSecurity ?? false);
@@ -312,6 +314,7 @@ export function ConnectModal({
       setRdpUploadDir('');
       setRdpSwapMouseButtons(false);
       setRdpHideToolbar(false);
+      setRdpShowFps(false);
       setRdpEnableH264(true);
       setRdpTlsOnly(false);
       setRdpStandardSecurity(false);
@@ -415,6 +418,7 @@ export function ConnectModal({
               uploadDir: rdpUploadDir.trim() || undefined,
               swapMouseButtons: rdpSwapMouseButtons || undefined,
               hideToolbar: rdpHideToolbar || undefined,
+              showFps: rdpShowFps || undefined,
               enableH264: rdpEnableH264,
               tlsOnly: rdpTlsOnly || undefined,
               standardSecurity: rdpStandardSecurity || undefined,
@@ -921,6 +925,15 @@ export function ConnectModal({
                         className="h-3.5 w-3.5 accent-emerald-500"
                       />
                       <span>只显示画面（隐藏 RDP 顶栏）</span>
+                    </label>
+                    <label className="flex cursor-pointer items-center gap-2 text-slate-300">
+                      <input
+                        type="checkbox"
+                        checked={rdpShowFps}
+                        onChange={(e) => setRdpShowFps(e.target.checked)}
+                        className="h-3.5 w-3.5 accent-emerald-500"
+                      />
+                      <span>显示实时帧率（左上角绿色数字）</span>
                     </label>
                     <label className="flex cursor-pointer items-center gap-2 text-xs text-slate-200">
                       <input

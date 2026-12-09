@@ -183,6 +183,80 @@ async fn close_ai_window(app: tauri::AppHandle) -> Result<(), String> {
     Ok(())
 }
 
+#[tauri::command]
+async fn open_rdp_window(
+    app: tauri::AppHandle,
+    host_id: String,
+    title: String,
+) -> Result<String, String> {
+    #[cfg(mobile)]
+    {
+        let _ = (app, host_id, title);
+        return Err("mobile uses fullscreen overlay".to_string());
+    }
+    #[cfg(not(mobile))]
+    {
+        let sanitized: String = host_id
+            .chars()
+            .filter(|c| c.is_ascii_alphanumeric() || *c == '-' || *c == '_')
+            .take(48)
+            .collect();
+        let label = if sanitized.is_empty() {
+            format!("rdp-{}", uuid::Uuid::new_v4().simple())
+        } else {
+            format!("rdp-{sanitized}")
+        };
+
+        if let Some(existing) = app.get_webview_window(&label) {
+            let _ = existing.unminimize();
+            let _ = existing.show();
+            let _ = existing.set_focus();
+            return Ok(label);
+        }
+
+        let display_title = if title.trim().is_empty() {
+            "ISSH RDP".to_string()
+        } else {
+            title.trim().to_string()
+        };
+        let url_path = format!(
+            "index.html?window=rdp&hostId={}&label={}",
+            host_id, label
+        );
+
+        let _window = tauri::WebviewWindowBuilder::new(
+            &app,
+            &label,
+            tauri::WebviewUrl::App(url_path.into()),
+        )
+        .title(&display_title)
+        .inner_size(1280.0, 760.0)
+        .min_inner_size(640.0, 480.0)
+        .center()
+        .resizable(true)
+        .decorations(true)
+        .visible(false)
+        .theme(Some(tauri::Theme::Dark))
+        .background_color(tauri::window::Color(0, 0, 0, 255))
+        .build()
+        .map_err(|e| format!("创建独立 RDP 窗口失败: {e}"))?;
+
+        Ok(label)
+    }
+}
+
+#[tauri::command]
+async fn show_rdp_window(app: tauri::AppHandle, label: String) -> Result<(), String> {
+    #[cfg(not(mobile))]
+    if let Some(win) = app.get_webview_window(&label) {
+        let _ = win.show();
+        let _ = win.set_focus();
+    }
+    #[cfg(mobile)]
+    let _ = (app, label);
+    Ok(())
+}
+
 fn shutdown_background_services(app: &tauri::AppHandle) {
     let app = app.clone();
     let rdp_mgr = app.state::<rdp::RdpManager>();
@@ -340,6 +414,8 @@ pub fn run() {
             open_ai_window,
             show_ai_window,
             close_ai_window,
+            open_rdp_window,
+            show_rdp_window,
         ])
         .run(tauri::generate_context!())
         .expect("error while running tauri application");

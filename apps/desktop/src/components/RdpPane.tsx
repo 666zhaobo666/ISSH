@@ -1,9 +1,12 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { getCurrentWebview } from '@tauri-apps/api/webview';
+import { getCurrentWindow } from '@tauri-apps/api/window';
 import {
   Check,
   ChevronDown,
+  ChevronUp,
   Command,
+  Copy,
   Download,
   Eye,
   FolderDown,
@@ -12,13 +15,18 @@ import {
   Keyboard,
   Maximize2,
   Minimize2,
+  Minus,
   Monitor,
+  MoreHorizontal,
   MousePointer2,
+  Pin,
+  PinOff,
   RefreshCw,
-  RotateCcw,
+  Signal,
   SlidersHorizontal,
   Unplug,
   Upload,
+  X,
 } from 'lucide-react';
 import type { ConnectionStatus, HostConfig } from '@issh/core';
 import { isTauriRuntime } from '../transport/runtime';
@@ -73,6 +81,7 @@ interface RdpPaneProps {
   host: HostConfig;
   active: boolean;
   isMobile?: boolean;
+  standalone?: boolean;
   onStatusChange?: (status: ConnectionStatus, error?: string) => void;
   onCloseTab?: () => void;
 }
@@ -211,6 +220,7 @@ export function RdpPane({
   host,
   active,
   isMobile = false,
+  standalone = false,
   onStatusChange,
   onCloseTab,
 }: RdpPaneProps) {
@@ -258,9 +268,13 @@ export function RdpPane({
     width: 1280,
     height: 720,
   });
-  const [showFpsOverlay, setShowFpsOverlay] = useState<boolean>(readRdpShowFpsOverlay);
+  const showFpsOverlay = Boolean(host.rdp?.showFps);
   const [liveFps, setLiveFps] = useState<number>(0);
   const fpsFrameCountRef = useRef<number>(0);
+  const [fsPinned, setFsPinned] = useState<boolean>(true);
+  const [fsHoverTop, setFsHoverTop] = useState<boolean>(false);
+  const [connInfoOpen, setConnInfoOpen] = useState<boolean>(false);
+  const exitingFsRef = useRef<boolean>(false);
   const [viewOnly, setViewOnly] = useState<boolean>(false);
   const viewOnlyRef = useRef<boolean>(false);
   viewOnlyRef.current = viewOnly;
@@ -346,7 +360,7 @@ export function RdpPane({
   const [pan, setPan] = useState<{ x: number; y: number }>({ x: 0, y: 0 });
   const zoomRef = useRef(1);
   const panRef = useRef({ x: 0, y: 0 });
-  const [mobileDockCollapsed, setMobileDockCollapsed] = useState(false);
+  const [mobileDockCollapsed, setMobileDockCollapsed] = useState(true);
   const [mobileKeyboardFocused, setMobileKeyboardFocused] = useState(false);
   const [mobileKeysOpen, setMobileKeysOpen] = useState(false);
   const [rightClickRing, setRightClickRing] = useState<{ x: number; y: number } | null>(null);
@@ -420,12 +434,72 @@ export function RdpPane({
     return () => window.clearInterval(timer);
   }, [showFpsOverlay, active, status]);
 
+  // Standalone Desktop Window: auto-promote Maximize -> True OS Fullscreen (covers local taskbar)
+  useEffect(() => {
+    if (!standalone || touchModeEnv || !isTauriRuntime()) return;
+    const win = getCurrentWindow();
+    let unlisten: (() => void) | null = null;
+    let checkTimer: number | null = null;
+    void win
+      .onResized(() => {
+        if (checkTimer !== null) window.clearTimeout(checkTimer);
+        checkTimer = window.setTimeout(async () => {
+          checkTimer = null;
+          if (exitingFsRef.current) return;
+          try {
+            const fs = await win.isFullscreen();
+            if (fs) {
+              setIsFullscreen(true);
+              return;
+            }
+            const max = await win.isMaximized();
+            if (max) {
+              await win.setFullscreen(true);
+              setIsFullscreen(true);
+            } else {
+              setIsFullscreen(false);
+            }
+          } catch {
+            // ignore
+          }
+        }, 80);
+      })
+      .then((fn) => {
+        unlisten = fn;
+      });
+    return () => {
+      if (checkTimer !== null) window.clearTimeout(checkTimer);
+      unlisten?.();
+    };
+  }, [standalone, touchModeEnv]);
+
+  // Mobile True Immersive Fullscreen (hides Android status bar, nav bar, and cutout padding)
+  useEffect(() => {
+    if (!touchModeEnv) return;
+    const bridge = (window as unknown as {
+      ISSHAndroidSystemUI?: { setFullscreen?: (enabled: boolean) => void };
+    }).ISSHAndroidSystemUI;
+    if (active) {
+      bridge?.setFullscreen?.(true);
+      if (!document.fullscreenElement) {
+        void document.documentElement.requestFullscreen?.().catch(() => {});
+      }
+    } else {
+      bridge?.setFullscreen?.(false);
+      if (document.fullscreenElement) {
+        void document.exitFullscreen?.().catch(() => {});
+      }
+    }
+    return () => {
+      bridge?.setFullscreen?.(false);
+      if (document.fullscreenElement) {
+        void document.exitFullscreen?.().catch(() => {});
+      }
+    };
+  }, [touchModeEnv, active]);
+
   const toggleShowFpsOverlay = () => {
-    setShowFpsOverlay((prev) => {
-      const next = !prev;
-      writeRdpShowFpsOverlay(next);
-      return next;
-    });
+    writeRdpShowFpsOverlay(!showFpsOverlay);
   };
 
   const toggleViewOnly = () => {
@@ -833,6 +907,19 @@ export function RdpPane({
           : prog.done
             ? 100
             : 25;
+      if (touchModeEnv) {
+        const bridge = (window as unknown as {
+          ISSHAndroidSystemUI?: {
+            notifyTransferProgress?: (title: string, text: string, progress: number, done: boolean) => void;
+          };
+        }).ISSHAndroidSystemUI;
+        bridge?.notifyTransferProgress?.(
+          'ISSH 文件传输',
+          prog.done ? '传输完成' : `正在传输 (${pct}%)`,
+          pct,
+          prog.done
+        );
+      }
       setRdpModalProgress((prev) => {
         const idx = prev.findIndex((p) => p.name === prog.fileName);
         const entry: TransferProgressItem = {
@@ -862,10 +949,23 @@ export function RdpPane({
       }
       setRdpModalBusy(false);
       setRdpModalDone(`下载完成！已保存 ${ev.files.length} 个文件至：${ev.downloadDir}`);
+      if (touchModeEnv) {
+        const bridge = (window as unknown as {
+          ISSHAndroidSystemUI?: {
+            notifyTransferProgress?: (title: string, text: string, progress: number, done: boolean) => void;
+          };
+        }).ISSHAndroidSystemUI;
+        bridge?.notifyTransferProgress?.(
+          'ISSH 下载完成',
+          `已保存 ${ev.files.length} 个文件至 ${ev.downloadDir}`,
+          100,
+          true
+        );
+      }
       if (ev.triggeredByButton) {
-        showToast(`已下载 ${ev.files.length} 个文件到 ${ev.downloadDir}`);
+        showToast(`已下载 ${ev.files.length} 个文件`);
       } else {
-        showToast(`已复制 ${ev.files.length} 个远程文件（可在本地按 Ctrl+V 粘贴，同时已保存至 ${ev.downloadDir}）`);
+        showToast(`已复制 ${ev.files.length} 个远程文件`);
       }
     }).then((u) => unsubs.push(u));
 
@@ -1028,6 +1128,28 @@ export function RdpPane({
     if (!active || viewOnlyRef.current || !sessionIdRef.current || status !== 'connected') return;
     if ((e.target as HTMLElement)?.tagName === 'INPUT') return;
 
+    // F11 toggles true OS fullscreen on standalone desktop RDP window
+    if (standalone && !touchModeEnv && e.code === 'F11') {
+      e.preventDefault();
+      const win = getCurrentWindow();
+      if (isFullscreen) {
+        exitingFsRef.current = true;
+        setIsFullscreen(false);
+        setConnInfoOpen(false);
+        void win
+          .setFullscreen(false)
+          .then(() => win.unmaximize())
+          .finally(() => {
+            window.setTimeout(() => {
+              exitingFsRef.current = false;
+            }, 400);
+          });
+      } else {
+        void win.setFullscreen(true).then(() => setIsFullscreen(true));
+      }
+      return;
+    }
+
     // Sync local OS clipboard (files CF_HDROP + text) right before Ctrl+V so pasting into Windows is atomic
     if ((e.ctrlKey || e.metaKey) && e.code === 'KeyV' && (host.rdp?.clipboard ?? true)) {
       if (isTauriRuntime()) {
@@ -1063,7 +1185,12 @@ export function RdpPane({
   };
 
   // ============================================================================
-  // Mobile / Tablet Touch Engine (Windows App + 网易 UU 远程 dual-mode)
+  // Mobile / Tablet Touch Engine (Windows App Precision Touchpad + Direct Mode)
+  // - Single tap: Left click (180ms deferred so double-tap+drag NEVER opens file)
+  // - Double tap: Double click (opens file)
+  // - Double tap + hold + drag: Left-button drag (moves file/window cleanly!)
+  // - Two-finger vertical swipe: Smooth scroll wheel (pinch-to-zoom disabled)
+  // - Two-finger quick tap: Right click
   // ============================================================================
   const touchStateRef = useRef<{
     count: number;
@@ -1074,11 +1201,10 @@ export function RdpPane({
     startTime: number;
     moved: boolean;
     draggingLeft: boolean;
-    lastTapTime: number;
+    secondTapActive: boolean;
+    pendingTapTimer: number | null;
+    pendingTapPos: { x: number; y: number } | null;
     longPressTimer: number | null;
-    pinchStartDist: number;
-    pinchStartZoom: number;
-    twoFingerMidX: number;
     twoFingerMidY: number;
     twoFingerMoved: boolean;
     wheelAccum: number;
@@ -1091,11 +1217,10 @@ export function RdpPane({
     startTime: 0,
     moved: false,
     draggingLeft: false,
-    lastTapTime: 0,
+    secondTapActive: false,
+    pendingTapTimer: null,
+    pendingTapPos: null,
     longPressTimer: null,
-    pinchStartDist: 0,
-    pinchStartZoom: 1,
-    twoFingerMidX: 0,
     twoFingerMidY: 0,
     twoFingerMoved: false,
     wheelAccum: 0,
@@ -1108,18 +1233,30 @@ export function RdpPane({
     }
   };
 
+  const clearPendingTap = () => {
+    if (touchStateRef.current.pendingTapTimer !== null) {
+      window.clearTimeout(touchStateRef.current.pendingTapTimer);
+      touchStateRef.current.pendingTapTimer = null;
+      touchStateRef.current.pendingTapPos = null;
+    }
+  };
+
   const handleTouchStart = (e: React.TouchEvent<HTMLDivElement>) => {
     if (!sessionIdRef.current || status !== 'connected') return;
     const st = touchStateRef.current;
     clearLongPress();
 
     if (e.touches.length === 2) {
+      clearPendingTap();
+      if (st.draggingLeft) {
+        const vc = virtualCursorRef.current;
+        rdpSendMouse(sessionIdRef.current, 'up', vc.x, vc.y, 'left');
+        st.draggingLeft = false;
+        st.secondTapActive = false;
+      }
       const t0 = e.touches[0];
       const t1 = e.touches[1];
       st.count = 2;
-      st.pinchStartDist = Math.hypot(t1.clientX - t0.clientX, t1.clientY - t0.clientY);
-      st.pinchStartZoom = zoomRef.current;
-      st.twoFingerMidX = (t0.clientX + t1.clientX) / 2;
       st.twoFingerMidY = (t0.clientY + t1.clientY) / 2;
       st.twoFingerMoved = false;
       st.wheelAccum = 0;
@@ -1138,10 +1275,16 @@ export function RdpPane({
       st.startTime = now;
       st.moved = false;
       st.draggingLeft = false;
+      st.secondTapActive = false;
 
       if (touchControlMode === 'trackpad') {
-        // Double-tap-and-hold starts left-button drag (UU 远程 / Windows App signature gesture!)
-        if (now - st.lastTapTime < 280) {
+        if (st.pendingTapTimer !== null) {
+          // Second finger-down within 220ms of first tap:
+          // Cancel deferred single-click and hold left mouse button ONCE.
+          // - If user drags -> pure drag (Windows never sees a double-click!)
+          // - If user lifts quickly without moving -> completes as clean double-click!
+          clearPendingTap();
+          st.secondTapActive = true;
           st.draggingLeft = true;
           const vc = virtualCursorRef.current;
           rdpSendMouse(sessionIdRef.current, 'down', vc.x, vc.y, 'left');
@@ -1158,7 +1301,7 @@ export function RdpPane({
             rdpSendMouse(sessionIdRef.current, 'up', pos.x, pos.y, 'right');
             setRightClickRing({ x: t.clientX, y: t.clientY });
             window.setTimeout(() => setRightClickRing(null), 350);
-            st.moved = true; // suppress click on lift
+            st.moved = true;
           }
         }, 420);
       }
@@ -1172,40 +1315,20 @@ export function RdpPane({
     if (e.touches.length === 2) {
       const t0 = e.touches[0];
       const t1 = e.touches[1];
-      const dist = Math.hypot(t1.clientX - t0.clientX, t1.clientY - t0.clientY);
-      const midX = (t0.clientX + t1.clientX) / 2;
       const midY = (t0.clientY + t1.clientY) / 2;
-      const dMidX = midX - st.twoFingerMidX;
       const dMidY = midY - st.twoFingerMidY;
-      st.twoFingerMidX = midX;
       st.twoFingerMidY = midY;
 
-      const distRatio = st.pinchStartDist > 10 ? dist / st.pinchStartDist : 1;
-      if (Math.abs(distRatio - 1) > 0.08) {
-        // Pinch zoom
-        st.twoFingerMoved = true;
-        const nextZoom = Math.max(1, Math.min(3.5, st.pinchStartZoom * distRatio));
-        zoomRef.current = nextZoom;
-        setZoom(nextZoom);
-        if (nextZoom <= 1.02) {
-          panRef.current = { x: 0, y: 0 };
-          setPan({ x: 0, y: 0 });
-        }
-      } else if (zoomRef.current > 1.05 && (Math.abs(dMidX) > 2 || Math.abs(dMidY) > 2)) {
-        // Two-finger pan when zoomed in
-        st.twoFingerMoved = true;
-        const nextPan = { x: panRef.current.x + dMidX, y: panRef.current.y + dMidY };
-        panRef.current = nextPan;
-        setPan(nextPan);
-      } else if (Math.abs(dMidY) > 2) {
-        // Two-finger vertical scroll -> smooth mouse wheel
+      if (Math.abs(dMidY) > 1.5) {
+        // Pure two-finger smooth vertical scroll wheel (zero accidental zoom!)
         st.twoFingerMoved = true;
         st.wheelAccum += dMidY;
-        if (Math.abs(st.wheelAccum) >= 18) {
+        if (Math.abs(st.wheelAccum) >= 12) {
           const vc = virtualCursorRef.current;
-          const delta = st.wheelAccum > 0 ? 120 : -120;
+          const steps = Math.trunc(st.wheelAccum / 12);
+          st.wheelAccum -= steps * 12;
+          const delta = steps * 60;
           rdpSendMouse(sessionIdRef.current, 'wheel', vc.x, vc.y, undefined, delta);
-          st.wheelAccum = 0;
         }
       }
       return;
@@ -1224,7 +1347,6 @@ export function RdpPane({
       }
 
       if (touchControlMode === 'trackpad') {
-        // Resolution-normalized & user-adjustable relative trackpad cursor
         const rect = canvasRef.current?.getBoundingClientRect();
         const scaleX = rect && rect.width > 0 ? desktopSize.width / rect.width : 2.5;
         const scaleY = rect && rect.height > 0 ? desktopSize.height / rect.height : 2.5;
@@ -1280,14 +1402,38 @@ export function RdpPane({
 
     if (st.count === 1 && e.touches.length === 0) {
       const vc = virtualCursorRef.current;
-      if (st.draggingLeft) {
+      const elapsed = Date.now() - st.startTime;
+      if (st.secondTapActive) {
+        // End of double-tap gesture
+        rdpSendMouse(sessionIdRef.current, 'up', vc.x, vc.y, 'left');
+        if (!st.moved && elapsed < 250) {
+          // User tapped twice quickly without dragging -> emit 2nd click for true double-click!
+          rdpSendMouse(sessionIdRef.current, 'down', vc.x, vc.y, 'left');
+          rdpSendMouse(sessionIdRef.current, 'up', vc.x, vc.y, 'left');
+        }
+        st.draggingLeft = false;
+        st.secondTapActive = false;
+      } else if (st.draggingLeft) {
         rdpSendMouse(sessionIdRef.current, 'up', vc.x, vc.y, 'left');
         st.draggingLeft = false;
-      } else if (!st.moved && Date.now() - st.startTime < 300) {
-        // Tap -> Left click
-        rdpSendMouse(sessionIdRef.current, 'down', vc.x, vc.y, 'left');
-        rdpSendMouse(sessionIdRef.current, 'up', vc.x, vc.y, 'left');
-        st.lastTapTime = Date.now();
+      } else if (!st.moved && elapsed < 260) {
+        if (touchControlMode === 'trackpad') {
+          // Defer single click 200ms so a quick 2nd finger-down can convert cleanly into drag!
+          const clickPos = { x: vc.x, y: vc.y };
+          st.pendingTapPos = clickPos;
+          const sid = sessionIdRef.current;
+          st.pendingTapTimer = window.setTimeout(() => {
+            st.pendingTapTimer = null;
+            st.pendingTapPos = null;
+            if (sessionIdRef.current === sid) {
+              rdpSendMouse(sid, 'down', clickPos.x, clickPos.y, 'left');
+              rdpSendMouse(sid, 'up', clickPos.x, clickPos.y, 'left');
+            }
+          }, 200);
+        } else {
+          rdpSendMouse(sessionIdRef.current, 'down', vc.x, vc.y, 'left');
+          rdpSendMouse(sessionIdRef.current, 'up', vc.x, vc.y, 'left');
+        }
       }
       st.count = 0;
     }
@@ -1394,6 +1540,51 @@ export function RdpPane({
     setPan({ x: 0, y: 0 });
   };
 
+  const handleMobileDownload = async () => {
+    const sid = sessionIdRef.current;
+    if (!sid || status !== 'connected') return;
+    const bridge = (window as unknown as {
+      ISSHAndroidSystemUI?: {
+        pickDownloadDir?: () => void;
+        notifyTransferProgress?: (title: string, text: string, progress: number, done: boolean) => void;
+      };
+    }).ISSHAndroidSystemUI;
+
+    const startDownload = async (targetDir?: string) => {
+      if (targetDir) {
+        setDownloadDir(targetDir);
+        try {
+          localStorage.setItem('issh.rdp_download_dir.v1', targetDir);
+        } catch {
+          // ignore
+        }
+        await rdpSetDownloadDir(sid, targetDir).catch(() => {});
+      }
+      bridge?.notifyTransferProgress?.('ISSH 正在下载', '正在准备下载远程选中文件...', 0, false);
+      showToast('正在获取远程选中的文件/文件夹...');
+      try {
+        await rdpDownloadSelectedFiles(sid);
+      } catch (err) {
+        bridge?.notifyTransferProgress?.('ISSH 下载失败', '未检测到远程选中文件', 100, true);
+        showToast(err instanceof Error ? err.message : '请先在远程电脑选中要下载的文件或文件夹');
+      }
+    };
+
+    if (bridge?.pickDownloadDir) {
+      (window as unknown as { __isshOnDownloadDirPicked?: (dir: string) => void }).__isshOnDownloadDirPicked =
+        (pickedDir: string) => {
+          delete (window as unknown as { __isshOnDownloadDirPicked?: (dir: string) => void })
+            .__isshOnDownloadDirPicked;
+          if (!pickedDir) return; // user cancelled
+          void startDownload(pickedDir);
+        };
+      bridge.pickDownloadDir();
+      return;
+    }
+
+    await startDownload(downloadDirRef.current || undefined);
+  };
+
   return (
     <div
       ref={containerRef}
@@ -1417,8 +1608,164 @@ export function RdpPane({
         onChange={(e) => void handleFilePickerChange(e)}
       />
 
-      {/* Motty-style Slim Top RDP Sub-Header Bar (never blocks remote desktop tabs/titlebar) */}
-      {!touchModeEnv && !rdpHideToolbar && (
+      {/* Bare Transparent Green FPS Counter (top-left, controlled via Edit Host config) */}
+      {showFpsOverlay && status === 'connected' && (
+        <div className="pointer-events-none absolute left-2.5 top-1.5 z-40 font-mono text-xs font-semibold text-emerald-400 drop-shadow-[0_1px_2px_rgba(0,0,0,0.95)]">
+          {liveFps}
+        </div>
+      )}
+
+      {/* Standalone Desktop Fullscreen Top Floating Bar (Windows Remote Desktop mstsc style) */}
+      {standalone && !touchModeEnv && isFullscreen && (
+        <>
+          {!fsPinned && (
+            <div
+              onMouseEnter={() => setFsHoverTop(true)}
+              className="fixed inset-x-0 top-0 z-40 h-2"
+            />
+          )}
+          <div
+            onMouseEnter={() => setFsHoverTop(true)}
+            onMouseLeave={() => {
+              setFsHoverTop(false);
+            }}
+            className={`fixed left-1/2 top-0 z-50 -translate-x-1/2 transition-transform duration-150 ${
+              fsPinned || fsHoverTop || connInfoOpen ? 'translate-y-0' : '-translate-y-full'
+            }`}
+          >
+            <div className="flex items-center gap-1 rounded-b-lg border border-t-0 border-white/20 bg-[#f3f4f6]/95 px-2.5 py-1 text-xs text-slate-800 shadow-xl backdrop-blur-md">
+              <button
+                type="button"
+                onClick={() => setFsPinned((p) => !p)}
+                className="rounded p-1 text-slate-600 transition hover:bg-black/10 hover:text-slate-900"
+                title={fsPinned ? '取消固定连接栏' : '固定连接栏'}
+              >
+                {fsPinned ? <Pin className="h-3.5 w-3.5" /> : <PinOff className="h-3.5 w-3.5" />}
+              </button>
+              <button
+                type="button"
+                onClick={() => setConnInfoOpen((v) => !v)}
+                className="rounded p-1 text-emerald-600 transition hover:bg-black/10"
+                title="连接详细信息"
+              >
+                <Signal className="h-3.5 w-3.5" />
+              </button>
+              <span className="max-w-[200px] truncate px-3 text-[12px] font-medium text-slate-900">
+                {host.name || host.host}
+              </span>
+              <button
+                type="button"
+                onClick={() => void getCurrentWindow().minimize()}
+                className="rounded p-1 text-slate-600 transition hover:bg-black/10 hover:text-slate-900"
+                title="最小化"
+              >
+                <Minus className="h-3.5 w-3.5" />
+              </button>
+              <button
+                type="button"
+                onClick={() => {
+                  exitingFsRef.current = true;
+                  setIsFullscreen(false);
+                  setConnInfoOpen(false);
+                  const win = getCurrentWindow();
+                  void win
+                    .setFullscreen(false)
+                    .then(() => win.unmaximize())
+                    .finally(() => {
+                      window.setTimeout(() => {
+                        exitingFsRef.current = false;
+                      }, 400);
+                    });
+                }}
+                className="rounded p-1 text-slate-600 transition hover:bg-black/10 hover:text-slate-900"
+                title="窗口化"
+              >
+                <Copy className="h-3.5 w-3.5" />
+              </button>
+              <button
+                type="button"
+                onClick={() => onCloseTab?.()}
+                className="rounded p-1 text-slate-600 transition hover:bg-rose-500 hover:text-white"
+                title="断开连接"
+              >
+                <X className="h-3.5 w-3.5" />
+              </button>
+            </div>
+
+            {connInfoOpen && (
+              <div className="mt-1.5 w-72 rounded-xl border border-black/10 bg-[#f8fafc]/95 p-3.5 text-xs text-slate-800 shadow-2xl backdrop-blur-md">
+                <div className="mb-2 flex items-center justify-between border-b border-black/10 pb-2">
+                  <span className="font-semibold text-slate-900">远程桌面连接信息</span>
+                  <button
+                    type="button"
+                    onClick={() => setConnInfoOpen(false)}
+                    className="rounded p-0.5 text-slate-500 hover:bg-black/10"
+                  >
+                    <X className="h-3.5 w-3.5" />
+                  </button>
+                </div>
+                <div className="space-y-1.5 text-[11.5px]">
+                  <div className="flex justify-between">
+                    <span className="text-slate-500">主机名称</span>
+                    <span className="font-medium text-slate-900">{host.name}</span>
+                  </div>
+                  <div className="flex justify-between">
+                    <span className="text-slate-500">远程地址</span>
+                    <span className="font-mono text-slate-800">
+                      {host.host}:{rdpPort}
+                    </span>
+                  </div>
+                  <div className="flex justify-between">
+                    <span className="text-slate-500">连接状态</span>
+                    <span className="font-medium text-emerald-600">
+                      {status === 'connected' ? '已连接' : status}
+                    </span>
+                  </div>
+                  <div className="flex justify-between">
+                    <span className="text-slate-500">当前分辨率</span>
+                    <span className="font-mono text-slate-800">
+                      {desktopSize.width} × {desktopSize.height}
+                    </span>
+                  </div>
+                  <div className="flex justify-between">
+                    <span className="text-slate-500">实时帧率</span>
+                    <span className="font-mono text-slate-800">{liveFps} FPS</span>
+                  </div>
+                  <div className="flex justify-between">
+                    <span className="text-slate-500">视频编码</span>
+                    <span className="font-mono text-slate-800">
+                      {rdpEnableH264 ? 'EGFX / H.264' : 'RemoteFX'}
+                    </span>
+                  </div>
+                  <div className="flex justify-between">
+                    <span className="text-slate-500">剪切板与文件透传</span>
+                    <span className="text-emerald-600">已开启</span>
+                  </div>
+                </div>
+                <div className="mt-3 flex justify-end gap-2 border-t border-black/10 pt-2.5">
+                  <button
+                    type="button"
+                    onClick={() => onCloseTab?.()}
+                    className="rounded-md bg-rose-500 px-3 py-1 text-[11px] font-medium text-white hover:bg-rose-600"
+                  >
+                    断开连接
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setConnInfoOpen(false)}
+                    className="rounded-md bg-slate-200 px-3 py-1 text-[11px] font-medium text-slate-800 hover:bg-slate-300"
+                  >
+                    确定
+                  </button>
+                </div>
+              </div>
+            )}
+          </div>
+        </>
+      )}
+
+      {/* Embedded Web Fallback Top Bar (hidden on standalone Windows & Mobile) */}
+      {!touchModeEnv && !standalone && !rdpHideToolbar && (
         <div
           className="relative z-30 flex h-9 shrink-0 items-center justify-between border-b border-white/10 bg-[#0d111a] px-3 text-[11.5px] select-none"
           style={{ color: '#cbd5e1' }}
@@ -2115,10 +2462,10 @@ export function RdpPane({
         </div>
       )}
 
-      {/* Mobile / Tablet Touch Controls (Windows App + UU 远程 style) */}
+      {/* Mobile / Tablet Minimalist Top Floating Control Bar (collapses to top-center •••) */}
       {touchModeEnv && status === 'connected' && (
-        <div className="pointer-events-none absolute inset-x-0 bottom-2 z-30 flex flex-col items-center gap-2 px-3">
-          {/* Hidden Direct Native Keyboard Proxy (no chat bar; live typing straight to Windows) */}
+        <div className="pointer-events-none absolute inset-x-0 top-1.5 z-40 flex flex-col items-center px-3">
+          {/* Hidden Direct Native Keyboard Proxy */}
           <input
             ref={imeInputRef}
             type="text"
@@ -2167,68 +2514,18 @@ export function RdpPane({
             aria-label="远程桌面键盘输入"
           />
 
-          {/* Trackpad Sensitivity Strip */}
-          {sensitivityMenuOpen && touchControlMode === 'trackpad' && (
-            <div className="pointer-events-auto flex max-w-full items-center gap-2 rounded-2xl border border-white/15 bg-[#101622]/95 px-3 py-2 text-[11px] text-slate-200 shadow-2xl backdrop-blur-md">
-              <span className="shrink-0 text-slate-400">灵敏度</span>
-              <input
-                type="range"
-                min={0.5}
-                max={3.0}
-                step={0.1}
-                value={trackpadSensitivity}
-                onChange={(e) => updateTrackpadSensitivity(Number(e.target.value))}
-                className="h-1.5 w-28 accent-emerald-400"
-              />
-              <span className="w-8 shrink-0 font-mono text-emerald-300">
-                {trackpadSensitivity.toFixed(1)}x
-              </span>
-              <div className="flex items-center gap-1">
-                {[1.0, 1.5, 2.0, 2.5].map((preset) => (
-                  <button
-                    key={preset}
-                    type="button"
-                    onClick={() => updateTrackpadSensitivity(preset)}
-                    className={`rounded-md px-1.5 py-0.5 font-mono text-[10px] ${
-                      Math.abs(trackpadSensitivity - preset) < 0.05
-                        ? 'bg-emerald-500/25 text-emerald-300'
-                        : 'bg-white/8 text-slate-400'
-                    }`}
-                  >
-                    {preset}x
-                  </button>
-                ))}
-              </div>
-            </div>
-          )}
-
-          {/* Mobile Windows Shortcut Strip */}
-          {mobileKeysOpen && (
-            <div className="pointer-events-auto flex max-w-full items-center gap-1 overflow-x-auto rounded-2xl border border-white/15 bg-[#101622]/95 px-2 py-1.5 text-[11px] font-medium text-slate-200 shadow-2xl backdrop-blur-md">
-              <button type="button" onClick={() => sendCombo('win')} className="shrink-0 rounded-lg bg-white/8 px-2.5 py-1.5 active:bg-emerald-500/30">Win</button>
-              <button type="button" onClick={() => tapScancode(0x01)} className="shrink-0 rounded-lg bg-white/8 px-2.5 py-1.5 active:bg-emerald-500/30">Esc</button>
-              <button type="button" onClick={() => tapScancode(0x0f)} className="shrink-0 rounded-lg bg-white/8 px-2.5 py-1.5 active:bg-emerald-500/30">Tab</button>
-              <button type="button" onClick={() => sendCombo('alt_tab')} className="shrink-0 rounded-lg bg-white/8 px-2.5 py-1.5 active:bg-emerald-500/30">Alt+Tab</button>
-              <button type="button" onClick={() => sendCombo('win_d')} className="shrink-0 rounded-lg bg-white/8 px-2.5 py-1.5 active:bg-emerald-500/30">桌面</button>
-              <button type="button" onClick={() => sendCombo('ctrl_c')} className="shrink-0 rounded-lg bg-white/8 px-2.5 py-1.5 active:bg-emerald-500/30">复制</button>
-              <button type="button" onClick={() => sendCombo('ctrl_v')} className="shrink-0 rounded-lg bg-white/8 px-2.5 py-1.5 active:bg-emerald-500/30">粘贴</button>
-              <button type="button" onClick={() => tapScancode(0x53, true)} className="shrink-0 rounded-lg bg-white/8 px-2.5 py-1.5 active:bg-emerald-500/30">Del</button>
-              <button type="button" onClick={() => sendCombo('ctrl_alt_del')} className="shrink-0 rounded-lg bg-rose-500/20 px-2.5 py-1.5 text-rose-300 active:bg-rose-500/40">Ctrl+Alt+Del</button>
-            </div>
-          )}
-
-          {/* Compact Floating Control Dock */}
           {mobileDockCollapsed ? (
             <button
               type="button"
               onClick={() => setMobileDockCollapsed(false)}
-              className="pointer-events-auto self-end rounded-full border border-white/15 bg-[#101622]/90 p-2.5 text-emerald-400 shadow-2xl backdrop-blur-md active:scale-95"
-              title="展开操控栏"
+              className="pointer-events-auto flex h-6 items-center justify-center rounded-full border border-white/15 bg-black/55 px-3 text-slate-200 shadow-lg backdrop-blur-md active:scale-95"
+              title="展开工具栏"
             >
-              <MousePointer2 className="h-4 w-4" />
+              <MoreHorizontal className="h-4 w-4" />
             </button>
           ) : (
-            <div className="pointer-events-auto flex items-center gap-1 rounded-full border border-white/15 bg-[#101622]/92 px-2 py-1.5 text-[11px] text-slate-200 shadow-2xl backdrop-blur-md">
+            <div className="pointer-events-auto flex items-center gap-1 rounded-full border border-white/15 bg-[#101622]/90 px-2 py-1 text-[11px] text-slate-200 shadow-2xl backdrop-blur-md">
+              {/* 1. 触控板 / 直触切换 */}
               <button
                 type="button"
                 onClick={() =>
@@ -2238,12 +2535,13 @@ export function RdpPane({
                     return next;
                   })
                 }
-                className="flex items-center gap-1 rounded-full bg-emerald-500/18 px-2.5 py-1 font-medium text-emerald-300 active:scale-95"
+                className="flex items-center gap-1 rounded-full bg-emerald-500/20 px-2.5 py-1 font-medium text-emerald-300 active:scale-95"
+                title="切换触控板/直触"
               >
                 {touchControlMode === 'trackpad' ? (
                   <>
                     <MousePointer2 className="h-3.5 w-3.5" />
-                    <span>触控板</span>
+                    <span>触控</span>
                   </>
                 ) : (
                   <>
@@ -2253,102 +2551,70 @@ export function RdpPane({
                 )}
               </button>
 
-              {touchControlMode === 'trackpad' && (
-                <button
-                  type="button"
-                  onClick={() => setSensitivityMenuOpen((v) => !v)}
-                  className={`rounded-full p-2 transition ${
-                    sensitivityMenuOpen
-                      ? 'bg-emerald-500/25 text-emerald-300'
-                      : 'text-slate-300 active:bg-white/10'
-                  }`}
-                  title={`灵敏度 ${trackpadSensitivity.toFixed(1)}x`}
-                >
-                  <SlidersHorizontal className="h-4 w-4" />
-                </button>
-              )}
-
+              {/* 2. 小眼睛（观看模式） */}
               <button
                 type="button"
                 onClick={toggleViewOnly}
-                className={`rounded-full p-2 transition ${
+                className={`rounded-full p-1.5 transition ${
                   viewOnly ? 'bg-amber-500/25 text-amber-300' : 'text-slate-300 active:bg-white/10'
                 }`}
-                title={viewOnly ? '退出观看模式' : '观看模式（只读）'}
+                title={viewOnly ? '退出观看模式' : '观看模式'}
               >
                 <Eye className="h-4 w-4" />
               </button>
 
+              {/* 3. 键盘 */}
               <button
                 type="button"
                 onClick={toggleMobileKeyboard}
-                className={`rounded-full p-2 transition ${
+                className={`rounded-full p-1.5 transition ${
                   mobileKeyboardFocused ? 'bg-sky-500/25 text-sky-300' : 'text-slate-300 active:bg-white/10'
                 }`}
-                title="调出键盘"
+                title="键盘"
               >
                 <Keyboard className="h-4 w-4" />
               </button>
 
-              <button
-                type="button"
-                onClick={() => setMobileKeysOpen((v) => !v)}
-                className={`rounded-full p-2 transition ${
-                  mobileKeysOpen ? 'bg-sky-500/25 text-sky-300' : 'text-slate-300 active:bg-white/10'
-                }`}
-                title="快捷键"
-              >
-                <Command className="h-4 w-4" />
-              </button>
-
-              <button
-                type="button"
-                onClick={toggleShowFpsOverlay}
-                className={`rounded-full p-2 transition ${
-                  showFpsOverlay ? 'bg-emerald-500/25 text-emerald-300' : 'text-slate-300 active:bg-white/10'
-                }`}
-                title={showFpsOverlay ? '隐藏实时帧率' : '显示实时帧率'}
-              >
-                <Gauge className="h-4 w-4" />
-              </button>
-
-              <button
-                type="button"
-                onClick={() => handleHotSwitchResolution('auto')}
-                className="rounded-full p-2 text-sky-400 active:bg-white/10"
-                title={`适配屏幕 (${desktopSize.width}×${desktopSize.height})`}
-              >
-                <Monitor className="h-4 w-4" />
-              </button>
-
+              {/* 4. 上传文件（直接传到 PC 当前资源位置） */}
               <button
                 type="button"
                 onClick={() => fileInputRef.current?.click()}
-                className="rounded-full p-2 text-emerald-400 active:bg-white/10"
-                title="传文件"
+                className="rounded-full p-1.5 text-emerald-400 active:bg-white/10"
+                title="上传文件"
               >
                 <Upload className="h-4 w-4" />
               </button>
 
-              {zoom > 1.02 && (
+              {/* 5. 下载文件（选择手机保存目录并下载远程选中文件/文件夹） */}
+              <button
+                type="button"
+                onClick={() => void handleMobileDownload()}
+                className="rounded-full p-1.5 text-sky-400 active:bg-white/10"
+                title="下载远程选中文件"
+              >
+                <Download className="h-4 w-4" />
+              </button>
+
+              {/* 断开退出全屏 */}
+              {onCloseTab && (
                 <button
                   type="button"
-                  onClick={resetZoom}
-                  className="flex items-center gap-1 rounded-full bg-white/10 px-2 py-1 font-mono text-[10px] text-slate-200"
-                  title="重置缩放"
+                  onClick={onCloseTab}
+                  className="rounded-full p-1.5 text-rose-400 active:bg-rose-500/20"
+                  title="断开连接"
                 >
-                  <RotateCcw className="h-3 w-3" />
-                  <span>{zoom.toFixed(1)}x</span>
+                  <X className="h-4 w-4" />
                 </button>
               )}
 
+              {/* 收起为顶部三个点 */}
               <button
                 type="button"
                 onClick={() => setMobileDockCollapsed(true)}
-                className="rounded-full p-2 text-slate-400 active:bg-white/10"
+                className="rounded-full p-1.5 text-slate-400 active:bg-white/10"
                 title="收起"
               >
-                <ChevronDown className="h-4 w-4" />
+                <ChevronUp className="h-4 w-4" />
               </button>
             </div>
           )}

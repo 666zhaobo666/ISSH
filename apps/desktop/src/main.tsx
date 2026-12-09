@@ -2,6 +2,7 @@ import { StrictMode } from 'react';
 import { createRoot } from 'react-dom/client';
 import App from './App';
 import { AiStandaloneWindow } from './components/AiStandaloneWindow';
+import { RdpStandaloneWindow } from './components/RdpStandaloneWindow';
 import { DialogProvider } from './components/DialogProvider';
 import { I18nProvider } from './i18n';
 import { applyAppPreferencesToDom, readAppPreferences } from './utils/appPreferences';
@@ -32,14 +33,19 @@ if (
 // Apply saved UI preferences (fonts, corners, jelly motion) before first paint
 applyAppPreferencesToDom(readAppPreferences());
 
-const isAiWindow =
-  new URLSearchParams(window.location.search).get('window') === 'ai';
+const windowMode = new URLSearchParams(window.location.search).get('window');
 
 createRoot(document.getElementById('root')!).render(
   <StrictMode>
     <I18nProvider>
       <DialogProvider>
-        {isAiWindow ? <AiStandaloneWindow /> : <App />}
+        {windowMode === 'ai' ? (
+          <AiStandaloneWindow />
+        ) : windowMode === 'rdp' ? (
+          <RdpStandaloneWindow />
+        ) : (
+          <App />
+        )}
       </DialogProvider>
     </I18nProvider>
   </StrictMode>

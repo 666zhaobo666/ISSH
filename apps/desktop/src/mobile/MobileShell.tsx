@@ -813,7 +813,7 @@ export function MobileShell({
                         key={tab.tabId}
                         className={
                           tab.tabId === activeSessionTabId && activeTab === 'terminal'
-                            ? 'h-full w-full'
+                            ? 'fixed inset-0 z-[100] bg-black'
                             : 'hidden'
                         }
                       >
@@ -821,7 +821,10 @@ export function MobileShell({
                           host={tab.host}
                           active={tab.tabId === activeSessionTabId && activeTab === 'terminal'}
                           isMobile={true}
-                          onCloseTab={() => onCloseSessionTab(tab.tabId)}
+                          onCloseTab={() => {
+                            onCloseSessionTab(tab.tabId);
+                            onChangeTab('hosts');
+                          }}
                         />
                       </div>
                     ) : (

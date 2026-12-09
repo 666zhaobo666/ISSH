@@ -1150,6 +1150,20 @@ export function App() {
   };
 
   const handleConnect = async (host: HostConfig): Promise<string> => {
+    // Desktop Tauri: launch RDP in a dedicated standalone OS window (Windows App style)
+    if (host.protocol === 'rdp' && !isMobileOrTablet && isTauriRuntime()) {
+      try {
+        localStorage.setItem(`issh.rdp_launch.${host.id}`, JSON.stringify(host));
+      } catch {
+        // ignore
+      }
+      void invoke('open_rdp_window', {
+        hostId: host.id,
+        title: host.name || host.host,
+      });
+      return `rdp-win-${host.id}`;
+    }
+
     const tabId = crypto.randomUUID();
     setTabs((prev) => {
       const displayName = allocateTabDisplayName(host.name, prev);
