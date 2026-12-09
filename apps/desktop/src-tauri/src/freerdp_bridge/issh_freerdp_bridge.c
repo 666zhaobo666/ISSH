@@ -361,7 +361,7 @@ static DWORD issh_verify_cert_ex(
     IsshRdpContext* rctx = (IsshRdpContext*)instance->context;
     IsshFrdpSession* s = rctx->session;
     if (!s || !s->cbs.on_verify_cert) return 2; /* accept temporarily */
-    int ok = s->cbs.on_verify_cert(
+    int decision = s->cbs.on_verify_cert(
         s->cbs.user_data,
         host ? host : "",
         port,
@@ -370,7 +370,10 @@ static DWORD issh_verify_cert_ex(
         issuer ? issuer : "",
         fingerprint ? fingerprint : ""
     );
-    return ok ? 2 : 0; /* 2 = accept temporarily for session, 0 = reject */
+    /* 1 = accept permanently (save to known_hosts2), 2 = accept temporarily, 0 = reject */
+    if (decision == 1) return 1;
+    if (decision == 2) return 2;
+    return 0;
 }
 
 static BOOL issh_pre_connect(freerdp* instance) {

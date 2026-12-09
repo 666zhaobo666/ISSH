@@ -307,7 +307,7 @@ struct SessionShared {
     connected_dims: StdMutex<(u16, u16)>,
     raw_session: StdMutex<usize>,
     clip: StdMutex<ClipState>,
-    cert_waiters: Arc<Mutex<HashMap<String, oneshot::Sender<bool>>>>,
+    cert_waiters: Arc<Mutex<HashMap<String, oneshot::Sender<String>>>>,
 }
 
 impl SessionShared {
@@ -324,7 +324,7 @@ struct SessionEntry {
 #[derive(Default)]
 pub struct RdpManager {
     sessions: RwLock<HashMap<String, SessionEntry>>,
-    cert_waiters: Arc<Mutex<HashMap<String, oneshot::Sender<bool>>>>,
+    cert_waiters: Arc<Mutex<HashMap<String, oneshot::Sender<String>>>>,
 }
 
 impl RdpManager {
@@ -752,11 +752,11 @@ extern "C" fn cb_on_verify_cert(
     };
 
     let req_id = Uuid::new_v4().to_string();
-    let (tx, rx) = oneshot::channel::<bool>();
+    let (tx, rx) = oneshot::channel::<String>();
     let waiters = shared.cert_waiters.clone();
     let req_id_clone = req_id.clone();
 
-    let accepted = tauri::async_runtime::block_on(async move {
+    let decision = tauri::async_runtime::block_on(async move {
         waiters.lock().await.insert(req_id_clone.clone(), tx);
         let _ = shared.app.emit(
             "rdp-cert-verify",
@@ -770,15 +770,19 @@ extern "C" fn cb_on_verify_cert(
             },
         );
         match tokio::time::timeout(Duration::from_secs(60), rx).await {
-            Ok(Ok(ok)) => ok,
+            Ok(Ok(d)) => d,
             _ => {
                 waiters.lock().await.remove(&req_id_clone);
-                false
+                "reject".to_string()
             }
         }
     });
 
-    if accepted { 1 } else { 0 }
+    match decision.as_str() {
+        "save" => 1,
+        "once" => 2,
+        _ => 0,
+    }
 }
 
 extern "C" fn cb_on_disconnected(user_data: *mut c_void, is_error: c_int, msg: *const c_char) {
@@ -1346,10 +1350,10 @@ pub async fn rdp_connect(
 pub async fn rdp_respond_cert_verify(
     state: State<'_, RdpManager>,
     request_id: String,
-    accept: bool,
+    decision: String,
 ) -> Result<(), String> {
     if let Some(tx) = state.cert_waiters.lock().await.remove(&request_id) {
-        let _ = tx.send(accept);
+        let _ = tx.send(decision);
     }
     Ok(())
 }

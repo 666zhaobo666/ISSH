@@ -2,6 +2,7 @@ import { useEffect, useState } from 'react';
 import { invoke } from '@tauri-apps/api/core';
 import { getCurrentWindow } from '@tauri-apps/api/window';
 import type { HostConfig } from '@issh/core';
+import { HostKeyTrustModal } from './HostKeyTrustModal';
 import { RdpPane } from './RdpPane';
 
 const HOSTS_STORAGE_KEY = 'issh.hosts.v1';
@@ -81,6 +82,7 @@ export function RdpStandaloneWindow() {
         standalone={true}
         onCloseTab={handleCloseWindow}
       />
+      <HostKeyTrustModal />
     </div>
   );
 }
