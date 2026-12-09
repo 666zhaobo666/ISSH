@@ -1520,10 +1520,14 @@ pub async fn rdp_sync_local_clipboard(
     session_id: String,
     paste_after: Option<bool>,
 ) -> Result<(), String> {
-    let Some(entry) = state.sessions.read().await.get(&session_id) else {
-        return Ok(());
+    let shared = {
+        let sessions = state.sessions.read().await;
+        let Some(entry) = sessions.get(&session_id) else {
+            return Ok(());
+        };
+        entry.shared.clone()
     };
-    let ptr = entry.shared.raw_ptr();
+    let ptr = shared.raw_ptr();
     if ptr.is_null() {
         return Ok(());
     }
@@ -1535,7 +1539,7 @@ pub async fn rdp_sync_local_clipboard(
             expand_upload_path(root, &p, &mut expanded);
         }
         if !expanded.is_empty() {
-            if let Ok(mut clip) = entry.shared.clip.lock() {
+            if let Ok(mut clip) = shared.clip.lock() {
                 clip.upload_entries = expanded;
             }
             unsafe { issh_frdp_clip_announce_files(ptr) };
@@ -1551,7 +1555,7 @@ pub async fn rdp_sync_local_clipboard(
     if let Ok(mut cb) = arboard::Clipboard::new() {
         if let Ok(txt) = cb.get_text() {
             if !txt.is_empty() {
-                if let Ok(mut clip) = entry.shared.clip.lock() {
+                if let Ok(mut clip) = shared.clip.lock() {
                     clip.local_text = txt;
                     clip.upload_entries.clear();
                 }
@@ -1574,10 +1578,14 @@ pub async fn rdp_upload_files(
     auto_paste: Option<bool>,
     _target_dir: Option<String>,
 ) -> Result<(), String> {
-    let Some(entry) = state.sessions.read().await.get(&session_id) else {
-        return Err("RDP 会话不存在".to_string());
+    let shared = {
+        let sessions = state.sessions.read().await;
+        let Some(entry) = sessions.get(&session_id) else {
+            return Err("RDP 会话不存在".to_string());
+        };
+        entry.shared.clone()
     };
-    let ptr = entry.shared.raw_ptr();
+    let ptr = shared.raw_ptr();
     if ptr.is_null() {
         return Err("RDP 会话已断开".to_string());
     }
@@ -1609,7 +1617,7 @@ pub async fn rdp_upload_files(
         return Err("没有可上传的有效文件".to_string());
     }
 
-    if let Ok(mut clip) = entry.shared.clip.lock() {
+    if let Ok(mut clip) = shared.clip.lock() {
         clip.upload_entries = entries;
     }
     unsafe { issh_frdp_clip_announce_files(ptr) };
@@ -1626,14 +1634,18 @@ pub async fn rdp_download_selected_files(
     state: State<'_, RdpManager>,
     session_id: String,
 ) -> Result<(), String> {
-    let Some(entry) = state.sessions.read().await.get(&session_id) else {
-        return Err("RDP 会话不存在".to_string());
+    let shared = {
+        let sessions = state.sessions.read().await;
+        let Some(entry) = sessions.get(&session_id) else {
+            return Err("RDP 会话不存在".to_string());
+        };
+        entry.shared.clone()
     };
-    let ptr = entry.shared.raw_ptr();
+    let ptr = shared.raw_ptr();
     if ptr.is_null() {
         return Err("RDP 会话已断开".to_string());
     }
-    if let Ok(mut clip) = entry.shared.clip.lock() {
+    if let Ok(mut clip) = shared.clip.lock() {
         clip.download_triggered_by_button = true;
     }
     // Trigger Ctrl+C on remote desktop so Windows Explorer announces FileGroupDescriptorW
