@@ -1149,6 +1149,35 @@ export function App() {
     }
   };
 
+  // Sync Android Wi-Fi / Ethernet NetworkHandles to Rust so LAN TCP sockets bypass VPN/cellular misrouting
+  useEffect(() => {
+    if (!isTauriRuntime()) return;
+    const syncHandles = (handles: Array<string | number>) => {
+      if (!Array.isArray(handles)) return;
+      const asStrings = handles.map((h) => String(h)).filter((s) => s.length > 0 && s !== '0');
+      void invoke('set_android_lan_network_handles', { handles: asStrings }).catch(() => {});
+    };
+    const w = window as unknown as {
+      ISSHAndroidSystemUI?: { getLanNetHandles?: () => string };
+      __isshOnAndroidLanNetHandles?: (handles: Array<string | number>) => void;
+    };
+    w.__isshOnAndroidLanNetHandles = syncHandles;
+    try {
+      const raw = w.ISSHAndroidSystemUI?.getLanNetHandles?.();
+      if (raw) {
+        const parsed = JSON.parse(raw) as Array<string | number>;
+        syncHandles(parsed);
+      }
+    } catch {
+      // ignore
+    }
+    return () => {
+      if (w.__isshOnAndroidLanNetHandles === syncHandles) {
+        delete w.__isshOnAndroidLanNetHandles;
+      }
+    };
+  }, []);
+
   const handleConnect = async (host: HostConfig): Promise<string> => {
     // Desktop Tauri: launch RDP in a dedicated standalone OS window (Windows App style)
     if (host.protocol === 'rdp' && !isMobileOrTablet && isTauriRuntime()) {

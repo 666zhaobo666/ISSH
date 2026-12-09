@@ -708,7 +708,6 @@ pub async fn ssh_connect(
     };
 
     let (mut handle, jump_handle_opt) = if let Some(jump) = config.jump_host {
-        let jump_addr = format!("{}:{}", jump.host, jump.port);
         let jump_handler = ClientHandler {
             app: app.clone(),
             host: jump.host.clone(),
@@ -716,9 +715,10 @@ pub async fn ssh_connect(
             known_hosts: state.known_hosts.clone(),
             reverse_targets: Arc::new(RwLock::new(HashMap::new())),
         };
+        let (jump_tcp, _) = crate::net_utils::connect_tcp_smart(&jump.host, jump.port, 15).await?;
         let mut jump_handle = tokio::time::timeout(
             Duration::from_secs(130),
-            client::connect(russh_cfg.clone(), jump_addr, jump_handler),
+            client::connect_stream(russh_cfg.clone(), jump_tcp, jump_handler),
         )
         .await
         .map_err(|_| "Jump host SSH connection timed out".to_string())?
@@ -755,10 +755,10 @@ pub async fn ssh_connect(
 
         (target_handle, Some(Arc::new(Mutex::new(jump_handle))))
     } else {
-        let addr = format!("{}:{}", config.host, config.port);
+        let (target_tcp, _) = crate::net_utils::connect_tcp_smart(&config.host, config.port, 15).await?;
         let target_handle = tokio::time::timeout(
             Duration::from_secs(130),
-            client::connect(russh_cfg, addr, target_handler),
+            client::connect_stream(russh_cfg, target_tcp, target_handler),
         )
         .await
         .map_err(|_| "SSH connection timed out".to_string())?

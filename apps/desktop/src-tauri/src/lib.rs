@@ -1,5 +1,6 @@
 mod local_pty;
 mod local_utils;
+mod net_utils;
 mod desktop_shell;
 mod metrics;
 #[cfg(target_os = "windows")]
@@ -393,6 +394,7 @@ pub fn run() {
             local_utils::local_expand_paths,
             local_utils::local_read_file_base64,
             local_utils::local_check_dir_exists,
+            net_utils::set_android_lan_network_handles,
             desktop_shell::app_set_close_to_tray,
             desktop_shell::app_get_autostart,
             desktop_shell::app_set_autostart,

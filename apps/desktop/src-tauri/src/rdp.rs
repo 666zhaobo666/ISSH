@@ -2,7 +2,6 @@
 use std::borrow::Cow;
 use std::collections::HashMap;
 use std::io::{Read, Seek, SeekFrom, Write};
-use std::net::{IpAddr, SocketAddr, UdpSocket};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
@@ -49,7 +48,7 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use tauri::ipc::{Channel, InvokeResponseBody};
 use tauri::{AppHandle, Emitter, Manager, State};
-use tokio::net::{lookup_host, TcpSocket, TcpStream};
+use tokio::net::TcpStream;
 use tokio::sync::{mpsc, oneshot, Mutex, RwLock};
 use tokio::time::MissedTickBehavior;
 use uuid::Uuid;
@@ -1541,104 +1540,12 @@ fn sanitize_host(raw: &str) -> String {
         .collect()
 }
 
-fn is_private_lan_v4(ip: std::net::Ipv4Addr) -> bool {
-    let o = ip.octets();
-    o[0] == 10 || (o[0] == 172 && (16..=31).contains(&o[1])) || (o[0] == 192 && o[1] == 168)
-}
-
-/// Zero-packet kernel routing table lookup: tells us which local interface IP the OS chose.
-fn probe_outbound_route(target: SocketAddr) -> String {
-    let bind_addr = if target.is_ipv4() {
-        "0.0.0.0:0"
-    } else {
-        "[::]:0"
-    };
-    match UdpSocket::bind(bind_addr).and_then(|u| {
-        u.connect(target)?;
-        u.local_addr()
-    }) {
-        Ok(local) => {
-            let mut note = format!("本机出站: {}", local.ip());
-            if let (IpAddr::V4(t4), IpAddr::V4(l4)) = (target.ip(), local.ip()) {
-                if is_private_lan_v4(t4) {
-                    let to = t4.octets();
-                    let lo = l4.octets();
-                    let same_lan = to[0] == lo[0] && to[1] == lo[1];
-                    if !same_lan {
-                        note.push_str(" (网段不一致，疑似被代理/虚拟网卡或蜂窝路由接管)");
-                    }
-                }
-            }
-            note
-        }
-        Err(e) => format!("本机路由查询失败: {e}"),
-    }
-}
-
 async fn connect_rdp_tcp(
     raw_host: &str,
     port: u16,
     timeout_secs: u64,
 ) -> Result<(TcpStream, String), String> {
-    let clean_host = sanitize_host(raw_host);
-    if clean_host.is_empty() {
-        return Err("主机地址为空".to_string());
-    }
-    let addr_display = format!("{clean_host}:{port}");
-
-    // Parse IP literals directly so we never invoke Android/OS getaddrinfo() DNS for LAN IPs.
-    let mut addrs: Vec<SocketAddr> = if let Ok(ip) = clean_host.parse::<IpAddr>() {
-        vec![SocketAddr::new(ip, port)]
-    } else {
-        let resolved = tokio::time::timeout(
-            Duration::from_secs(6),
-            lookup_host((clean_host.as_str(), port)),
-        )
-        .await
-        .map_err(|_| format!("DNS 解析 {clean_host} 超时"))?
-        .map_err(|e| format!("DNS 解析 {clean_host} 失败: {e}"))?;
-        let mut v: Vec<SocketAddr> = resolved.collect();
-        // Prefer IPv4 first to avoid dual-stack stalls when IPv6 is unreachable.
-        v.sort_by_key(|a| if a.is_ipv4() { 0u8 } else { 1u8 });
-        if v.is_empty() {
-            return Err(format!("无法解析主机地址 {clean_host}"));
-        }
-        v
-    };
-    addrs.dedup();
-
-    let primary = addrs[0];
-    let per_try = Duration::from_secs(timeout_secs);
-    let mut last_err: Option<String> = None;
-
-    for target in addrs {
-        let sock = if target.is_ipv4() {
-            TcpSocket::new_v4()
-        } else {
-            TcpSocket::new_v6()
-        }
-        .map_err(|e| format!("创建 TCP Socket 失败: {e}"))?;
-
-        match tokio::time::timeout(per_try, sock.connect(target)).await {
-            Ok(Ok(stream)) => {
-                let _ = stream.set_nodelay(true);
-                return Ok((stream, clean_host));
-            }
-            Ok(Err(e)) => {
-                let route_info = probe_outbound_route(target);
-                last_err = Some(format!("TCP 连接 {target} 失败: {e} ({route_info})"));
-            }
-            Err(_) => {
-                let route_info = probe_outbound_route(target);
-                last_err = Some(format!(
-                    "连接 {target} 超时 ({timeout_secs}s, {route_info})"
-                ));
-            }
-        }
-    }
-
-    let route_info = probe_outbound_route(primary);
-    Err(last_err.unwrap_or_else(|| format!("连接 {addr_display} 超时 ({route_info})")))
+    crate::net_utils::connect_tcp_smart(raw_host, port, timeout_secs).await
 }
 
 #[tauri::command]

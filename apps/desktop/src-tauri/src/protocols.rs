@@ -5,7 +5,6 @@ use std::sync::Arc;
 use std::time::Duration;
 use tauri::{AppHandle, Emitter, State};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
-use tokio::net::TcpStream;
 use tokio::sync::{mpsc, Mutex};
 use uuid::Uuid;
 
@@ -148,11 +147,7 @@ pub async fn telnet_connect(
     cols: u16,
     rows: u16,
 ) -> Result<String, String> {
-    let addr = format!("{host}:{port}");
-    let stream = tokio::time::timeout(Duration::from_secs(12), TcpStream::connect(&addr))
-        .await
-        .map_err(|_| format!("Telnet connection to {addr} timed out"))?
-        .map_err(|e| format!("Telnet connect failed: {e}"))?;
+    let (stream, _) = crate::net_utils::connect_tcp_smart(&host, port, 12).await?;
     let _ = stream.set_nodelay(true);
 
     let session_id = format!("telnet-{}", Uuid::new_v4());
