@@ -157,7 +157,7 @@ jobs:
         uses: actions/cache@v4
         with:
           path: /tmp/freerdp3-android-arm64
-          key: freerdp3-android-arm64-3.10.3-v1
+          key: freerdp3-android-arm64-3.10.3-v2
 
       - name: Build FreeRDP 3 (Android arm64-v8a + OpenSSL + UDP)
         if: steps.cache-freerdp-android.outputs.cache-hit != 'true'
@@ -176,11 +176,11 @@ jobs:
           PREFIX="/tmp/freerdp3-android-arm64"
           mkdir -p "$PREFIX"
 
-          # 1. Build OpenSSL 3.3.2 for Android arm64-v8a
+          # 1. Build OpenSSL 3.3.2 for Android arm64-v8a (no-module bakes legacy provider MD4/RC4 into libcrypto.so)
           curl -fsSL https://github.com/openssl/openssl/releases/download/openssl-3.3.2/openssl-3.3.2.tar.gz -o /tmp/openssl.tar.gz
           tar -xf /tmp/openssl.tar.gz -C /tmp
           pushd /tmp/openssl-3.3.2
-          ./Configure android-arm64 -D__ANDROID_API__=24 shared no-tests --prefix="$PREFIX" --libdir=lib
+          ./Configure android-arm64 -D__ANDROID_API__=24 shared no-module no-tests --prefix="$PREFIX" --libdir=lib
           make -j"$(nproc)" build_libs
           make install_dev
           popd
@@ -217,6 +217,8 @@ jobs:
             -DWITH_WINPR_TOOLS=OFF \
             -DWITH_BINARY_VERSIONING=OFF \
             -DWITH_VERBOSE_WINPR_ASSERT=OFF \
+            -DWITH_INTERNAL_MD4=ON \
+            -DWITH_INTERNAL_RC4=ON \
             -DWITH_OPENSLES=ON
           cmake --build /tmp/freerdp-android-build --parallel
           cmake --install /tmp/freerdp-android-build

@@ -695,7 +695,11 @@ IsshFrdpSession* issh_frdp_connect(
         freerdp_settings_set_bool(settings, FreeRDP_RdpSecurity, TRUE);
     }
     freerdp_settings_set_bool(settings, FreeRDP_IgnoreCertificate, FALSE);
+#ifdef __ANDROID__
+    freerdp_settings_set_uint32(settings, FreeRDP_TcpConnectTimeout, 4000);
+#else
     freerdp_settings_set_uint32(settings, FreeRDP_TcpConnectTimeout, 10000);
+#endif
 
     /* Graphics Pipeline (EGFX + H.264 / AVC444) + UDP 3389 Multitransport */
     freerdp_settings_set_bool(settings, FreeRDP_SupportDynamicChannels, TRUE);
