@@ -1527,8 +1527,7 @@ pub async fn rdp_sync_local_clipboard(
         };
         entry.shared.clone()
     };
-    let ptr = shared.raw_ptr();
-    if ptr.is_null() {
+    if shared.raw_ptr().is_null() {
         return Ok(());
     }
 
@@ -1542,10 +1541,18 @@ pub async fn rdp_sync_local_clipboard(
             if let Ok(mut clip) = shared.clip.lock() {
                 clip.upload_entries = expanded;
             }
-            unsafe { issh_frdp_clip_announce_files(ptr) };
+            {
+                let ptr = shared.raw_ptr();
+                if !ptr.is_null() {
+                    unsafe { issh_frdp_clip_announce_files(ptr) };
+                }
+            }
             if paste_after.unwrap_or(false) {
                 tokio::time::sleep(Duration::from_millis(60)).await;
-                send_combo_raw(ptr, "ctrl_v");
+                let ptr = shared.raw_ptr();
+                if !ptr.is_null() {
+                    send_combo_raw(ptr, "ctrl_v");
+                }
             }
             return Ok(());
         }
@@ -1559,10 +1566,18 @@ pub async fn rdp_sync_local_clipboard(
                     clip.local_text = txt;
                     clip.upload_entries.clear();
                 }
-                unsafe { issh_frdp_clip_announce_text(ptr) };
+                {
+                    let ptr = shared.raw_ptr();
+                    if !ptr.is_null() {
+                        unsafe { issh_frdp_clip_announce_text(ptr) };
+                    }
+                }
                 if paste_after.unwrap_or(false) {
                     tokio::time::sleep(Duration::from_millis(40)).await;
-                    send_combo_raw(ptr, "ctrl_v");
+                    let ptr = shared.raw_ptr();
+                    if !ptr.is_null() {
+                        send_combo_raw(ptr, "ctrl_v");
+                    }
                 }
             }
         }
@@ -1585,8 +1600,7 @@ pub async fn rdp_upload_files(
         };
         entry.shared.clone()
     };
-    let ptr = shared.raw_ptr();
-    if ptr.is_null() {
+    if shared.raw_ptr().is_null() {
         return Err("RDP 会话已断开".to_string());
     }
 
@@ -1620,11 +1634,19 @@ pub async fn rdp_upload_files(
     if let Ok(mut clip) = shared.clip.lock() {
         clip.upload_entries = entries;
     }
-    unsafe { issh_frdp_clip_announce_files(ptr) };
+    {
+        let ptr = shared.raw_ptr();
+        if !ptr.is_null() {
+            unsafe { issh_frdp_clip_announce_files(ptr) };
+        }
+    }
 
     if auto_paste.unwrap_or(true) {
         tokio::time::sleep(Duration::from_millis(80)).await;
-        send_combo_raw(ptr, "ctrl_v");
+        let ptr = shared.raw_ptr();
+        if !ptr.is_null() {
+            send_combo_raw(ptr, "ctrl_v");
+        }
     }
     Ok(())
 }
