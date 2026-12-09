@@ -607,9 +607,18 @@ jobs:
               val rootView = findViewById<View>(android.R.id.content)
               rootView.setBackgroundColor(Color.parseColor("#0B0F17"))
               ViewCompat.setOnApplyWindowInsetsListener(rootView) { v, windowInsets ->
+                val imePx = windowInsets.getInsets(WindowInsetsCompat.Type.ime()).bottom
+                val density = resources.displayMetrics.density.coerceAtLeast(1f)
+                val imeCss = (imePx / density).toInt()
+                appWebView?.post {
+                  appWebView?.evaluateJavascript(
+                    "window.__isshOnAndroidImeHeight && window.__isshOnAndroidImeHeight($imeCss);",
+                    null
+                  )
+                }
                 if (immersiveFullscreen) {
-                  val ime = windowInsets.getInsets(WindowInsetsCompat.Type.ime())
-                  v.setPadding(0, 0, 0, ime.bottom)
+                  // Keep RDP fullscreen canvas 100% full-size when soft keyboard opens (never resize remote desktop!)
+                  v.setPadding(0, 0, 0, 0)
                 } else {
                   val insets = windowInsets.getInsets(
                     WindowInsetsCompat.Type.systemBars() or WindowInsetsCompat.Type.displayCutout() or WindowInsetsCompat.Type.ime()

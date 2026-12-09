@@ -207,6 +207,34 @@ function parseResolution(
   return { width: w || 1600, height: h || 900 };
 }
 
+function asciiCharToRdpScancode(ch: string): { scancode: number; extended: boolean } | null {
+  if (!ch || ch.length !== 1) return null;
+  const c = ch.toLowerCase();
+  const map: Record<string, number> = {
+    '1': 0x02, '2': 0x03, '3': 0x04, '4': 0x05, '5': 0x06,
+    '6': 0x07, '7': 0x08, '8': 0x09, '9': 0x0a, '0': 0x0b,
+    '-': 0x0c, '=': 0x0d,
+    q: 0x10, w: 0x11, e: 0x12, r: 0x13, t: 0x14, y: 0x15, u: 0x16, i: 0x17, o: 0x18, p: 0x19,
+    '[': 0x1a, ']': 0x1b,
+    a: 0x1e, s: 0x1f, d: 0x20, f: 0x21, g: 0x22, h: 0x23, j: 0x24, k: 0x25, l: 0x26,
+    ';': 0x27, "'": 0x28, '`': 0x29, '\\': 0x2b,
+    z: 0x2c, x: 0x2d, c: 0x2e, v: 0x2f, b: 0x30, n: 0x31, m: 0x32,
+    ',': 0x33, '.': 0x34, '/': 0x35, ' ': 0x39,
+  };
+  const sc = map[c];
+  return sc !== undefined ? { scancode: sc, extended: false } : null;
+}
+
+type MobileModifierId = 'win' | 'shift' | 'ctrl' | 'alt' | 'altgr';
+
+const MOBILE_MODIFIER_SCANCODES: Record<MobileModifierId, { scancode: number; extended: boolean }> = {
+  win: { scancode: 0x5b, extended: true },
+  shift: { scancode: 0x2a, extended: false },
+  ctrl: { scancode: 0x1d, extended: false },
+  alt: { scancode: 0x38, extended: false },
+  altgr: { scancode: 0x38, extended: true },
+};
+
 function fileToBase64(file: File): Promise<string> {
   return new Promise((resolve, reject) => {
     const reader = new FileReader();
@@ -280,6 +308,14 @@ export function RdpPane({
   const [connInfoOpen, setConnInfoOpen] = useState<boolean>(false);
   const [transportProto, setTransportProto] = useState<string>('TCP');
   const [remoteCursorCss, setRemoteCursorCss] = useState<string>('default');
+  const [remoteCursorImg, setRemoteCursorImg] = useState<{
+    kind: 'default' | 'hidden' | 'custom';
+    url?: string;
+    width?: number;
+    height?: number;
+    hotX?: number;
+    hotY?: number;
+  }>({ kind: 'default' });
   const exitingFsRef = useRef<boolean>(false);
   const [viewOnly, setViewOnly] = useState<boolean>(false);
   const viewOnlyRef = useRef<boolean>(false);
@@ -352,12 +388,12 @@ export function RdpPane({
   const [touchControlMode, setTouchControlMode] = useState<'trackpad' | 'direct'>(readRdpTouchMode);
   const [trackpadSensitivity, setTrackpadSensitivity] = useState<number>(() => {
     try {
-      const v = Number(localStorage.getItem('issh.rdp_trackpad_sensitivity.v1'));
+      const v = Number(localStorage.getItem('issh.rdp_trackpad_sensitivity.v2'));
       if (Number.isFinite(v) && v >= 0.5 && v <= 3.0) return v;
     } catch {
       // ignore
     }
-    return 1.5;
+    return 1.0;
   });
   const trackpadSensitivityRef = useRef(trackpadSensitivity);
   trackpadSensitivityRef.current = trackpadSensitivity;
@@ -370,7 +406,12 @@ export function RdpPane({
   const zoomRef = useRef(1);
   const panRef = useRef({ x: 0, y: 0 });
   const [mobileDockCollapsed, setMobileDockCollapsed] = useState(true);
-  const [pillPos, setPillPos] = useState<{ x: number; y: number } | null>(null);
+  const [pillPos, setPillPos] = useState<{ x: number; y: number }>(() => ({
+    x: typeof window !== 'undefined' ? Math.max(12, Math.round(window.innerWidth / 2 - 48)) : 120,
+    y: 12,
+  }));
+  const dockRef = useRef<HTMLDivElement>(null);
+  const lastDockToggleAtRef = useRef<number>(0);
   const pillDragRef = useRef<{
     startX: number;
     startY: number;
@@ -379,6 +420,21 @@ export function RdpPane({
     moved: boolean;
   } | null>(null);
   const [mobileKeyboardFocused, setMobileKeyboardFocused] = useState(false);
+  const mobileKeyboardFocusedRef = useRef(false);
+  mobileKeyboardFocusedRef.current = mobileKeyboardFocused;
+  const [androidImeHeight, setAndroidImeHeight] = useState(0);
+  const androidImeHeightRef = useRef(0);
+  androidImeHeightRef.current = androidImeHeight;
+  const lastFullMobileViewportRef = useRef<{ w: number; h: number }>({ w: 0, h: 0 });
+  const [stickyMods, setStickyMods] = useState<Record<MobileModifierId, boolean>>({
+    win: false,
+    shift: false,
+    ctrl: false,
+    alt: false,
+    altgr: false,
+  });
+  const stickyModsRef = useRef(stickyMods);
+  stickyModsRef.current = stickyMods;
   const [mobileKeysOpen, setMobileKeysOpen] = useState(false);
   const [rightClickRing, setRightClickRing] = useState<{ x: number; y: number } | null>(null);
   const [connectSeq, setConnectSeq] = useState(0);
@@ -388,11 +444,69 @@ export function RdpPane({
     setTrackpadSensitivity(clamped);
     trackpadSensitivityRef.current = clamped;
     try {
-      localStorage.setItem('issh.rdp_trackpad_sensitivity.v1', String(clamped));
+      localStorage.setItem('issh.rdp_trackpad_sensitivity.v2', String(clamped));
     } catch {
       // ignore
     }
   };
+
+  // Track Android native IME height (from MainActivity WindowInsets) + visualViewport fallback
+  useEffect(() => {
+    if (!touchModeEnv) return;
+    const w = window as unknown as {
+      __isshOnAndroidImeHeight?: (px: number) => void;
+    };
+    const onNativeIme = (px: number) => {
+      const h = Math.max(0, Math.round(px));
+      setAndroidImeHeight(h);
+      if (h === 0 && !document.activeElement?.isSameNode(imeInputRef.current)) {
+        setMobileKeyboardFocused(false);
+      }
+    };
+    w.__isshOnAndroidImeHeight = onNativeIme;
+
+    const vv = window.visualViewport;
+    const onVvResize = () => {
+      if (!vv) return;
+      const diff = Math.max(0, Math.round(window.innerHeight - vv.height - vv.offsetTop));
+      if (diff > 80) {
+        setAndroidImeHeight((prev) => (prev > 0 ? prev : diff));
+      } else if (diff < 40 && !mobileKeyboardFocusedRef.current) {
+        setAndroidImeHeight(0);
+      }
+    };
+    vv?.addEventListener('resize', onVvResize);
+    return () => {
+      if (w.__isshOnAndroidImeHeight === onNativeIme) {
+        delete w.__isshOnAndroidImeHeight;
+      }
+      vv?.removeEventListener('resize', onVvResize);
+    };
+  }, [touchModeEnv]);
+
+  // Keep floating dock inside screen bounds when expanding/collapsing or rotating
+  useEffect(() => {
+    if (!touchModeEnv) return;
+    const clampDock = () => {
+      const el = dockRef.current;
+      const dw = el ? el.offsetWidth : mobileDockCollapsed ? 96 : 300;
+      const dh = el ? el.offsetHeight : 44;
+      const maxX = Math.max(8, window.innerWidth - dw - 8);
+      const maxY = Math.max(8, window.innerHeight - dh - 8);
+      setPillPos((prev) => ({
+        x: Math.max(8, Math.min(maxX, prev.x)),
+        y: Math.max(8, Math.min(maxY, prev.y)),
+      }));
+    };
+    const raf = window.requestAnimationFrame(clampDock);
+    window.addEventListener('resize', clampDock);
+    window.addEventListener('orientationchange', clampDock);
+    return () => {
+      window.cancelAnimationFrame(raf);
+      window.removeEventListener('resize', clampDock);
+      window.removeEventListener('orientationchange', clampDock);
+    };
+  }, [touchModeEnv, mobileDockCollapsed]);
 
   // Track exact viewport dimensions (portrait & landscape) so canvas always fits 100% without clipping
   useEffect(() => {
@@ -795,6 +909,19 @@ export function RdpPane({
       if (rect.width < 160 || rect.height < 160) return;
       const rw = Math.round(rect.width);
       const rh = Math.round(rect.height);
+
+      // Mobile soft keyboard opens as an overlay and must NEVER shrink/recalculate remote RDP resolution!
+      if (touchModeEnv) {
+        const prevFull = lastFullMobileViewportRef.current;
+        const imeOpen = mobileKeyboardFocusedRef.current || androidImeHeightRef.current > 0;
+        const looksLikeKeyboardShrink =
+          prevFull.w > 0 && Math.abs(rw - prevFull.w) < 8 && rh < prevFull.h * 0.85;
+        if (imeOpen || looksLikeKeyboardShrink) {
+          return;
+        }
+        lastFullMobileViewportRef.current = { w: rw, h: rh };
+      }
+
       setViewportDims({ width: rw, height: rh });
       setViewportSize((prev) =>
         Math.abs(prev.w - rect.width) < 1 && Math.abs(prev.h - rect.height) < 1
@@ -819,6 +946,9 @@ export function RdpPane({
         timer = null;
         const sid = sessionIdRef.current;
         if (!sid) return;
+        if (touchModeEnv && (mobileKeyboardFocusedRef.current || androidImeHeightRef.current > 0)) {
+          return;
+        }
         const latest = vp.getBoundingClientRect();
         if (latest.width < 160 || latest.height < 160) return;
         const { width: w, height: h } = parseResolution('auto', touchModeEnv, latest.width, latest.height);
@@ -943,6 +1073,7 @@ export function RdpPane({
       if (!activeListener || cur.sessionId !== sessionIdRef.current) return;
       if (cur.kind === 'hidden') {
         setRemoteCursorCss('none');
+        setRemoteCursorImg({ kind: 'hidden' });
       } else if (cur.kind === 'custom' && cur.rgbaB64 && cur.width > 0 && cur.height > 0) {
         try {
           const bin = atob(cur.rgbaB64);
@@ -964,13 +1095,23 @@ export function RdpPane({
               const hx = Math.max(0, Math.min(cur.width - 1, cur.hotX));
               const hy = Math.max(0, Math.min(cur.height - 1, cur.hotY));
               setRemoteCursorCss(`url(${url}) ${hx} ${hy}, default`);
+              setRemoteCursorImg({
+                kind: 'custom',
+                url,
+                width: cur.width,
+                height: cur.height,
+                hotX: hx,
+                hotY: hy,
+              });
             }
           }
         } catch {
           setRemoteCursorCss('default');
+          setRemoteCursorImg({ kind: 'default' });
         }
       } else {
         setRemoteCursorCss('default');
+        setRemoteCursorImg({ kind: 'default' });
       }
     }).then((u) => unsubs.push(u));
 
@@ -1272,23 +1413,32 @@ export function RdpPane({
   };
 
   // ============================================================================
-  // Mobile / Tablet Touch Engine (Windows App Precision Touchpad + Direct Mode)
-  // - Single tap: Left click (180ms deferred so double-tap+drag NEVER opens file)
-  // - Double tap: Double click (opens file)
-  // - Double tap + hold + drag: Left-button drag (moves file/window cleanly!)
-  // - Two-finger vertical swipe: Smooth scroll wheel (pinch-to-zoom disabled)
-  // - Two-finger quick tap: Right click
+  // Mobile / Tablet Touch Engine (Windows Precision Touchpad + Native Direct Touch)
+  // - Trackpad: 1:1 cursor tracking, 200ms deferred tap so double-tap+drag drags cleanly,
+  //   two-finger swipe = smooth scroll wheel, two-finger tap = right click
+  // - Direct Touch (Windows Native):
+  //   * Single tap = instant left click
+  //   * Drag at ANY time (even after long-press!) = smooth left-button drag
+  //   * Long-press + lift (without dragging) = right click
+  //   * Bottom-edge swipe up = Win Start Menu; Right-edge swipe left = Win+N Notifications
+  //   * 3-finger swipe up = Win+Tab (Task View); 3-finger swipe down = Win+D (Desktop)
   // ============================================================================
   const touchStateRef = useRef<{
     count: number;
     startX: number;
     startY: number;
+    startDesktopPos: { x: number; y: number };
     lastX: number;
     lastY: number;
     startTime: number;
     moved: boolean;
     draggingLeft: boolean;
     secondTapActive: boolean;
+    longPressReady: boolean;
+    edgeGesture: 'none' | 'bottom' | 'right';
+    edgeTriggered: boolean;
+    threeFingerStartY: number;
+    threeFingerTriggered: boolean;
     pendingTapTimer: number | null;
     pendingTapPos: { x: number; y: number } | null;
     longPressTimer: number | null;
@@ -1299,12 +1449,18 @@ export function RdpPane({
     count: 0,
     startX: 0,
     startY: 0,
+    startDesktopPos: { x: 0, y: 0 },
     lastX: 0,
     lastY: 0,
     startTime: 0,
     moved: false,
     draggingLeft: false,
     secondTapActive: false,
+    longPressReady: false,
+    edgeGesture: 'none',
+    edgeTriggered: false,
+    threeFingerStartY: 0,
+    threeFingerTriggered: false,
     pendingTapTimer: null,
     pendingTapPos: null,
     longPressTimer: null,
@@ -1332,6 +1488,20 @@ export function RdpPane({
     if (!sessionIdRef.current || status !== 'connected') return;
     const st = touchStateRef.current;
     clearLongPress();
+
+    if (e.touches.length === 3) {
+      clearPendingTap();
+      if (st.draggingLeft) {
+        const vc = virtualCursorRef.current;
+        rdpSendMouse(sessionIdRef.current, 'up', vc.x, vc.y, 'left');
+        st.draggingLeft = false;
+        st.secondTapActive = false;
+      }
+      st.count = 3;
+      st.threeFingerStartY = (e.touches[0].clientY + e.touches[1].clientY + e.touches[2].clientY) / 3;
+      st.threeFingerTriggered = false;
+      return;
+    }
 
     if (e.touches.length === 2) {
       clearPendingTap();
@@ -1363,13 +1533,12 @@ export function RdpPane({
       st.moved = false;
       st.draggingLeft = false;
       st.secondTapActive = false;
+      st.longPressReady = false;
+      st.edgeGesture = 'none';
+      st.edgeTriggered = false;
 
       if (touchControlMode === 'trackpad') {
         if (st.pendingTapTimer !== null) {
-          // Second finger-down within 220ms of first tap:
-          // Cancel deferred single-click and hold left mouse button ONCE.
-          // - If user drags -> pure drag (Windows never sees a double-click!)
-          // - If user lifts quickly without moving -> completes as clean double-click!
           clearPendingTap();
           st.secondTapActive = true;
           st.draggingLeft = true;
@@ -1377,20 +1546,31 @@ export function RdpPane({
           rdpSendMouse(sessionIdRef.current, 'down', vc.x, vc.y, 'left');
         }
       } else {
-        // Direct touch mode: long-press triggers right-click
+        // Direct touch mode (Windows Native Touch):
+        // Detect edge swipes (bottom -> Start Menu, right -> Notifications)
+        const rect = canvasRef.current?.getBoundingClientRect();
+        if (rect && rect.height > 0 && rect.width > 0) {
+          if (t.clientY >= rect.bottom - Math.max(28, rect.height * 0.08)) {
+            st.edgeGesture = 'bottom';
+          } else if (t.clientX >= rect.right - Math.max(24, rect.width * 0.06)) {
+            st.edgeGesture = 'right';
+          }
+        }
         const pos = clientToDesktop(t.clientX, t.clientY);
+        st.startDesktopPos = pos;
         virtualCursorRef.current = pos;
         setVirtualCursor(pos);
         rdpSendMouse(sessionIdRef.current, 'move', pos.x, pos.y);
+
+        // Long-press shows visual ring & arms right-click on release ONLY if user doesn't drag.
+        // Moving the finger at ANY time (before OR after the ring) cancels right-click and drags cleanly!
         st.longPressTimer = window.setTimeout(() => {
-          if (!st.moved && sessionIdRef.current) {
-            rdpSendMouse(sessionIdRef.current, 'down', pos.x, pos.y, 'right');
-            rdpSendMouse(sessionIdRef.current, 'up', pos.x, pos.y, 'right');
+          if (!st.moved && !st.draggingLeft && !st.edgeTriggered && sessionIdRef.current) {
+            st.longPressReady = true;
             setRightClickRing({ x: t.clientX, y: t.clientY });
-            window.setTimeout(() => setRightClickRing(null), 350);
-            st.moved = true;
+            window.setTimeout(() => setRightClickRing(null), 450);
           }
-        }, 420);
+        }, 480);
       }
     }
   };
@@ -1398,6 +1578,25 @@ export function RdpPane({
   const handleTouchMove = (e: React.TouchEvent<HTMLDivElement>) => {
     if (!sessionIdRef.current || status !== 'connected') return;
     const st = touchStateRef.current;
+
+    if (e.touches.length === 3 && st.count === 3) {
+      if (st.threeFingerTriggered) return;
+      const midY = (e.touches[0].clientY + e.touches[1].clientY + e.touches[2].clientY) / 3;
+      const dy = midY - st.threeFingerStartY;
+      if (dy < -42) {
+        st.threeFingerTriggered = true;
+        // 3-finger swipe up -> Win+Tab (Windows Task View)
+        rdpSendKey(sessionIdRef.current, 0x5b, true, true);
+        rdpSendKey(sessionIdRef.current, 0x0f, false, true);
+        rdpSendKey(sessionIdRef.current, 0x0f, false, false);
+        rdpSendKey(sessionIdRef.current, 0x5b, true, false);
+      } else if (dy > 42) {
+        st.threeFingerTriggered = true;
+        // 3-finger swipe down -> Win+D (Show Desktop)
+        rdpSendCombo(sessionIdRef.current, 'win_d');
+      }
+      return;
+    }
 
     if (e.touches.length === 2) {
       const t0 = e.touches[0];
@@ -1407,7 +1606,6 @@ export function RdpPane({
       st.twoFingerMidY = midY;
 
       if (Math.abs(dMidY) > 1.5) {
-        // Pure two-finger smooth vertical scroll wheel (zero accidental zoom!)
         st.twoFingerMoved = true;
         st.wheelAccum += dMidY;
         if (Math.abs(st.wheelAccum) >= 12) {
@@ -1428,17 +1626,20 @@ export function RdpPane({
       st.lastX = t.clientX;
       st.lastY = t.clientY;
 
-      if (Math.hypot(t.clientX - st.startX, t.clientY - st.startY) > 6) {
+      const totalDist = Math.hypot(t.clientX - st.startX, t.clientY - st.startY);
+      if (totalDist > 7) {
         st.moved = true;
+        st.longPressReady = false;
         clearLongPress();
       }
 
       if (touchControlMode === 'trackpad') {
         const rect = canvasRef.current?.getBoundingClientRect();
-        const scaleX = rect && rect.width > 0 ? desktopSize.width / rect.width : 2.5;
-        const scaleY = rect && rect.height > 0 ? desktopSize.height / rect.height : 2.5;
+        const scaleX = rect && rect.width > 0 ? desktopSize.width / rect.width : 1.5;
+        const scaleY = rect && rect.height > 0 ? desktopSize.height / rect.height : 1.5;
         const speed = Math.hypot(dx, dy);
-        const velBoost = speed > 14 ? 1.55 : speed > 6 ? 1.2 : 0.9;
+        // 1:1 physical finger-to-cursor tracking (gentle boost only on very fast flicks)
+        const velBoost = speed > 28 ? 1.15 : 1.0;
         const sens = trackpadSensitivityRef.current;
         const nx = Math.max(
           0,
@@ -1457,16 +1658,44 @@ export function RdpPane({
         virtualCursorRef.current = { x: nx, y: ny };
         setVirtualCursor({ x: nx, y: ny });
         rdpSendMouse(sessionIdRef.current, 'move', nx, ny);
-      } else if (st.moved) {
-        // Direct touch drag
-        const pos = clientToDesktop(t.clientX, t.clientY);
-        if (!st.draggingLeft) {
-          st.draggingLeft = true;
-          rdpSendMouse(sessionIdRef.current, 'down', pos.x, pos.y, 'left');
+      } else {
+        // Direct touch: check Windows native edge swipes first
+        if (st.edgeTriggered) return;
+        if (st.edgeGesture === 'bottom' && st.startY - t.clientY > 36 && !st.draggingLeft) {
+          st.edgeTriggered = true;
+          clearLongPress();
+          rdpSendCombo(sessionIdRef.current, 'win');
+          return;
         }
-        virtualCursorRef.current = pos;
-        setVirtualCursor(pos);
-        rdpSendMouse(sessionIdRef.current, 'move', pos.x, pos.y);
+        if (st.edgeGesture === 'right' && st.startX - t.clientX > 36 && !st.draggingLeft) {
+          st.edgeTriggered = true;
+          clearLongPress();
+          // Win+N opens Windows 11 Notification Center
+          rdpSendKey(sessionIdRef.current, 0x5b, true, true);
+          rdpSendKey(sessionIdRef.current, 0x31, false, true);
+          rdpSendKey(sessionIdRef.current, 0x31, false, false);
+          rdpSendKey(sessionIdRef.current, 0x5b, true, false);
+          return;
+        }
+
+        if (st.moved) {
+          // Seamless Windows native drag (works immediately OR even after holding!)
+          const pos = clientToDesktop(t.clientX, t.clientY);
+          if (!st.draggingLeft) {
+            st.draggingLeft = true;
+            setRightClickRing(null);
+            rdpSendMouse(
+              sessionIdRef.current,
+              'down',
+              st.startDesktopPos.x,
+              st.startDesktopPos.y,
+              'left'
+            );
+          }
+          virtualCursorRef.current = pos;
+          setVirtualCursor(pos);
+          rdpSendMouse(sessionIdRef.current, 'move', pos.x, pos.y);
+        }
       }
     }
   };
@@ -1476,9 +1705,14 @@ export function RdpPane({
     if (!sessionIdRef.current || status !== 'connected') return;
     const st = touchStateRef.current;
 
+    if (st.count === 3 && e.touches.length === 0) {
+      st.count = 0;
+      st.threeFingerTriggered = false;
+      return;
+    }
+
     if (st.count === 2 && e.touches.length === 0) {
       if (!st.twoFingerMoved && Date.now() - st.startTime < 280) {
-        // Two-finger tap -> Right click
         const vc = virtualCursorRef.current;
         rdpSendMouse(sessionIdRef.current, 'down', vc.x, vc.y, 'right');
         rdpSendMouse(sessionIdRef.current, 'up', vc.x, vc.y, 'right');
@@ -1490,11 +1724,14 @@ export function RdpPane({
     if (st.count === 1 && e.touches.length === 0) {
       const vc = virtualCursorRef.current;
       const elapsed = Date.now() - st.startTime;
+      if (st.edgeTriggered) {
+        st.edgeTriggered = false;
+        st.count = 0;
+        return;
+      }
       if (st.secondTapActive) {
-        // End of double-tap gesture
         rdpSendMouse(sessionIdRef.current, 'up', vc.x, vc.y, 'left');
         if (!st.moved && elapsed < 250) {
-          // User tapped twice quickly without dragging -> emit 2nd click for true double-click!
           rdpSendMouse(sessionIdRef.current, 'down', vc.x, vc.y, 'left');
           rdpSendMouse(sessionIdRef.current, 'up', vc.x, vc.y, 'left');
         }
@@ -1503,9 +1740,13 @@ export function RdpPane({
       } else if (st.draggingLeft) {
         rdpSendMouse(sessionIdRef.current, 'up', vc.x, vc.y, 'left');
         st.draggingLeft = false;
-      } else if (!st.moved && elapsed < 260) {
+      } else if (touchControlMode === 'direct' && st.longPressReady && !st.moved) {
+        // Direct touch long-press + lift (without dragging) -> right click!
+        st.longPressReady = false;
+        rdpSendMouse(sessionIdRef.current, 'down', vc.x, vc.y, 'right');
+        rdpSendMouse(sessionIdRef.current, 'up', vc.x, vc.y, 'right');
+      } else if (!st.moved && elapsed < 300) {
         if (touchControlMode === 'trackpad') {
-          // Defer single click 200ms so a quick 2nd finger-down can convert cleanly into drag!
           const clickPos = { x: vc.x, y: vc.y };
           st.pendingTapPos = clickPos;
           const sid = sessionIdRef.current;
@@ -1522,6 +1763,7 @@ export function RdpPane({
           rdpSendMouse(sessionIdRef.current, 'up', vc.x, vc.y, 'left');
         }
       }
+      st.longPressReady = false;
       st.count = 0;
     }
   };
@@ -1614,10 +1856,73 @@ export function RdpPane({
     }
   };
 
+  const hasActiveStickyMods = () => {
+    const m = stickyModsRef.current;
+    return m.win || m.shift || m.ctrl || m.alt || m.altgr;
+  };
+
+  const releaseAllStickyMods = () => {
+    const sid = sessionIdRef.current;
+    const cur = stickyModsRef.current;
+    const ids: MobileModifierId[] = ['win', 'shift', 'ctrl', 'alt', 'altgr'];
+    let any = false;
+    for (const id of ids) {
+      if (cur[id]) {
+        any = true;
+        if (sid) {
+          const { scancode, extended } = MOBILE_MODIFIER_SCANCODES[id];
+          rdpSendKey(sid, scancode, extended, false);
+        }
+      }
+    }
+    if (any) {
+      const cleared = { win: false, shift: false, ctrl: false, alt: false, altgr: false };
+      stickyModsRef.current = cleared;
+      setStickyMods(cleared);
+    }
+  };
+
+  const toggleStickyMod = (id: MobileModifierId) => {
+    const sid = sessionIdRef.current;
+    const nextVal = !stickyModsRef.current[id];
+    if (sid) {
+      const { scancode, extended } = MOBILE_MODIFIER_SCANCODES[id];
+      rdpSendKey(sid, scancode, extended, nextVal);
+    }
+    setStickyMods((prev) => {
+      const next = { ...prev, [id]: nextVal };
+      stickyModsRef.current = next;
+      return next;
+    });
+  };
+
   const tapScancode = (sc: number, ext = false) => {
     if (!sessionIdRef.current) return;
     rdpSendKey(sessionIdRef.current, sc, ext, true);
     rdpSendKey(sessionIdRef.current, sc, ext, false);
+    if (hasActiveStickyMods()) {
+      releaseAllStickyMods();
+    }
+  };
+
+  const sendMobileText = (txt: string) => {
+    const sid = sessionIdRef.current;
+    if (!sid || !txt) return;
+    if (hasActiveStickyMods()) {
+      // Send real PS/2 scancode so Windows processes Ctrl+C / Ctrl+V / Win+R / Alt+F4 properly!
+      for (const ch of txt) {
+        const mapped = asciiCharToRdpScancode(ch);
+        if (mapped) {
+          rdpSendKey(sid, mapped.scancode, mapped.extended, true);
+          rdpSendKey(sid, mapped.scancode, mapped.extended, false);
+        } else {
+          rdpSendUnicode(sid, ch);
+        }
+      }
+      releaseAllStickyMods();
+    } else {
+      rdpSendUnicode(sid, txt);
+    }
   };
 
   const resetZoom = () => {
@@ -2427,38 +2732,64 @@ export function RdpPane({
                 }
               />
 
-              {/* Mobile Virtual Precision Cursor (Crisp 14px pointer, GPU-aligned) */}
-              {touchModeEnv && touchControlMode === 'trackpad' && status === 'connected' && (
-                <div
-                  className="pointer-events-none absolute left-0 top-0 z-20 will-change-transform"
-                  style={{
-                    transform: fitted
-                      ? `translate3d(${(virtualCursor.x / Math.max(1, desktopSize.width)) * fitted.w}px, ${(virtualCursor.y / Math.max(1, desktopSize.height)) * fitted.h}px, 0)`
-                      : undefined,
-                    left: fitted
-                      ? undefined
-                      : `${(virtualCursor.x / Math.max(1, desktopSize.width)) * 100}%`,
-                    top: fitted
-                      ? undefined
-                      : `${(virtualCursor.y / Math.max(1, desktopSize.height)) * 100}%`,
-                  }}
-                >
-                  <svg
-                    width="14"
-                    height="14"
-                    viewBox="0 0 24 24"
-                    className="-ml-0.5 -mt-0.5 drop-shadow-[0_1px_2px_rgba(0,0,0,0.9)]"
-                  >
-                    <path
-                      d="M4 3L19 12.5L12 14L9 21L4 3Z"
-                      fill="#ffffff"
-                      stroke="#0f172a"
-                      strokeWidth="2"
-                      strokeLinejoin="round"
-                    />
-                  </svg>
-                </div>
-              )}
+              {/* Mobile Virtual Precision Cursor (mirrors remote Windows cursor shape & hotspot!) */}
+              {touchModeEnv &&
+                touchControlMode === 'trackpad' &&
+                status === 'connected' &&
+                remoteCursorImg.kind !== 'hidden' && (() => {
+                  const ratio = fitted ? fitted.w / Math.max(1, desktopSize.width) : 0.7;
+                  const cScale = Math.max(0.55, Math.min(1.25, ratio * 1.15));
+                  const cw = Math.max(14, Math.round((remoteCursorImg.width ?? 32) * cScale));
+                  const ch = Math.max(14, Math.round((remoteCursorImg.height ?? 32) * cScale));
+                  const hx = Math.round((remoteCursorImg.hotX ?? 0) * cScale);
+                  const hy = Math.round((remoteCursorImg.hotY ?? 0) * cScale);
+                  return (
+                    <div
+                      className="pointer-events-none absolute left-0 top-0 z-20 will-change-transform"
+                      style={{
+                        transform: fitted
+                          ? `translate3d(${(virtualCursor.x / Math.max(1, desktopSize.width)) * fitted.w}px, ${(virtualCursor.y / Math.max(1, desktopSize.height)) * fitted.h}px, 0)`
+                          : undefined,
+                        left: fitted
+                          ? undefined
+                          : `${(virtualCursor.x / Math.max(1, desktopSize.width)) * 100}%`,
+                        top: fitted
+                          ? undefined
+                          : `${(virtualCursor.y / Math.max(1, desktopSize.height)) * 100}%`,
+                      }}
+                    >
+                      {remoteCursorImg.kind === 'custom' && remoteCursorImg.url ? (
+                        <img
+                          src={remoteCursorImg.url}
+                          alt=""
+                          draggable={false}
+                          style={{
+                            width: `${cw}px`,
+                            height: `${ch}px`,
+                            transform: `translate3d(${-hx}px, ${-hy}px, 0)`,
+                            imageRendering: 'pixelated',
+                          }}
+                          className="block max-w-none drop-shadow-[0_1px_1.5px_rgba(0,0,0,0.65)]"
+                        />
+                      ) : (
+                        <svg
+                          width="16"
+                          height="16"
+                          viewBox="0 0 24 24"
+                          className="-ml-0.5 -mt-0.5 drop-shadow-[0_1px_2px_rgba(0,0,0,0.9)]"
+                        >
+                          <path
+                            d="M4 3L19 12.5L12 14L9 21L4 3Z"
+                            fill="#ffffff"
+                            stroke="#0f172a"
+                            strokeWidth="2"
+                            strokeLinejoin="round"
+                          />
+                        </svg>
+                      )}
+                    </div>
+                  );
+                })()}
             </div>
           );
         })()}
@@ -2579,7 +2910,7 @@ export function RdpPane({
         </div>
       )}
 
-      {/* Mobile / Tablet Minimalist Floating Control Bar (floats over entire screen, never squeezes viewport) */}
+      {/* Mobile / Tablet Draggable Floating Control Dock + Keyboard Modifier Bar */}
       {touchModeEnv && (
         <>
           {/* Hidden Direct Native Keyboard Proxy */}
@@ -2591,23 +2922,26 @@ export function RdpPane({
             autoCapitalize="off"
             spellCheck={false}
             onFocus={() => setMobileKeyboardFocused(true)}
-            onBlur={() => setMobileKeyboardFocused(false)}
+            onBlur={() => {
+              setMobileKeyboardFocused(false);
+              releaseAllStickyMods();
+            }}
             onCompositionStart={() => {
               imeComposingRef.current = true;
             }}
             onCompositionEnd={(e) => {
               imeComposingRef.current = false;
               const txt = e.currentTarget.value;
-              if (txt && sessionIdRef.current) {
-                rdpSendUnicode(sessionIdRef.current, txt);
+              if (txt) {
+                sendMobileText(txt);
               }
               e.currentTarget.value = '';
             }}
             onInput={(e) => {
               if (imeComposingRef.current) return;
               const txt = e.currentTarget.value;
-              if (txt && sessionIdRef.current) {
-                rdpSendUnicode(sessionIdRef.current, txt);
+              if (txt) {
+                sendMobileText(txt);
                 e.currentTarget.value = '';
               }
             }}
@@ -2625,161 +2959,283 @@ export function RdpPane({
               } else if (e.key === 'Escape') {
                 e.preventDefault();
                 tapScancode(0x01);
+              } else if (e.key === 'Delete') {
+                e.preventDefault();
+                tapScancode(0x53, true);
               }
             }}
             className="fixed -left-[9999px] top-0 h-px w-px opacity-0"
             aria-label="远程桌面键盘输入"
           />
 
-          {mobileDockCollapsed ? (
-            <button
-              type="button"
-              onTouchStart={(e) => {
-                e.stopPropagation();
-                const t = e.touches[0];
-                if (!t) return;
-                const rect = e.currentTarget.getBoundingClientRect();
-                pillDragRef.current = {
-                  startX: t.clientX,
-                  startY: t.clientY,
-                  origX: rect.left,
-                  origY: rect.top,
-                  moved: false,
-                };
-              }}
-              onTouchMove={(e) => {
-                e.stopPropagation();
-                const drag = pillDragRef.current;
-                const t = e.touches[0];
-                if (!drag || !t) return;
-                const dx = t.clientX - drag.startX;
-                const dy = t.clientY - drag.startY;
-                if (Math.hypot(dx, dy) > 8) {
-                  drag.moved = true;
-                }
-                if (drag.moved) {
-                  const maxX = Math.max(8, window.innerWidth - 52);
-                  const maxY = Math.max(8, window.innerHeight - 36);
-                  setPillPos({
-                    x: Math.max(8, Math.min(maxX, Math.round(drag.origX + dx))),
-                    y: Math.max(8, Math.min(maxY, Math.round(drag.origY + dy))),
-                  });
-                }
-              }}
-              onTouchEnd={(e) => {
-                e.stopPropagation();
-                const drag = pillDragRef.current;
-                pillDragRef.current = null;
-                if (drag && !drag.moved) {
-                  setMobileDockCollapsed(false);
-                }
-              }}
-              onClick={() => {
-                if (!pillDragRef.current) setMobileDockCollapsed(false);
-              }}
-              style={
-                pillPos
-                  ? { left: `${pillPos.x}px`, top: `${pillPos.y}px` }
-                  : { left: '50%', top: '6px', transform: 'translateX(-50%)' }
+          {/* Unified Draggable Floating Dock (follows pillPos in BOTH collapsed & expanded states!) */}
+          <div
+            ref={dockRef}
+            onTouchStart={(e) => {
+              e.stopPropagation();
+              const t = e.touches[0];
+              if (!t) return;
+              const rect = e.currentTarget.getBoundingClientRect();
+              pillDragRef.current = {
+                startX: t.clientX,
+                startY: t.clientY,
+                origX: rect.left,
+                origY: rect.top,
+                moved: false,
+              };
+            }}
+            onTouchMove={(e) => {
+              e.stopPropagation();
+              const drag = pillDragRef.current;
+              const t = e.touches[0];
+              if (!drag || !t) return;
+              const dx = t.clientX - drag.startX;
+              const dy = t.clientY - drag.startY;
+              if (Math.hypot(dx, dy) > 8) {
+                drag.moved = true;
               }
-              className="fixed z-50 flex h-7 items-center justify-center rounded-full border border-white/20 bg-black/60 px-3 text-slate-100 shadow-xl backdrop-blur-md touch-none"
-              title="拖动可移动，点击展开工具栏"
-            >
-              <MoreHorizontal className="h-4 w-4" />
-            </button>
-          ) : (
-            <div className="fixed left-1/2 top-2 z-50 flex -translate-x-1/2 items-center gap-1 rounded-full border border-white/15 bg-[#101622]/92 px-2 py-1 text-[11px] text-slate-200 shadow-2xl backdrop-blur-md">
-              {/* 1. 触控板 / 直触切换 */}
-              <button
-                type="button"
-                onClick={() =>
-                  setTouchControlMode((m) => {
-                    const next = m === 'trackpad' ? 'direct' : 'trackpad';
-                    writeRdpTouchMode(next);
-                    return next;
-                  })
-                }
-                className="flex items-center gap-1 rounded-full bg-emerald-500/20 px-2.5 py-1 font-medium text-emerald-300 active:scale-95"
-                title="切换触控板/直触"
-              >
-                {touchControlMode === 'trackpad' ? (
-                  <>
-                    <MousePointer2 className="h-3.5 w-3.5" />
-                    <span>触控</span>
-                  </>
-                ) : (
-                  <>
-                    <Hand className="h-3.5 w-3.5" />
-                    <span>直触</span>
-                  </>
-                )}
-              </button>
-
-              {/* 2. 小眼睛（观看模式） */}
-              <button
-                type="button"
-                onClick={toggleViewOnly}
-                className={`rounded-full p-1.5 transition ${
-                  viewOnly ? 'bg-amber-500/25 text-amber-300' : 'text-slate-300 active:bg-white/10'
-                }`}
-                title={viewOnly ? '退出观看模式' : '观看模式'}
-              >
-                <Eye className="h-4 w-4" />
-              </button>
-
-              {/* 3. 键盘 */}
-              <button
-                type="button"
-                onClick={toggleMobileKeyboard}
-                className={`rounded-full p-1.5 transition ${
-                  mobileKeyboardFocused ? 'bg-sky-500/25 text-sky-300' : 'text-slate-300 active:bg-white/10'
-                }`}
-                title="键盘"
-              >
-                <Keyboard className="h-4 w-4" />
-              </button>
-
-              {/* 4. 上传文件（直接传到 PC 当前资源位置） */}
-              <button
-                type="button"
-                onClick={() => fileInputRef.current?.click()}
-                className="rounded-full p-1.5 text-emerald-400 active:bg-white/10"
-                title="上传文件"
-              >
-                <Upload className="h-4 w-4" />
-              </button>
-
-              {/* 5. 下载文件（选择手机保存目录并下载远程选中文件/文件夹） */}
-              <button
-                type="button"
-                onClick={() => void handleMobileDownload()}
-                className="rounded-full p-1.5 text-sky-400 active:bg-white/10"
-                title="下载远程选中文件"
-              >
-                <Download className="h-4 w-4" />
-              </button>
-
-              {/* 断开退出全屏 */}
-              {onCloseTab && (
+              if (drag.moved) {
+                const dw = dockRef.current?.offsetWidth ?? (mobileDockCollapsed ? 96 : 300);
+                const dh = dockRef.current?.offsetHeight ?? 44;
+                const maxX = Math.max(8, window.innerWidth - dw - 8);
+                const maxY = Math.max(8, window.innerHeight - dh - 8);
+                setPillPos({
+                  x: Math.max(8, Math.min(maxX, Math.round(drag.origX + dx))),
+                  y: Math.max(8, Math.min(maxY, Math.round(drag.origY + dy))),
+                });
+              }
+            }}
+            onTouchEnd={(e) => {
+              e.stopPropagation();
+              const drag = pillDragRef.current;
+              pillDragRef.current = null;
+              if (drag?.moved) {
+                e.preventDefault();
+                lastDockToggleAtRef.current = Date.now();
+              }
+            }}
+            style={{ left: `${pillPos.x}px`, top: `${pillPos.y}px` }}
+            className="fixed z-50 flex h-11 items-center gap-1 rounded-full border border-white/20 bg-[#101622]/90 px-2 text-xs text-slate-100 shadow-2xl backdrop-blur-xl touch-none select-none"
+          >
+            {mobileDockCollapsed ? (
+              <>
+                {/* Collapsed: Expand button + Keyboard button (easy to tap, draggable anywhere) */}
                 <button
                   type="button"
-                  onClick={onCloseTab}
-                  className="rounded-full p-1.5 text-rose-400 active:bg-rose-500/20"
-                  title="断开连接"
+                  onClick={(e) => {
+                    e.stopPropagation();
+                    if (Date.now() - lastDockToggleAtRef.current < 260) return;
+                    lastDockToggleAtRef.current = Date.now();
+                    setMobileDockCollapsed(false);
+                  }}
+                  className="flex h-9 w-9 items-center justify-center rounded-full text-slate-100 active:bg-white/15"
+                  title="展开工具栏（拖动可移动）"
                 >
-                  <X className="h-4 w-4" />
+                  <MoreHorizontal className="h-5 w-5" />
                 </button>
-              )}
+                <div className="h-4 w-px bg-white/15" />
+                <button
+                  type="button"
+                  onPointerDown={(e) => e.preventDefault()}
+                  onClick={(e) => {
+                    e.stopPropagation();
+                    if (Date.now() - lastDockToggleAtRef.current < 260) return;
+                    toggleMobileKeyboard();
+                  }}
+                  className={`flex h-9 w-9 items-center justify-center rounded-full transition ${
+                    mobileKeyboardFocused || androidImeHeight > 0
+                      ? 'bg-sky-500/25 text-sky-300'
+                      : 'text-slate-100 active:bg-white/15'
+                  }`}
+                  title="键盘"
+                >
+                  <Keyboard className="h-5 w-5" />
+                </button>
+              </>
+            ) : (
+              <>
+                {/* 1. 触控板 / 直触切换 */}
+                <button
+                  type="button"
+                  onClick={(e) => {
+                    e.stopPropagation();
+                    if (Date.now() - lastDockToggleAtRef.current < 260) return;
+                    setTouchControlMode((m) => {
+                      const next = m === 'trackpad' ? 'direct' : 'trackpad';
+                      writeRdpTouchMode(next);
+                      return next;
+                    });
+                  }}
+                  className="flex h-9 items-center gap-1 rounded-full bg-emerald-500/20 px-3 text-xs font-medium text-emerald-300 active:scale-95"
+                  title="切换触控板/直触"
+                >
+                  {touchControlMode === 'trackpad' ? (
+                    <>
+                      <MousePointer2 className="h-4 w-4" />
+                      <span>触控</span>
+                    </>
+                  ) : (
+                    <>
+                      <Hand className="h-4 w-4" />
+                      <span>直触</span>
+                    </>
+                  )}
+                </button>
 
-              {/* 收起为可拖动三个点 */}
-              <button
-                type="button"
-                onClick={() => setMobileDockCollapsed(true)}
-                className="rounded-full p-1.5 text-slate-400 active:bg-white/10"
-                title="收起"
-              >
-                <ChevronUp className="h-4 w-4" />
-              </button>
+                {/* 2. 小眼睛（观看模式） */}
+                <button
+                  type="button"
+                  onClick={(e) => {
+                    e.stopPropagation();
+                    if (Date.now() - lastDockToggleAtRef.current < 260) return;
+                    toggleViewOnly();
+                  }}
+                  className={`flex h-9 w-9 items-center justify-center rounded-full transition ${
+                    viewOnly ? 'bg-amber-500/25 text-amber-300' : 'text-slate-200 active:bg-white/15'
+                  }`}
+                  title={viewOnly ? '退出观看模式' : '观看模式'}
+                >
+                  <Eye className="h-4.5 w-4.5" />
+                </button>
+
+                {/* 3. 键盘 */}
+                <button
+                  type="button"
+                  onPointerDown={(e) => e.preventDefault()}
+                  onClick={(e) => {
+                    e.stopPropagation();
+                    if (Date.now() - lastDockToggleAtRef.current < 260) return;
+                    toggleMobileKeyboard();
+                  }}
+                  className={`flex h-9 w-9 items-center justify-center rounded-full transition ${
+                    mobileKeyboardFocused || androidImeHeight > 0
+                      ? 'bg-sky-500/25 text-sky-300'
+                      : 'text-slate-200 active:bg-white/15'
+                  }`}
+                  title="键盘"
+                >
+                  <Keyboard className="h-4.5 w-4.5" />
+                </button>
+
+                {/* 4. 上传文件 */}
+                <button
+                  type="button"
+                  onClick={(e) => {
+                    e.stopPropagation();
+                    if (Date.now() - lastDockToggleAtRef.current < 260) return;
+                    fileInputRef.current?.click();
+                  }}
+                  className="flex h-9 w-9 items-center justify-center rounded-full text-emerald-400 active:bg-white/15"
+                  title="上传文件"
+                >
+                  <Upload className="h-4.5 w-4.5" />
+                </button>
+
+                {/* 5. 下载文件 */}
+                <button
+                  type="button"
+                  onClick={(e) => {
+                    e.stopPropagation();
+                    if (Date.now() - lastDockToggleAtRef.current < 260) return;
+                    void handleMobileDownload();
+                  }}
+                  className="flex h-9 w-9 items-center justify-center rounded-full text-sky-400 active:bg-white/15"
+                  title="下载远程选中文件"
+                >
+                  <Download className="h-4.5 w-4.5" />
+                </button>
+
+                {/* 6. 断开退出 */}
+                {onCloseTab && (
+                  <button
+                    type="button"
+                    onClick={(e) => {
+                      e.stopPropagation();
+                      if (Date.now() - lastDockToggleAtRef.current < 260) return;
+                      onCloseTab();
+                    }}
+                    className="flex h-9 w-9 items-center justify-center rounded-full text-rose-400 active:bg-rose-500/20"
+                    title="断开连接"
+                  >
+                    <X className="h-4.5 w-4.5" />
+                  </button>
+                )}
+
+                {/* 7. 收起 */}
+                <button
+                  type="button"
+                  onClick={(e) => {
+                    e.stopPropagation();
+                    if (Date.now() - lastDockToggleAtRef.current < 260) return;
+                    lastDockToggleAtRef.current = Date.now();
+                    setMobileDockCollapsed(true);
+                  }}
+                  className="flex h-9 w-9 items-center justify-center rounded-full text-slate-300 active:bg-white/15"
+                  title="收起"
+                >
+                  <ChevronUp className="h-5 w-5" />
+                </button>
+              </>
+            )}
+          </div>
+
+          {/* Floating Windows Function & Modifier Keybar Directly Above Android Virtual Keyboard */}
+          {(mobileKeyboardFocused || androidImeHeight > 0) && status === 'connected' && (
+            <div
+              onTouchStart={(e) => e.stopPropagation()}
+              onTouchMove={(e) => e.stopPropagation()}
+              onTouchEnd={(e) => e.stopPropagation()}
+              style={{ bottom: `${androidImeHeight}px` }}
+              className="fixed inset-x-0 z-50 flex items-center justify-center border-t border-white/15 bg-[#0b111d]/95 px-2 py-1.5 shadow-[0_-8px_24px_rgba(0,0,0,0.55)] backdrop-blur-xl"
+            >
+              <div className="flex max-w-full items-center gap-1.5 overflow-x-auto no-scrollbar">
+                {(
+                  [
+                    { id: 'win', label: 'Win', sticky: true },
+                    { id: 'shift', label: 'Shift', sticky: true },
+                    { id: 'ctrl', label: 'Ctrl', sticky: true },
+                    { id: 'alt', label: 'Alt', sticky: true },
+                    { id: 'altgr', label: 'AltGr', sticky: true },
+                    { id: 'del', label: 'Del', sticky: false, sc: 0x53, ext: true },
+                    { id: 'esc', label: 'Esc', sticky: false, sc: 0x01, ext: false },
+                    { id: 'tab', label: 'Tab', sticky: false, sc: 0x0f, ext: false },
+                  ] as const
+                ).map((item) => {
+                  const isActive = item.sticky ? stickyMods[item.id] : false;
+                  return (
+                    <button
+                      key={item.id}
+                      type="button"
+                      onPointerDown={(e) => {
+                        // Prevent stealing focus from hidden IME input so soft keyboard stays open!
+                        e.preventDefault();
+                        e.stopPropagation();
+                        if (item.sticky) {
+                          toggleStickyMod(item.id);
+                        } else {
+                          tapScancode(item.sc, item.ext);
+                        }
+                      }}
+                      className={`relative flex h-9 min-w-[46px] shrink-0 flex-col items-center justify-center rounded-lg border px-2.5 text-[12px] font-medium transition active:scale-95 ${
+                        isActive
+                          ? 'border-emerald-400/70 bg-emerald-500/20 text-emerald-200 shadow-[0_0_12px_rgba(52,211,153,0.22)]'
+                          : 'border-white/12 bg-white/[0.06] text-slate-200 active:bg-white/15'
+                      }`}
+                    >
+                      <span className="leading-none">{item.label}</span>
+                      {item.sticky && (
+                        <span
+                          className={`mt-1 h-1.5 w-1.5 rounded-full transition-all ${
+                            isActive
+                              ? 'bg-emerald-400 shadow-[0_0_6px_#34d399]'
+                              : 'bg-white/15'
+                          }`}
+                        />
+                      )}
+                    </button>
+                  );
+                })}
+              </div>
             </div>
           )}
         </>
