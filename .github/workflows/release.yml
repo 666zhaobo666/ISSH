@@ -278,7 +278,7 @@ jobs:
           # 3. Enable REQUEST_INSTALL_PACKAGES + Network/Wi-Fi state + Foreground Service (SSH background keep-alive) + FileProvider cache-path
           MANIFEST="src-tauri/gen/android/app/src/main/AndroidManifest.xml"
           if [ -f "$MANIFEST" ] && ! grep -q "REQUEST_INSTALL_PACKAGES" "$MANIFEST"; then
-            sed -i 's|<application|<uses-permission android:name="android.permission.ACCESS_NETWORK_STATE" />\n    <uses-permission android:name="android.permission.ACCESS_WIFI_STATE" />\n    <uses-permission android:name="android.permission.CHANGE_NETWORK_STATE" />\n    <uses-permission android:name="android.permission.NEARBY_WIFI_DEVICES" android:usesPermissionFlags="neverForLocation" />\n    <uses-permission android:name="android.permission.REQUEST_INSTALL_PACKAGES" />\n    <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />\n    <uses-permission android:name="android.permission.FOREGROUND_SERVICE_DATA_SYNC" />\n    <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />\n    <application|' "$MANIFEST"
+            sed -i 's|<application|<uses-permission android:name="android.permission.ACCESS_NETWORK_STATE" />\n    <uses-permission android:name="android.permission.ACCESS_WIFI_STATE" />\n    <uses-permission android:name="android.permission.CHANGE_NETWORK_STATE" />\n    <uses-permission android:name="android.permission.ACCESS_LOCAL_NETWORK" />\n    <uses-permission android:name="android.permission.USE_LOOPBACK_INTERFACE" />\n    <uses-permission android:name="android.permission.NEARBY_WIFI_DEVICES" android:usesPermissionFlags="neverForLocation" />\n    <uses-permission android:name="android.permission.REQUEST_INSTALL_PACKAGES" />\n    <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />\n    <uses-permission android:name="android.permission.FOREGROUND_SERVICE_DATA_SYNC" />\n    <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />\n    <application|' "$MANIFEST"
           fi
           if [ -f "$MANIFEST" ] && ! grep -q "SshKeepAliveService" "$MANIFEST"; then
             sed -i 's|</application>|    <service android:name=".SshKeepAliveService" android:exported="false" android:foregroundServiceType="dataSync" />\n    </application>|' "$MANIFEST"
@@ -388,6 +388,7 @@ jobs:
           import android.app.NotificationChannel
           import android.app.NotificationManager
           import android.content.Intent
+          import android.content.pm.PackageManager
           import android.graphics.Color
           import android.net.ConnectivityManager
           import android.net.Network
@@ -404,6 +405,7 @@ jobs:
           import android.widget.Toast
           import androidx.activity.OnBackPressedCallback
           import androidx.activity.result.contract.ActivityResultContracts
+          import androidx.core.app.ActivityCompat
           import androidx.core.content.ContextCompat
           import androidx.core.content.FileProvider
           import androidx.core.view.ViewCompat
@@ -616,6 +618,7 @@ jobs:
               }
 
               registerLanNetworkMonitor()
+              requestLocalNetworkPermissionsIfNeeded()
 
               onBackPressedDispatcher.addCallback(this, object : OnBackPressedCallback(true) {
                 override fun handleOnBackPressed() {
@@ -636,6 +639,51 @@ jobs:
                   }
                 }
               })
+            }
+
+            private fun isPermissionKnownBySystem(perm: String): Boolean {
+              return try {
+                packageManager.getPermissionInfo(perm, 0)
+                true
+              } catch (_: Exception) {
+                false
+              }
+            }
+
+            private fun requestLocalNetworkPermissionsIfNeeded() {
+              try {
+                val toRequest = mutableListOf<String>()
+                val localNetPerm = "android.permission.ACCESS_LOCAL_NETWORK"
+                if (isPermissionKnownBySystem(localNetPerm) &&
+                  ContextCompat.checkSelfPermission(this, localNetPerm) != PackageManager.PERMISSION_GRANTED
+                ) {
+                  toRequest.add(localNetPerm)
+                }
+                if (Build.VERSION.SDK_INT >= 33) {
+                  val nearbyPerm = "android.permission.NEARBY_WIFI_DEVICES"
+                  if (isPermissionKnownBySystem(nearbyPerm) &&
+                    ContextCompat.checkSelfPermission(this, nearbyPerm) != PackageManager.PERMISSION_GRANTED
+                  ) {
+                    toRequest.add(nearbyPerm)
+                  }
+                }
+                if (toRequest.isNotEmpty()) {
+                  ActivityCompat.requestPermissions(this, toRequest.toTypedArray(), 2003)
+                }
+              } catch (_: Exception) {
+                // Safe fallback on older Android versions
+              }
+            }
+
+            override fun onRequestPermissionsResult(
+              requestCode: Int,
+              permissions: Array<out String>,
+              grantResults: IntArray
+            ) {
+              super.onRequestPermissionsResult(requestCode, permissions, grantResults)
+              if (requestCode == 2003) {
+                pushLanNetHandlesToWebView()
+              }
             }
 
             override fun onWebViewCreate(webView: WebView) {
