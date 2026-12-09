@@ -38,12 +38,65 @@ jobs:
           npm install --no-audit --no-fund
           npm run build:core
 
+      - name: Cache FreeRDP 3 (Windows x64)
+        id: cache-freerdp-win
+        uses: actions/cache@v4
+        with:
+          path: C:\freerdp3-win64
+          key: freerdp3-win64-3.10.3-v1
+
+      - name: Build FreeRDP 3 (Windows x64 + UDP + OpenH264)
+        if: steps.cache-freerdp-win.outputs.cache-hit != 'true'
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $vcpkg = $env:VCPKG_INSTALLATION_ROOT
+          & "$vcpkg\vcpkg.exe" install openssl:x64-windows zlib:x64-windows openh264:x64-windows
+          git clone --depth 1 --branch 3.10.3 https://github.com/FreeRDP/FreeRDP.git C:\freerdp-src
+          cmake -S C:\freerdp-src -B C:\freerdp-build -G "Visual Studio 17 2022" -A x64 `
+            -DCMAKE_TOOLCHAIN_FILE="$vcpkg\scripts\buildsystems\vcpkg.cmake" `
+            -DCMAKE_INSTALL_PREFIX="C:/freerdp3-win64" `
+            -DBUILD_SHARED_LIBS=ON `
+            -DWITH_CLIENT=ON `
+            -DWITH_CLIENT_COMMON=ON `
+            -DWITH_CLIENT_CHANNELS=ON `
+            -DWITH_SERVER=OFF `
+            -DWITH_SAMPLE=OFF `
+            -DWITH_OPENH264=ON `
+            -DWITH_FFMPEG=OFF `
+            -DWITH_SWSCALE=OFF `
+            -DWITH_CAIRO=OFF `
+            -DWITH_CUPS=OFF `
+            -DWITH_PCSC=OFF `
+            -DWITH_PKCS11=OFF `
+            -DWITH_GSSAPI=OFF `
+            -DWITH_URBDRC=OFF `
+            -DWITH_SDL=OFF `
+            -DWITH_CLIENT_SDL=OFF `
+            -DWITH_CLIENT_WINDOWS=OFF `
+            -DWITH_MANPAGES=OFF `
+            -DWITH_WINPR_TOOLS=OFF `
+            -DWITH_BINARY_VERSIONING=OFF `
+            -DWITH_VERBOSE_WINPR_ASSERT=OFF
+          cmake --build C:\freerdp-build --config Release --parallel
+          cmake --install C:\freerdp-build --config Release
+          Copy-Item "$vcpkg\installed\x64-windows\bin\*.dll" "C:\freerdp3-win64\bin\" -Force
+
+      - name: Stage FreeRDP 3 runtime DLLs for Windows installer
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          New-Item -ItemType Directory -Force -Path "apps\desktop\src-tauri\freerdp-bin" | Out-Null
+          Copy-Item "C:\freerdp3-win64\bin\*.dll" "apps\desktop\src-tauri\freerdp-bin\" -Force
+          node -e "const fs=require('fs'),p='apps/desktop/src-tauri/tauri.conf.json',c=JSON.parse(fs.readFileSync(p,'utf8'));c.bundle=c.bundle||{};c.bundle.resources={'freerdp-bin/*.dll':'./'};fs.writeFileSync(p,JSON.stringify(c,null,2));"
+
       - name: Build & sign Tauri Windows installer + latest.json
         uses: tauri-apps/tauri-action@v0
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
           TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
+          FREERDP_ROOT: C:\freerdp3-win64
         with:
           projectPath: apps/desktop
           tagName: ${{ github.ref_name }}
@@ -86,6 +139,74 @@ jobs:
         run: |
           npm install --no-audit --no-fund
           npm run build:core
+
+      - name: Cache FreeRDP 3 (Android arm64-v8a)
+        id: cache-freerdp-android
+        uses: actions/cache@v4
+        with:
+          path: /tmp/freerdp3-android-arm64
+          key: freerdp3-android-arm64-3.10.3-v1
+
+      - name: Build FreeRDP 3 (Android arm64-v8a + OpenSSL + UDP)
+        if: steps.cache-freerdp-android.outputs.cache-hit != 'true'
+        shell: bash
+        run: |
+          set -euo pipefail
+          sudo apt-get update -qq && sudo apt-get install -y -qq cmake ninja-build nasm perl
+          export ANDROID_HOME="${ANDROID_HOME:-/usr/local/lib/android/sdk}"
+          NDK_DIR="$(ls -d "$ANDROID_HOME"/ndk/* 2>/dev/null | sort -V | tail -n 1 || true)"
+          if [ -z "$NDK_DIR" ]; then
+            yes | "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" "ndk;26.3.11579264"
+            NDK_DIR="$ANDROID_HOME/ndk/26.3.11579264"
+          fi
+          export ANDROID_NDK_ROOT="$NDK_DIR"
+          export PATH="$NDK_DIR/toolchains/llvm/prebuilt/linux-x86_64/bin:$PATH"
+          PREFIX="/tmp/freerdp3-android-arm64"
+          mkdir -p "$PREFIX"
+
+          # 1. Build OpenSSL 3.3.2 for Android arm64-v8a
+          curl -fsSL https://github.com/openssl/openssl/releases/download/openssl-3.3.2/openssl-3.3.2.tar.gz -o /tmp/openssl.tar.gz
+          tar -xf /tmp/openssl.tar.gz -C /tmp
+          pushd /tmp/openssl-3.3.2
+          ./Configure android-arm64 -D__ANDROID_API__=24 shared no-tests --prefix="$PREFIX" --libdir=lib
+          make -j"$(nproc)" build_libs
+          make install_dev
+          popd
+
+          # 2. Build FreeRDP 3.10.3 for Android arm64-v8a
+          git clone --depth 1 --branch 3.10.3 https://github.com/FreeRDP/FreeRDP.git /tmp/freerdp-android-src
+          cmake -S /tmp/freerdp-android-src -B /tmp/freerdp-android-build -G Ninja \
+            -DCMAKE_TOOLCHAIN_FILE="$NDK_DIR/build/cmake/android.toolchain.cmake" \
+            -DANDROID_ABI=arm64-v8a \
+            -DANDROID_PLATFORM=android-24 \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DCMAKE_INSTALL_PREFIX="$PREFIX" \
+            -DCMAKE_PREFIX_PATH="$PREFIX" \
+            -DOPENSSL_ROOT_DIR="$PREFIX" \
+            -DBUILD_SHARED_LIBS=ON \
+            -DWITH_CLIENT=ON \
+            -DWITH_CLIENT_COMMON=ON \
+            -DWITH_CLIENT_CHANNELS=ON \
+            -DWITH_CLIENT_ANDROID=OFF \
+            -DWITH_SERVER=OFF \
+            -DWITH_SAMPLE=OFF \
+            -DWITH_FFMPEG=OFF \
+            -DWITH_SWSCALE=OFF \
+            -DWITH_CAIRO=OFF \
+            -DWITH_CUPS=OFF \
+            -DWITH_PCSC=OFF \
+            -DWITH_PKCS11=OFF \
+            -DWITH_GSSAPI=OFF \
+            -DWITH_URBDRC=OFF \
+            -DWITH_SDL=OFF \
+            -DWITH_CLIENT_SDL=OFF \
+            -DWITH_MANPAGES=OFF \
+            -DWITH_WINPR_TOOLS=OFF \
+            -DWITH_BINARY_VERSIONING=OFF \
+            -DWITH_VERBOSE_WINPR_ASSERT=OFF \
+            -DWITH_OPENSLES=ON
+          cmake --build /tmp/freerdp-android-build --parallel
+          cmake --install /tmp/freerdp-android-build
 
       - name: Initialize & build Android APK (Tauri 2.0 Mobile)
         working-directory: apps/desktop
@@ -469,6 +590,36 @@ jobs:
               }
 
               @JavascriptInterface
+              fun bindLanNetwork(enabled: Boolean) {
+                activity.runOnUiThread {
+                  try {
+                    val cm = activity.getSystemService(ConnectivityManager::class.java) ?: return@runOnUiThread
+                    if (!enabled) {
+                      cm.bindProcessToNetwork(null)
+                      return@runOnUiThread
+                    }
+                    var chosen: Network? = null
+                    @Suppress("DEPRECATION")
+                    for (net in cm.allNetworks) {
+                      val caps = cm.getNetworkCapabilities(net) ?: continue
+                      if (caps.hasTransport(NetworkCapabilities.TRANSPORT_ETHERNET)) {
+                        chosen = net
+                        break
+                      }
+                      if (caps.hasTransport(NetworkCapabilities.TRANSPORT_WIFI) && chosen == null) {
+                        chosen = net
+                      }
+                    }
+                    if (chosen != null) {
+                      cm.bindProcessToNetwork(chosen)
+                    }
+                  } catch (_: Exception) {
+                    // ignore
+                  }
+                }
+              }
+
+              @JavascriptInterface
               fun pickDownloadDir() {
                 activity.runOnUiThread {
                   try {
@@ -650,6 +801,9 @@ jobs:
             echo "Patched $MAIN_ACT with native WindowInsets + ISSHAndroidUpdater bridge"
           fi
 
+          mkdir -p src-tauri/gen/android/app/src/main/jniLibs/arm64-v8a
+          cp -f /tmp/freerdp3-android-arm64/lib/*.so src-tauri/gen/android/app/src/main/jniLibs/arm64-v8a/ || true
+          export FREERDP_ROOT="/tmp/freerdp3-android-arm64"
           npx tauri android build --apk --target aarch64
 
       - name: Sign & Upload Android APK to GitHub Release

@@ -6,6 +6,10 @@ mod metrics;
 #[cfg(target_os = "windows")]
 mod mf_h264;
 mod protocols;
+#[cfg(not(issh_freerdp))]
+mod rdp;
+#[cfg(issh_freerdp)]
+#[path = "freerdp_backend.rs"]
 mod rdp;
 mod sftp;
 mod ssh;

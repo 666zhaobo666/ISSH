@@ -473,30 +473,40 @@ export function RdpPane({
     };
   }, [standalone, touchModeEnv]);
 
-  // Mobile True Immersive Fullscreen (hides Android status bar, nav bar, and cutout padding)
+  // Mobile True Immersive Fullscreen + Android LAN network binding for FreeRDP TCP+UDP 3389
   useEffect(() => {
     if (!touchModeEnv) return;
     const bridge = (window as unknown as {
-      ISSHAndroidSystemUI?: { setFullscreen?: (enabled: boolean) => void };
+      ISSHAndroidSystemUI?: {
+        setFullscreen?: (enabled: boolean) => void;
+        bindLanNetwork?: (enabled: boolean) => void;
+      };
     }).ISSHAndroidSystemUI;
+    const isLanHost =
+      /^(10\.|192\.168\.|172\.(1[6-9]|2\d|3[01])\.|169\.254\.)/.test(host.host.trim());
     if (active) {
       bridge?.setFullscreen?.(true);
+      if (isLanHost) {
+        bridge?.bindLanNetwork?.(true);
+      }
       if (!document.fullscreenElement) {
         void document.documentElement.requestFullscreen?.().catch(() => {});
       }
     } else {
       bridge?.setFullscreen?.(false);
+      bridge?.bindLanNetwork?.(false);
       if (document.fullscreenElement) {
         void document.exitFullscreen?.().catch(() => {});
       }
     }
     return () => {
       bridge?.setFullscreen?.(false);
+      bridge?.bindLanNetwork?.(false);
       if (document.fullscreenElement) {
         void document.exitFullscreen?.().catch(() => {});
       }
     };
-  }, [touchModeEnv, active]);
+  }, [touchModeEnv, active, host.host]);
 
   const toggleShowFpsOverlay = () => {
     writeRdpShowFpsOverlay(!showFpsOverlay);

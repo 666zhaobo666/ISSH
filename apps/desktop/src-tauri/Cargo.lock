@@ -3095,6 +3095,7 @@ version = "0.1.61"
 dependencies = [
  "arboard",
  "base64 0.22.1",
+ "cc",
  "ironrdp-cliprdr",
  "ironrdp-connector",
  "ironrdp-displaycontrol",

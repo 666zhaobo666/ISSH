@@ -1,0 +1,1669 @@
+//! FreeRDP 3 native backend (UDP 3389 multitransport, EGFX H.264/AVC444, DISP hot resize,
+//! RDPSND audio, and full bidirectional CLIPRDR text + file/folder copy & paste).
+
+#![allow(dead_code)]
+
+use base64::Engine as _;
+use serde::{Deserialize, Serialize};
+use std::collections::HashMap;
+use std::ffi::{c_char, c_int, c_void, CStr, CString};
+use std::fs::{File, OpenOptions};
+use std::io::{Read, Seek, SeekFrom, Write};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::sync::{Arc, Mutex as StdMutex};
+use std::time::{Duration, Instant};
+use tauri::ipc::{Channel, InvokeResponseBody};
+use tauri::{AppHandle, Emitter, State};
+use tokio::sync::{oneshot, Mutex, RwLock};
+use uuid::Uuid;
+
+// ============================================================================
+// C FFI Declarations (matches issh_freerdp_bridge.h)
+// ============================================================================
+
+#[repr(C)]
+struct IsshFrdpSession {
+    _private: [u8; 0],
+}
+
+#[repr(C)]
+struct IsshFrdpConnectConfig {
+    host: *const c_char,
+    port: u16,
+    username: *const c_char,
+    password: *const c_char,
+    domain: *const c_char,
+    width: u32,
+    height: u32,
+    scale_factor: u32,
+    color_depth: u32,
+    audio_mode: u32,
+    clipboard: c_int,
+    enable_h264: c_int,
+    enable_udp: c_int,
+    tls_only: c_int,
+    standard_security: c_int,
+    wallpaper: c_int,
+    font_smoothing: c_int,
+    composition: c_int,
+    full_window_drag: c_int,
+    menu_animations: c_int,
+    theming: c_int,
+    cursor_shadow: c_int,
+    test_only: c_int,
+}
+
+#[repr(C)]
+struct IsshFrdpCallbacks {
+    user_data: *mut c_void,
+    on_connected: Option<extern "C" fn(*mut c_void, u32, u32)>,
+    on_frame: Option<extern "C" fn(*mut c_void, u32, u32, u32, u32, u32, u32, *const u8, u32)>,
+    on_resize: Option<extern "C" fn(*mut c_void, u32, u32)>,
+    on_verify_cert: Option<
+        extern "C" fn(
+            *mut c_void,
+            *const c_char,
+            u16,
+            *const c_char,
+            *const c_char,
+            *const c_char,
+            *const c_char,
+        ) -> c_int,
+    >,
+    on_disconnected: Option<extern "C" fn(*mut c_void, c_int, *const c_char)>,
+    on_clip_remote_formats: Option<extern "C" fn(*mut c_void, c_int, u32, c_int, u32)>,
+    on_clip_format_data_response: Option<extern "C" fn(*mut c_void, c_int, *const u8, u32)>,
+    on_clip_format_data_request: Option<extern "C" fn(*mut c_void, u32)>,
+    on_clip_file_contents_request: Option<extern "C" fn(*mut c_void, u32, u32, u32, u64, u32)>,
+    on_clip_file_contents_response: Option<extern "C" fn(*mut c_void, u32, c_int, *const u8, u32)>,
+}
+
+extern "C" {
+    fn issh_frdp_connect(
+        cfg: *const IsshFrdpConnectConfig,
+        cbs: *const IsshFrdpCallbacks,
+        err_buf: *mut c_char,
+        err_buf_len: usize,
+    ) -> *mut IsshFrdpSession;
+    fn issh_frdp_run_loop(s: *mut IsshFrdpSession);
+    fn issh_frdp_disconnect(s: *mut IsshFrdpSession);
+    fn issh_frdp_destroy(s: *mut IsshFrdpSession);
+
+    fn issh_frdp_send_mouse(s: *mut IsshFrdpSession, flags: u16, x: u16, y: u16);
+    fn issh_frdp_send_key(s: *mut IsshFrdpSession, scancode: u16, extended: c_int, down: c_int);
+    fn issh_frdp_send_unicode(s: *mut IsshFrdpSession, codepoint: u16, down: c_int);
+    fn issh_frdp_resize(s: *mut IsshFrdpSession, width: u32, height: u32, scale_factor: u32) -> c_int;
+
+    fn issh_frdp_clip_announce_text(s: *mut IsshFrdpSession) -> c_int;
+    fn issh_frdp_clip_announce_files(s: *mut IsshFrdpSession) -> c_int;
+    fn issh_frdp_clip_request_format_data(s: *mut IsshFrdpSession, format_id: u32) -> c_int;
+    fn issh_frdp_clip_send_format_data_response(
+        s: *mut IsshFrdpSession,
+        ok: c_int,
+        data: *const u8,
+        len: u32,
+    ) -> c_int;
+    fn issh_frdp_clip_request_file_contents(
+        s: *mut IsshFrdpSession,
+        stream_id: u32,
+        list_index: u32,
+        flags: u32,
+        offset: u64,
+        requested_len: u32,
+    ) -> c_int;
+    fn issh_frdp_clip_send_file_contents_response(
+        s: *mut IsshFrdpSession,
+        stream_id: u32,
+        ok: c_int,
+        data: *const u8,
+        len: u32,
+    ) -> c_int;
+}
+
+// FreeRDP mouse flags
+const PTR_FLAGS_MOVE: u16 = 0x0800;
+const PTR_FLAGS_DOWN: u16 = 0x8000;
+const PTR_FLAGS_BUTTON1: u16 = 0x1000;
+const PTR_FLAGS_BUTTON2: u16 = 0x2000;
+const PTR_FLAGS_BUTTON3: u16 = 0x4000;
+const PTR_FLAGS_WHEEL: u16 = 0x0200;
+const PTR_FLAGS_WHEEL_NEGATIVE: u16 = 0x0100;
+
+const CF_UNICODETEXT: u32 = 13;
+const FILECONTENTS_SIZE: u32 = 0x00000001;
+const FILECONTENTS_RANGE: u32 = 0x00000002;
+const FD_ATTRIBUTES: u32 = 0x00000004;
+const FD_FILESIZE: u32 = 0x00000040;
+const FILE_ATTRIBUTE_DIRECTORY: u32 = 0x00000010;
+const FILE_ATTRIBUTE_NORMAL: u32 = 0x00000080;
+const DOWNLOAD_CHUNK_SIZE: u32 = 256 * 1024;
+
+// ============================================================================
+// IPC Payloads (100% compatible with existing frontend rdpClient.ts)
+// ============================================================================
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RdpConnectParams {
+    pub host: String,
+    pub port: u16,
+    pub username: String,
+    pub password: String,
+    pub domain: Option<String>,
+    pub width: u16,
+    pub height: u16,
+    pub scale_factor: Option<u32>,
+    pub audio_playback: Option<String>,
+    pub clipboard: Option<bool>,
+    pub download_dir: Option<String>,
+    pub active: Option<bool>,
+    pub target_fps: Option<u16>,
+    pub color_depth: Option<u16>,
+    pub wallpaper: Option<bool>,
+    pub font_smoothing: Option<bool>,
+    pub composition: Option<bool>,
+    pub full_window_drag: Option<bool>,
+    pub menu_animations: Option<bool>,
+    pub theming: Option<bool>,
+    pub cursor_shadow: Option<bool>,
+    pub enable_h264: Option<bool>,
+    pub tls_only: Option<bool>,
+    pub standard_security: Option<bool>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RdpConnectResult {
+    pub session_id: String,
+    pub width: u16,
+    pub height: u16,
+    pub frame_ws_port: Option<u16>,
+    pub frame_ws_token: Option<String>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RdpUploadFileItem {
+    pub name: String,
+    pub path: Option<String>,
+    pub data_b64: Option<String>,
+    pub size: Option<u64>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct RdpStatusPayload {
+    session_id: String,
+    status: String,
+    error: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct RdpResizePayload {
+    session_id: String,
+    width: u16,
+    height: u16,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct RdpClipboardPayload {
+    session_id: String,
+    text: String,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct RdpFileProgressPayload {
+    session_id: String,
+    file_name: String,
+    transferred: u64,
+    total: u64,
+    done: bool,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct RdpDownloadDonePayload {
+    session_id: String,
+    files: Vec<String>,
+    download_dir: String,
+    triggered_by_button: bool,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct RdpCertVerifyPayload {
+    request_id: String,
+    host: String,
+    port: u16,
+    subject: String,
+    issuer: String,
+    fingerprint: String,
+}
+
+// ============================================================================
+// Session & Clipboard State
+// ============================================================================
+
+#[derive(Clone)]
+enum UploadSource {
+    Disk(PathBuf),
+    Memory(Vec<u8>),
+    Directory,
+}
+
+#[derive(Clone)]
+struct UploadEntry {
+    relative_name: String,
+    size: u64,
+    source: UploadSource,
+}
+
+#[derive(Clone)]
+struct RemoteDownloadItem {
+    list_index: u32,
+    rel_path: String,
+    is_dir: bool,
+    size: u64,
+}
+
+struct ActiveDownload {
+    items: Vec<RemoteDownloadItem>,
+    current_idx: usize,
+    current_offset: u64,
+    total_bytes: u64,
+    transferred_bytes: u64,
+    saved_paths: Vec<String>,
+    triggered_by_button: bool,
+}
+
+#[derive(PartialEq, Eq, Clone, Copy)]
+enum PendingRemoteFormat {
+    None,
+    Text,
+    FileList,
+}
+
+struct ClipState {
+    local_text: String,
+    upload_entries: Vec<UploadEntry>,
+    pending_format: PendingRemoteFormat,
+    download_dir: PathBuf,
+    active_download: Option<ActiveDownload>,
+    download_triggered_by_button: bool,
+    next_stream_id: u32,
+}
+
+struct SessionShared {
+    session_id: String,
+    app: AppHandle,
+    on_frame: Channel<InvokeResponseBody>,
+    active: AtomicBool,
+    target_fps: AtomicU32,
+    last_frame_at: StdMutex<Instant>,
+    connected_dims: StdMutex<(u16, u16)>,
+    raw_session: StdMutex<usize>,
+    clip: StdMutex<ClipState>,
+    cert_waiters: Arc<Mutex<HashMap<String, oneshot::Sender<bool>>>>,
+}
+
+impl SessionShared {
+    fn raw_ptr(&self) -> *mut IsshFrdpSession {
+        let addr = *self.raw_session.lock().unwrap();
+        addr as *mut IsshFrdpSession
+    }
+}
+
+struct SessionEntry {
+    shared: Arc<SessionShared>,
+}
+
+#[derive(Default)]
+pub struct RdpManager {
+    sessions: RwLock<HashMap<String, SessionEntry>>,
+    cert_waiters: Arc<Mutex<HashMap<String, oneshot::Sender<bool>>>>,
+}
+
+impl RdpManager {
+    pub async fn disconnect_all(&self) {
+        let mut map = self.sessions.write().await;
+        for (_, entry) in map.drain() {
+            let ptr = entry.shared.raw_ptr();
+            if !ptr.is_null() {
+                unsafe { issh_frdp_disconnect(ptr) };
+            }
+        }
+    }
+}
+
+// ============================================================================
+// Helper Functions
+// ============================================================================
+
+fn default_download_dir() -> PathBuf {
+    let home = std::env::var("USERPROFILE")
+        .or_else(|_| std::env::var("HOME"))
+        .unwrap_or_else(|_| ".".to_string());
+    let dir = PathBuf::from(home).join("Downloads").join("ISSH-RDP");
+    let _ = std::fs::create_dir_all(&dir);
+    dir
+}
+
+fn split_user_domain(username: &str, explicit_domain: Option<&str>) -> (String, String) {
+    if let Some(d) = explicit_domain {
+        let trimmed = d.trim();
+        if !trimmed.is_empty() {
+            return (username.trim().to_string(), trimmed.to_string());
+        }
+    }
+    if let Some((dom, usr)) = username.split_once('\\') {
+        return (usr.trim().to_string(), dom.trim().to_string());
+    }
+    (username.trim().to_string(), String::new())
+}
+
+fn encode_utf16le_nul(s: &str) -> Vec<u8> {
+    let mut out = Vec::with_capacity((s.len() + 1) * 2);
+    for u in s.encode_utf16() {
+        out.extend_from_slice(&u.to_le_bytes());
+    }
+    out.extend_from_slice(&0u16.to_le_bytes());
+    out
+}
+
+fn decode_utf16le_nul(bytes: &[u8]) -> String {
+    let mut u16s = Vec::with_capacity(bytes.len() / 2);
+    for chunk in bytes.chunks_exact(2) {
+        let v = u16::from_le_bytes([chunk[0], chunk[1]]);
+        if v == 0 {
+            break;
+        }
+        u16s.push(v);
+    }
+    String::from_utf16_lossy(&u16s)
+}
+
+fn build_file_group_descriptor_w(entries: &[UploadEntry]) -> Vec<u8> {
+    const DESC_LEN: usize = 592;
+    let mut buf = Vec::with_capacity(4 + entries.len() * DESC_LEN);
+    buf.extend_from_slice(&(entries.len() as u32).to_le_bytes());
+    for entry in entries {
+        let mut desc = [0u8; DESC_LEN];
+        let is_dir = matches!(entry.source, UploadSource::Directory);
+        let flags = FD_ATTRIBUTES | if is_dir { 0 } else { FD_FILESIZE };
+        let attrs = if is_dir {
+            FILE_ATTRIBUTE_DIRECTORY
+        } else {
+            FILE_ATTRIBUTE_NORMAL
+        };
+        desc[0..4].copy_from_slice(&flags.to_le_bytes());
+        desc[36..40].copy_from_slice(&attrs.to_le_bytes());
+        if !is_dir {
+            let hi = (entry.size >> 32) as u32;
+            let lo = (entry.size & 0xFFFF_FFFF) as u32;
+            desc[64..68].copy_from_slice(&hi.to_le_bytes());
+            desc[68..72].copy_from_slice(&lo.to_le_bytes());
+        }
+        let win_name = entry.relative_name.replace('/', "\\");
+        let mut pos = 72usize;
+        for u in win_name.encode_utf16().take(259) {
+            desc[pos..pos + 2].copy_from_slice(&u.to_le_bytes());
+            pos += 2;
+        }
+        buf.extend_from_slice(&desc);
+    }
+    buf
+}
+
+fn parse_file_group_descriptor_w(data: &[u8]) -> Vec<RemoteDownloadItem> {
+    const DESC_LEN: usize = 592;
+    if data.len() < 4 {
+        return Vec::new();
+    }
+    let count = u32::from_le_bytes([data[0], data[1], data[2], data[3]]) as usize;
+    let max_items = (data.len() - 4) / DESC_LEN;
+    let n = count.min(max_items).min(2000);
+    let mut out = Vec::with_capacity(n);
+    for i in 0..n {
+        let base = 4 + i * DESC_LEN;
+        let desc = &data[base..base + DESC_LEN];
+        let attrs = u32::from_le_bytes([desc[36], desc[37], desc[38], desc[39]]);
+        let hi = u32::from_le_bytes([desc[64], desc[65], desc[66], desc[67]]) as u64;
+        let lo = u32::from_le_bytes([desc[68], desc[69], desc[70], desc[71]]) as u64;
+        let size = (hi << 32) | lo;
+        let raw_name = decode_utf16le_nul(&desc[72..DESC_LEN]);
+        let clean_rel = raw_name
+            .replace('\\', "/")
+            .split('/')
+            .filter(|seg| !seg.is_empty() && *seg != "." && *seg != "..")
+            .collect::<Vec<_>>()
+            .join("/");
+        if clean_rel.is_empty() {
+            continue;
+        }
+        out.push(RemoteDownloadItem {
+            list_index: i as u32,
+            rel_path: clean_rel,
+            is_dir: (attrs & FILE_ATTRIBUTE_DIRECTORY) != 0,
+            size,
+        });
+    }
+    out
+}
+
+fn expand_upload_path(root: &Path, cur: &Path, out: &mut Vec<UploadEntry>) {
+    if out.len() >= 1000 {
+        return;
+    }
+    let rel = cur
+        .strip_prefix(root)
+        .ok()
+        .map(|p| p.to_string_lossy().replace('/', "\\"))
+        .unwrap_or_else(|| {
+            cur.file_name()
+                .and_then(|s| s.to_str())
+                .unwrap_or("file.bin")
+                .to_string()
+        });
+    if cur.is_dir() {
+        out.push(UploadEntry {
+            relative_name: rel,
+            size: 0,
+            source: UploadSource::Directory,
+        });
+        if let Ok(rd) = std::fs::read_dir(cur) {
+            for ent in rd.flatten() {
+                expand_upload_path(root, &ent.path(), out);
+            }
+        }
+    } else if cur.is_file() {
+        let size = std::fs::metadata(cur).map(|m| m.len()).unwrap_or(0);
+        out.push(UploadEntry {
+            relative_name: rel,
+            size,
+            source: UploadSource::Disk(cur.to_path_buf()),
+        });
+    }
+}
+
+#[cfg(target_os = "windows")]
+fn read_windows_hdrop_files() -> Option<Vec<PathBuf>> {
+    use windows::Win32::Foundation::HANDLE;
+    use windows::Win32::System::DataExchange::{
+        CloseClipboard, GetClipboardData, IsClipboardFormatAvailable, OpenClipboard,
+    };
+    use windows::Win32::UI::Shell::{DragQueryFileW, HDROP};
+
+    const CF_HDROP: u32 = 15;
+    unsafe {
+        if IsClipboardFormatAvailable(CF_HDROP).is_err() {
+            return None;
+        }
+        if OpenClipboard(None).is_err() {
+            return None;
+        }
+        let mut files = Vec::new();
+        if let Ok(hdata) = GetClipboardData(CF_HDROP) {
+            let hdrop = HDROP(hdata.0 as *mut _);
+            let count = DragQueryFileW(hdrop, 0xFFFF_FFFF, None);
+            for i in 0..count {
+                let len = DragQueryFileW(hdrop, i, None);
+                if len > 0 {
+                    let mut buf = vec![0u16; (len + 1) as usize];
+                    DragQueryFileW(hdrop, i, Some(&mut buf));
+                    if let Some(nul) = buf.iter().position(|&c| c == 0) {
+                        buf.truncate(nul);
+                    }
+                    let p = PathBuf::from(String::from_utf16_lossy(&buf));
+                    if p.exists() {
+                        files.push(p);
+                    }
+                }
+            }
+        }
+        let _ = CloseClipboard();
+        let _ = HANDLE(std::ptr::null_mut());
+        if files.is_empty() {
+            None
+        } else {
+            Some(files)
+        }
+    }
+}
+
+#[cfg(not(target_os = "windows"))]
+fn read_windows_hdrop_files() -> Option<Vec<PathBuf>> {
+    None
+}
+
+#[cfg(target_os = "windows")]
+fn write_windows_hdrop_files(paths: &[String]) {
+    use windows::Win32::Foundation::HANDLE;
+    use windows::Win32::System::DataExchange::{
+        CloseClipboard, EmptyClipboard, OpenClipboard, SetClipboardData,
+    };
+    use windows::Win32::System::Memory::{GlobalAlloc, GlobalLock, GlobalUnlock, GMEM_MOVEABLE};
+
+    const CF_HDROP: u32 = 15;
+    if paths.is_empty() {
+        return;
+    }
+    let mut wide_list: Vec<u16> = Vec::new();
+    for p in paths {
+        wide_list.extend(p.encode_utf16());
+        wide_list.push(0);
+    }
+    wide_list.push(0);
+
+    let header_size = 20usize; // sizeof(DROPFILES)
+    let total_bytes = header_size + wide_list.len() * 2;
+    unsafe {
+        if OpenClipboard(None).is_err() {
+            return;
+        }
+        let _ = EmptyClipboard();
+        if let Ok(hmem) = GlobalAlloc(GMEM_MOVEABLE, total_bytes) {
+            let ptr = GlobalLock(hmem) as *mut u8;
+            if !ptr.is_null() {
+                std::ptr::write_bytes(ptr, 0, total_bytes);
+                // DROPFILES: pFiles = 20, fWide = 1
+                *(ptr as *mut u32) = header_size as u32;
+                *(ptr.add(16) as *mut u32) = 1;
+                std::ptr::copy_nonoverlapping(
+                    wide_list.as_ptr() as *const u8,
+                    ptr.add(header_size),
+                    wide_list.len() * 2,
+                );
+                let _ = GlobalUnlock(hmem);
+                let _ = SetClipboardData(CF_HDROP, Some(HANDLE(hmem.0)));
+            }
+        }
+        let _ = CloseClipboard();
+    }
+}
+
+#[cfg(not(target_os = "windows"))]
+fn write_windows_hdrop_files(_paths: &[String]) {}
+
+fn advance_download_locked(shared: &SessionShared, clip: &mut ClipState) {
+    let ptr = shared.raw_ptr();
+    if ptr.is_null() {
+        clip.active_download = None;
+        return;
+    }
+
+    let dl_dir = clip.download_dir.clone();
+    let mut finished_payload: Option<RdpDownloadDonePayload> = None;
+
+    if let Some(dl) = clip.active_download.as_mut() {
+        while dl.current_idx < dl.items.len() {
+            let item = &dl.items[dl.current_idx];
+            let target = dl_dir.join(&item.rel_path);
+            if item.is_dir {
+                let _ = std::fs::create_dir_all(&target);
+                dl.saved_paths.push(target.display().to_string());
+                dl.current_idx += 1;
+                dl.current_offset = 0;
+                continue;
+            }
+            if let Some(parent) = target.parent() {
+                let _ = std::fs::create_dir_all(parent);
+            }
+            if item.size == 0 {
+                let _ = File::create(&target);
+                dl.saved_paths.push(target.display().to_string());
+                dl.current_idx += 1;
+                dl.current_offset = 0;
+                continue;
+            }
+            // Request next chunk
+            let remaining = item.size.saturating_sub(dl.current_offset);
+            let want = remaining.min(DOWNLOAD_CHUNK_SIZE as u64) as u32;
+            let sid = clip.next_stream_id;
+            clip.next_stream_id = clip.next_stream_id.wrapping_add(1).max(1);
+            unsafe {
+                issh_frdp_clip_request_file_contents(
+                    ptr,
+                    sid,
+                    item.list_index,
+                    FILECONTENTS_RANGE,
+                    dl.current_offset,
+                    want,
+                );
+            }
+            return;
+        }
+
+        // All items completed!
+        finished_payload = Some(RdpDownloadDonePayload {
+            session_id: shared.session_id.clone(),
+            files: dl.saved_paths.clone(),
+            download_dir: dl_dir.display().to_string(),
+            triggered_by_button: dl.triggered_by_button,
+        });
+    }
+
+    if let Some(payload) = finished_payload {
+        clip.active_download = None;
+        write_windows_hdrop_files(&payload.files);
+        let _ = shared.app.emit(
+            "rdp-file-progress",
+            RdpFileProgressPayload {
+                session_id: shared.session_id.clone(),
+                file_name: format!("已下载 {} 个项目", payload.files.len()),
+                transferred: 100,
+                total: 100,
+                done: true,
+            },
+        );
+        let _ = shared.app.emit("rdp-download-done", payload);
+    }
+}
+
+// ============================================================================
+// C -> Rust Callbacks
+// ============================================================================
+
+extern "C" fn cb_on_connected(user_data: *mut c_void, w: u32, h: u32) {
+    let shared = unsafe { &*(user_data as *const SessionShared) };
+    if let Ok(mut dims) = shared.connected_dims.lock() {
+        *dims = (w as u16, h as u16);
+    }
+}
+
+extern "C" fn cb_on_frame(
+    user_data: *mut c_void,
+    x: u32,
+    y: u32,
+    w: u32,
+    h: u32,
+    _desktop_w: u32,
+    _desktop_h: u32,
+    rgba_data: *const u8,
+    stride: u32,
+) {
+    if rgba_data.is_null() || w == 0 || h == 0 {
+        return;
+    }
+    let shared = unsafe { &*(user_data as *const SessionShared) };
+    if !shared.active.load(Ordering::Relaxed) {
+        return;
+    }
+    let fps = shared.target_fps.load(Ordering::Relaxed).clamp(15, 120);
+    let min_interval = Duration::from_micros(1_000_000 / u64::from(fps));
+    if let Ok(mut last) = shared.last_frame_at.lock() {
+        let now = Instant::now();
+        if now.duration_since(*last) < min_interval && w < 64 && h < 64 {
+            return;
+        }
+        *last = now;
+    }
+
+    let row_bytes = (w as usize) * 4;
+    let stride_usize = stride as usize;
+    let mut packet = Vec::with_capacity(8 + row_bytes * (h as usize));
+    packet.extend_from_slice(&(x as u16).to_le_bytes());
+    packet.extend_from_slice(&(y as u16).to_le_bytes());
+    packet.extend_from_slice(&(w as u16).to_le_bytes());
+    packet.extend_from_slice(&(h as u16).to_le_bytes());
+
+    for row in 0..(h as usize) {
+        let offset = ((y as usize) + row) * stride_usize + (x as usize) * 4;
+        let slice = unsafe { std::slice::from_raw_parts(rgba_data.add(offset), row_bytes) };
+        packet.extend_from_slice(slice);
+    }
+    let _ = shared.on_frame.send(InvokeResponseBody::Raw(packet));
+}
+
+extern "C" fn cb_on_resize(user_data: *mut c_void, w: u32, h: u32) {
+    let shared = unsafe { &*(user_data as *const SessionShared) };
+    if let Ok(mut dims) = shared.connected_dims.lock() {
+        *dims = (w as u16, h as u16);
+    }
+    let _ = shared.app.emit(
+        "rdp-resize",
+        RdpResizePayload {
+            session_id: shared.session_id.clone(),
+            width: w as u16,
+            height: h as u16,
+        },
+    );
+}
+
+extern "C" fn cb_on_verify_cert(
+    user_data: *mut c_void,
+    host: *const c_char,
+    port: u16,
+    _common_name: *const c_char,
+    subject: *const c_char,
+    issuer: *const c_char,
+    fingerprint: *const c_char,
+) -> c_int {
+    let shared = unsafe { &*(user_data as *const SessionShared) };
+    let to_str = |p: *const c_char| -> String {
+        if p.is_null() {
+            String::new()
+        } else {
+            unsafe { CStr::from_ptr(p).to_string_lossy().into_owned() }
+        }
+    };
+
+    let req_id = Uuid::new_v4().to_string();
+    let (tx, rx) = oneshot::channel::<bool>();
+    let waiters = shared.cert_waiters.clone();
+    let req_id_clone = req_id.clone();
+
+    let accepted = tauri::async_runtime::block_on(async move {
+        waiters.lock().await.insert(req_id_clone.clone(), tx);
+        let _ = shared.app.emit(
+            "rdp-cert-verify",
+            RdpCertVerifyPayload {
+                request_id: req_id_clone.clone(),
+                host: to_str(host),
+                port,
+                subject: to_str(subject),
+                issuer: to_str(issuer),
+                fingerprint: to_str(fingerprint),
+            },
+        );
+        match tokio::time::timeout(Duration::from_secs(60), rx).await {
+            Ok(Ok(ok)) => ok,
+            _ => {
+                waiters.lock().await.remove(&req_id_clone);
+                false
+            }
+        }
+    });
+
+    if accepted { 1 } else { 0 }
+}
+
+extern "C" fn cb_on_disconnected(user_data: *mut c_void, is_error: c_int, msg: *const c_char) {
+    let shared = unsafe { &*(user_data as *const SessionShared) };
+    let error = if is_error != 0 && !msg.is_null() {
+        Some(unsafe { CStr::from_ptr(msg).to_string_lossy().into_owned() })
+    } else {
+        None
+    };
+    let _ = shared.app.emit(
+        "rdp-status",
+        RdpStatusPayload {
+            session_id: shared.session_id.clone(),
+            status: if is_error != 0 {
+                "error".to_string()
+            } else {
+                "disconnected".to_string()
+            },
+            error,
+        },
+    );
+}
+
+extern "C" fn cb_on_clip_remote_formats(
+    user_data: *mut c_void,
+    has_text: c_int,
+    text_fmt_id: u32,
+    has_files: c_int,
+    files_fmt_id: u32,
+) {
+    let shared = unsafe { &*(user_data as *const SessionShared) };
+    let ptr = shared.raw_ptr();
+    if ptr.is_null() {
+        return;
+    }
+    if let Ok(mut clip) = shared.clip.lock() {
+        if has_files != 0 && files_fmt_id != 0 {
+            clip.pending_format = PendingRemoteFormat::FileList;
+            unsafe { issh_frdp_clip_request_format_data(ptr, files_fmt_id) };
+        } else if has_text != 0 {
+            clip.pending_format = PendingRemoteFormat::Text;
+            unsafe { issh_frdp_clip_request_format_data(ptr, text_fmt_id) };
+        }
+    }
+}
+
+extern "C" fn cb_on_clip_format_data_response(
+    user_data: *mut c_void,
+    ok: c_int,
+    data: *const u8,
+    len: u32,
+) {
+    let shared = unsafe { &*(user_data as *const SessionShared) };
+    if ok == 0 || data.is_null() || len == 0 {
+        return;
+    }
+    let slice = unsafe { std::slice::from_raw_parts(data, len as usize) };
+    let Ok(mut clip) = shared.clip.lock() else {
+        return;
+    };
+    let kind = clip.pending_format;
+    clip.pending_format = PendingRemoteFormat::None;
+
+    match kind {
+        PendingRemoteFormat::Text => {
+            let text = decode_utf16le_nul(slice);
+            if !text.is_empty() {
+                #[cfg(not(mobile))]
+                if let Ok(mut cb) = arboard::Clipboard::new() {
+                    let _ = cb.set_text(text.clone());
+                }
+                let _ = shared.app.emit(
+                    "rdp-clipboard",
+                    RdpClipboardPayload {
+                        session_id: shared.session_id.clone(),
+                        text,
+                    },
+                );
+            }
+        }
+        PendingRemoteFormat::FileList => {
+            let items = parse_file_group_descriptor_w(slice);
+            if items.is_empty() {
+                return;
+            }
+            let total_bytes: u64 = items.iter().map(|i| i.size).sum();
+            let triggered = clip.download_triggered_by_button;
+            clip.download_triggered_by_button = false;
+            clip.active_download = Some(ActiveDownload {
+                items,
+                current_idx: 0,
+                current_offset: 0,
+                total_bytes,
+                transferred_bytes: 0,
+                saved_paths: Vec::new(),
+                triggered_by_button: triggered,
+            });
+            advance_download_locked(shared, &mut clip);
+        }
+        PendingRemoteFormat::None => {}
+    }
+}
+
+extern "C" fn cb_on_clip_format_data_request(user_data: *mut c_void, format_id: u32) {
+    let shared = unsafe { &*(user_data as *const SessionShared) };
+    let ptr = shared.raw_ptr();
+    if ptr.is_null() {
+        return;
+    }
+    let Ok(clip) = shared.clip.lock() else {
+        unsafe { issh_frdp_clip_send_format_data_response(ptr, 0, std::ptr::null(), 0) };
+        return;
+    };
+
+    if format_id == CF_UNICODETEXT {
+        let bytes = encode_utf16le_nul(&clip.local_text);
+        unsafe {
+            issh_frdp_clip_send_format_data_response(ptr, 1, bytes.as_ptr(), bytes.len() as u32);
+        }
+    } else if !clip.upload_entries.is_empty() {
+        let bytes = build_file_group_descriptor_w(&clip.upload_entries);
+        unsafe {
+            issh_frdp_clip_send_format_data_response(ptr, 1, bytes.as_ptr(), bytes.len() as u32);
+        }
+    } else {
+        unsafe { issh_frdp_clip_send_format_data_response(ptr, 0, std::ptr::null(), 0) };
+    }
+}
+
+extern "C" fn cb_on_clip_file_contents_request(
+    user_data: *mut c_void,
+    stream_id: u32,
+    list_index: u32,
+    flags: u32,
+    offset: u64,
+    requested_len: u32,
+) {
+    let shared = unsafe { &*(user_data as *const SessionShared) };
+    let ptr = shared.raw_ptr();
+    if ptr.is_null() {
+        return;
+    }
+    let entry_opt = shared
+        .clip
+        .lock()
+        .ok()
+        .and_then(|c| c.upload_entries.get(list_index as usize).cloned());
+
+    let Some(entry) = entry_opt else {
+        unsafe {
+            issh_frdp_clip_send_file_contents_response(ptr, stream_id, 0, std::ptr::null(), 0);
+        }
+        return;
+    };
+
+    if (flags & FILECONTENTS_SIZE) != 0 {
+        let size_bytes = entry.size.to_le_bytes();
+        unsafe {
+            issh_frdp_clip_send_file_contents_response(
+                ptr,
+                stream_id,
+                1,
+                size_bytes.as_ptr(),
+                size_bytes.len() as u32,
+            );
+        }
+        return;
+    }
+
+    if (flags & FILECONTENTS_RANGE) != 0 {
+        let want = requested_len as usize;
+        let data_res: Result<Vec<u8>, String> = match &entry.source {
+            UploadSource::Memory(bytes) => {
+                let start = (offset as usize).min(bytes.len());
+                let end = start.saturating_add(want).min(bytes.len());
+                Ok(bytes[start..end].to_vec())
+            }
+            UploadSource::Disk(path) => File::open(path)
+                .and_then(|mut f| {
+                    f.seek(SeekFrom::Start(offset))?;
+                    let mut buf = vec![0u8; want];
+                    let n = f.read(&mut buf)?;
+                    buf.truncate(n);
+                    Ok(buf)
+                })
+                .map_err(|e| e.to_string()),
+            UploadSource::Directory => Ok(Vec::new()),
+        };
+
+        match data_res {
+            Ok(chunk) => {
+                let transferred = (offset + chunk.len() as u64).min(entry.size);
+                let done = transferred >= entry.size;
+                unsafe {
+                    issh_frdp_clip_send_file_contents_response(
+                        ptr,
+                        stream_id,
+                        1,
+                        chunk.as_ptr(),
+                        chunk.len() as u32,
+                    );
+                }
+                let _ = shared.app.emit(
+                    "rdp-file-progress",
+                    RdpFileProgressPayload {
+                        session_id: shared.session_id.clone(),
+                        file_name: entry.relative_name.clone(),
+                        transferred,
+                        total: entry.size,
+                        done,
+                    },
+                );
+            }
+            Err(_) => unsafe {
+                issh_frdp_clip_send_file_contents_response(ptr, stream_id, 0, std::ptr::null(), 0);
+            },
+        }
+        return;
+    }
+
+    unsafe { issh_frdp_clip_send_file_contents_response(ptr, stream_id, 0, std::ptr::null(), 0) };
+}
+
+extern "C" fn cb_on_clip_file_contents_response(
+    user_data: *mut c_void,
+    _stream_id: u32,
+    ok: c_int,
+    data: *const u8,
+    len: u32,
+) {
+    let shared = unsafe { &*(user_data as *const SessionShared) };
+    let Ok(mut clip) = shared.clip.lock() else {
+        return;
+    };
+    let dl_dir = clip.download_dir.clone();
+    if let Some(dl) = clip.active_download.as_mut() {
+        if dl.current_idx < dl.items.len() {
+            let item = &dl.items[dl.current_idx];
+            if ok != 0 && !data.is_null() && len > 0 {
+                let target = dl_dir.join(&item.rel_path);
+                let slice = unsafe { std::slice::from_raw_parts(data, len as usize) };
+                if let Ok(mut f) = OpenOptions::new().create(true).write(true).open(&target) {
+                    let _ = f.seek(SeekFrom::Start(dl.current_offset));
+                    let _ = f.write_all(slice);
+                }
+                dl.current_offset += len as u64;
+                dl.transferred_bytes += len as u64;
+                let _ = shared.app.emit(
+                    "rdp-file-progress",
+                    RdpFileProgressPayload {
+                        session_id: shared.session_id.clone(),
+                        file_name: item.rel_path.clone(),
+                        transferred: dl.transferred_bytes,
+                        total: dl.total_bytes.max(1),
+                        done: false,
+                    },
+                );
+                if dl.current_offset >= item.size {
+                    dl.saved_paths.push(target.display().to_string());
+                    dl.current_idx += 1;
+                    dl.current_offset = 0;
+                }
+            } else {
+                // Skip failed item and move to next
+                dl.current_idx += 1;
+                dl.current_offset = 0;
+            }
+        }
+    }
+    advance_download_locked(shared, &mut clip);
+}
+
+fn send_combo_raw(ptr: *mut IsshFrdpSession, combo: &str) {
+    let tap = |sc: u16, ext: bool, down: bool| unsafe {
+        issh_frdp_send_key(ptr, sc, if ext { 1 } else { 0 }, if down { 1 } else { 0 });
+    };
+    match combo {
+        "ctrl_alt_del" => {
+            tap(0x1D, false, true);
+            tap(0x38, false, true);
+            tap(0x53, true, true);
+            tap(0x53, true, false);
+            tap(0x38, false, false);
+            tap(0x1D, false, false);
+        }
+        "win" => {
+            tap(0x5B, true, true);
+            tap(0x5B, true, false);
+        }
+        "win_d" => {
+            tap(0x5B, true, true);
+            tap(0x20, false, true);
+            tap(0x20, false, false);
+            tap(0x5B, true, false);
+        }
+        "win_r" => {
+            tap(0x5B, true, true);
+            tap(0x13, false, true);
+            tap(0x13, false, false);
+            tap(0x5B, true, false);
+        }
+        "alt_tab" => {
+            tap(0x38, false, true);
+            tap(0x0F, false, true);
+            tap(0x0F, false, false);
+            tap(0x38, false, false);
+        }
+        "alt_f4" => {
+            tap(0x38, false, true);
+            tap(0x3E, false, true);
+            tap(0x3E, false, false);
+            tap(0x38, false, false);
+        }
+        "ctrl_c" => {
+            tap(0x1D, false, true);
+            tap(0x2E, false, true);
+            tap(0x2E, false, false);
+            tap(0x1D, false, false);
+        }
+        "ctrl_v" => {
+            tap(0x1D, false, true);
+            tap(0x2F, false, true);
+            tap(0x2F, false, false);
+            tap(0x1D, false, false);
+        }
+        _ => {}
+    }
+}
+
+// ============================================================================
+// Tauri Commands (100% API compatible with ironrdp backend)
+// ============================================================================
+
+#[tauri::command]
+pub async fn rdp_test_connection(params: RdpConnectParams) -> Result<(), String> {
+    let host = crate::net_utils::sanitize_host(&params.host);
+    let port = if params.port == 0 { 3389 } else { params.port };
+    let (user, domain) = split_user_domain(&params.username, params.domain.as_deref());
+    let password = params.password.clone();
+
+    tokio::task::spawn_blocking(move || {
+        let c_host = CString::new(host).map_err(|_| "主机名包含非法字符".to_string())?;
+        let c_user = CString::new(user).map_err(|_| "用户名包含非法字符".to_string())?;
+        let c_pass = CString::new(password).map_err(|_| "密码包含非法字符".to_string())?;
+        let c_dom = CString::new(domain).map_err(|_| "域名包含非法字符".to_string())?;
+
+        let cfg = IsshFrdpConnectConfig {
+            host: c_host.as_ptr(),
+            port,
+            username: c_user.as_ptr(),
+            password: c_pass.as_ptr(),
+            domain: c_dom.as_ptr(),
+            width: 800,
+            height: 600,
+            scale_factor: 100,
+            color_depth: 32,
+            audio_mode: 2,
+            clipboard: 0,
+            enable_h264: 0,
+            enable_udp: 0,
+            tls_only: if params.tls_only.unwrap_or(false) { 1 } else { 0 },
+            standard_security: if params.standard_security.unwrap_or(false) { 1 } else { 0 },
+            wallpaper: 0,
+            font_smoothing: 0,
+            composition: 0,
+            full_window_drag: 0,
+            menu_animations: 0,
+            theming: 0,
+            cursor_shadow: 0,
+            test_only: 1,
+        };
+        let cbs = IsshFrdpCallbacks {
+            user_data: std::ptr::null_mut(),
+            on_connected: None,
+            on_frame: None,
+            on_resize: None,
+            on_verify_cert: None,
+            on_disconnected: None,
+            on_clip_remote_formats: None,
+            on_clip_format_data_response: None,
+            on_clip_format_data_request: None,
+            on_clip_file_contents_request: None,
+            on_clip_file_contents_response: None,
+        };
+        let mut err_buf = [0 as c_char; 512];
+        let ptr = unsafe { issh_frdp_connect(&cfg, &cbs, err_buf.as_mut_ptr(), err_buf.len()) };
+        if ptr.is_null() {
+            let msg = unsafe { CStr::from_ptr(err_buf.as_ptr()).to_string_lossy().into_owned() };
+            return Err(msg);
+        }
+        unsafe {
+            issh_frdp_disconnect(ptr);
+            issh_frdp_destroy(ptr);
+        }
+        Ok(())
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
+pub async fn rdp_connect(
+    app: AppHandle,
+    state: State<'_, RdpManager>,
+    params: RdpConnectParams,
+    on_frame: Channel<InvokeResponseBody>,
+    _on_audio: Channel<InvokeResponseBody>,
+) -> Result<RdpConnectResult, String> {
+    let session_id = Uuid::new_v4().to_string();
+    let host = crate::net_utils::sanitize_host(&params.host);
+    let port = if params.port == 0 { 3389 } else { params.port };
+    let (user, domain) = split_user_domain(&params.username, params.domain.as_deref());
+    let password = params.password.clone();
+
+    let dl_dir = params
+        .download_dir
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(PathBuf::from)
+        .unwrap_or_else(default_download_dir);
+    let _ = std::fs::create_dir_all(&dl_dir);
+
+    let shared = Arc::new(SessionShared {
+        session_id: session_id.clone(),
+        app: app.clone(),
+        on_frame,
+        active: AtomicBool::new(params.active.unwrap_or(true)),
+        target_fps: AtomicU32::new(u32::from(params.target_fps.unwrap_or(60).clamp(15, 120))),
+        last_frame_at: StdMutex::new(Instant::now() - Duration::from_secs(1)),
+        connected_dims: StdMutex::new((params.width.max(480), params.height.max(480))),
+        raw_session: StdMutex::new(0),
+        clip: StdMutex::new(ClipState {
+            local_text: String::new(),
+            upload_entries: Vec::new(),
+            pending_format: PendingRemoteFormat::None,
+            download_dir: dl_dir,
+            active_download: None,
+            download_triggered_by_button: false,
+            next_stream_id: 1,
+        }),
+        cert_waiters: state.cert_waiters.clone(),
+    });
+
+    let audio_mode = match params.audio_playback.as_deref() {
+        Some("remote") => 1u32,
+        Some("none") => 2u32,
+        _ => 0u32,
+    };
+
+    let shared_connect = shared.clone();
+    let raw_addr = tokio::task::spawn_blocking(move || -> Result<usize, String> {
+        let c_host = CString::new(host).map_err(|_| "主机名包含非法字符".to_string())?;
+        let c_user = CString::new(user).map_err(|_| "用户名包含非法字符".to_string())?;
+        let c_pass = CString::new(password).map_err(|_| "密码包含非法字符".to_string())?;
+        let c_dom = CString::new(domain).map_err(|_| "域名包含非法字符".to_string())?;
+
+        let cfg = IsshFrdpConnectConfig {
+            host: c_host.as_ptr(),
+            port,
+            username: c_user.as_ptr(),
+            password: c_pass.as_ptr(),
+            domain: c_dom.as_ptr(),
+            width: u32::from(params.width),
+            height: u32::from(params.height),
+            scale_factor: params.scale_factor.unwrap_or(100),
+            color_depth: u32::from(params.color_depth.unwrap_or(32)),
+            audio_mode,
+            clipboard: if params.clipboard.unwrap_or(true) { 1 } else { 0 },
+            enable_h264: if params.enable_h264.unwrap_or(true) { 1 } else { 0 },
+            enable_udp: 1,
+            tls_only: if params.tls_only.unwrap_or(false) { 1 } else { 0 },
+            standard_security: if params.standard_security.unwrap_or(false) { 1 } else { 0 },
+            wallpaper: if params.wallpaper.unwrap_or(true) { 1 } else { 0 },
+            font_smoothing: if params.font_smoothing.unwrap_or(true) { 1 } else { 0 },
+            composition: if params.composition.unwrap_or(false) { 1 } else { 0 },
+            full_window_drag: if params.full_window_drag.unwrap_or(false) { 1 } else { 0 },
+            menu_animations: if params.menu_animations.unwrap_or(false) { 1 } else { 0 },
+            theming: if params.theming.unwrap_or(true) { 1 } else { 0 },
+            cursor_shadow: if params.cursor_shadow.unwrap_or(true) { 1 } else { 0 },
+            test_only: 0,
+        };
+
+        let user_data = Arc::as_ptr(&shared_connect) as *mut c_void;
+        let cbs = IsshFrdpCallbacks {
+            user_data,
+            on_connected: Some(cb_on_connected),
+            on_frame: Some(cb_on_frame),
+            on_resize: Some(cb_on_resize),
+            on_verify_cert: Some(cb_on_verify_cert),
+            on_disconnected: Some(cb_on_disconnected),
+            on_clip_remote_formats: Some(cb_on_clip_remote_formats),
+            on_clip_format_data_response: Some(cb_on_clip_format_data_response),
+            on_clip_format_data_request: Some(cb_on_clip_format_data_request),
+            on_clip_file_contents_request: Some(cb_on_clip_file_contents_request),
+            on_clip_file_contents_response: Some(cb_on_clip_file_contents_response),
+        };
+
+        let mut err_buf = [0 as c_char; 512];
+        let ptr = unsafe { issh_frdp_connect(&cfg, &cbs, err_buf.as_mut_ptr(), err_buf.len()) };
+        if ptr.is_null() {
+            let msg = unsafe { CStr::from_ptr(err_buf.as_ptr()).to_string_lossy().into_owned() };
+            return Err(msg);
+        }
+        Ok(ptr as usize)
+    })
+    .await
+    .map_err(|e| e.to_string())??;
+
+    *shared.raw_session.lock().unwrap() = raw_addr;
+    let (width, height) = *shared.connected_dims.lock().unwrap();
+
+    state
+        .sessions
+        .write()
+        .await
+        .insert(session_id.clone(), SessionEntry { shared: shared.clone() });
+
+    // Dedicated OS thread running the FreeRDP event loop (handles TCP + UDP 3389 + all virtual channels)
+    let shared_loop = shared.clone();
+    std::thread::Builder::new()
+        .name(format!("freerdp-{}", &session_id[..8]))
+        .spawn(move || {
+            let ptr = raw_addr as *mut IsshFrdpSession;
+            unsafe {
+                issh_frdp_run_loop(ptr);
+                *shared_loop.raw_session.lock().unwrap() = 0;
+                issh_frdp_destroy(ptr);
+            }
+        })
+        .map_err(|e| format!("启动 FreeRDP 事件线程失败: {e}"))?;
+
+    Ok(RdpConnectResult {
+        session_id,
+        width,
+        height,
+        frame_ws_port: None,
+        frame_ws_token: None,
+    })
+}
+
+#[tauri::command]
+pub async fn rdp_respond_cert_verify(
+    state: State<'_, RdpManager>,
+    request_id: String,
+    accept: bool,
+) -> Result<(), String> {
+    if let Some(tx) = state.cert_waiters.lock().await.remove(&request_id) {
+        let _ = tx.send(accept);
+    }
+    Ok(())
+}
+
+#[tauri::command]
+pub async fn rdp_set_active(
+    state: State<'_, RdpManager>,
+    session_id: String,
+    active: bool,
+) -> Result<(), String> {
+    if let Some(entry) = state.sessions.read().await.get(&session_id) {
+        entry.shared.active.store(active, Ordering::Relaxed);
+    }
+    Ok(())
+}
+
+#[tauri::command]
+pub async fn rdp_set_target_fps(
+    state: State<'_, RdpManager>,
+    session_id: String,
+    fps: u16,
+) -> Result<(), String> {
+    if let Some(entry) = state.sessions.read().await.get(&session_id) {
+        entry
+            .shared
+            .target_fps
+            .store(u32::from(fps.clamp(15, 120)), Ordering::Relaxed);
+    }
+    Ok(())
+}
+
+#[tauri::command]
+pub async fn rdp_resize(
+    state: State<'_, RdpManager>,
+    session_id: String,
+    width: u32,
+    height: u32,
+    scale_factor: Option<u32>,
+) -> Result<(), String> {
+    if let Some(entry) = state.sessions.read().await.get(&session_id) {
+        let ptr = entry.shared.raw_ptr();
+        if !ptr.is_null() {
+            unsafe { issh_frdp_resize(ptr, width, height, scale_factor.unwrap_or(100)) };
+        }
+    }
+    Ok(())
+}
+
+#[tauri::command]
+pub async fn rdp_disconnect(
+    state: State<'_, RdpManager>,
+    session_id: String,
+) -> Result<(), String> {
+    if let Some(entry) = state.sessions.write().await.remove(&session_id) {
+        let ptr = entry.shared.raw_ptr();
+        if !ptr.is_null() {
+            unsafe { issh_frdp_disconnect(ptr) };
+        }
+    }
+    Ok(())
+}
+
+#[tauri::command]
+pub async fn rdp_send_mouse(
+    state: State<'_, RdpManager>,
+    session_id: String,
+    kind: String,
+    x: u16,
+    y: u16,
+    button: Option<String>,
+    wheel_delta: Option<i16>,
+) -> Result<(), String> {
+    if let Some(entry) = state.sessions.read().await.get(&session_id) {
+        let ptr = entry.shared.raw_ptr();
+        if ptr.is_null() {
+            return Ok(());
+        }
+        let flags: u16 = match kind.as_str() {
+            "move" => PTR_FLAGS_MOVE,
+            "down" => {
+                let b = match button.as_deref() {
+                    Some("right") => PTR_FLAGS_BUTTON2,
+                    Some("middle") => PTR_FLAGS_BUTTON3,
+                    _ => PTR_FLAGS_BUTTON1,
+                };
+                PTR_FLAGS_DOWN | b
+            }
+            "up" => match button.as_deref() {
+                Some("right") => PTR_FLAGS_BUTTON2,
+                Some("middle") => PTR_FLAGS_BUTTON3,
+                _ => PTR_FLAGS_BUTTON1,
+            },
+            "wheel" => {
+                let d = wheel_delta.unwrap_or(120);
+                let mag = (d.unsigned_abs().min(0x00FF)) & 0x00FF;
+                if d < 0 {
+                    PTR_FLAGS_WHEEL | PTR_FLAGS_WHEEL_NEGATIVE | mag
+                } else {
+                    PTR_FLAGS_WHEEL | mag
+                }
+            }
+            _ => return Ok(()),
+        };
+        unsafe { issh_frdp_send_mouse(ptr, flags, x, y) };
+    }
+    Ok(())
+}
+
+#[tauri::command]
+pub async fn rdp_send_key(
+    state: State<'_, RdpManager>,
+    session_id: String,
+    scancode: u8,
+    extended: bool,
+    down: bool,
+) -> Result<(), String> {
+    if let Some(entry) = state.sessions.read().await.get(&session_id) {
+        let ptr = entry.shared.raw_ptr();
+        if !ptr.is_null() {
+            unsafe {
+                issh_frdp_send_key(
+                    ptr,
+                    u16::from(scancode),
+                    if extended { 1 } else { 0 },
+                    if down { 1 } else { 0 },
+                );
+            }
+        }
+    }
+    Ok(())
+}
+
+#[tauri::command]
+pub async fn rdp_send_unicode(
+    state: State<'_, RdpManager>,
+    session_id: String,
+    text: String,
+) -> Result<(), String> {
+    if let Some(entry) = state.sessions.read().await.get(&session_id) {
+        let ptr = entry.shared.raw_ptr();
+        if !ptr.is_null() {
+            for u in text.encode_utf16() {
+                unsafe {
+                    issh_frdp_send_unicode(ptr, u, 1);
+                    issh_frdp_send_unicode(ptr, u, 0);
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+#[tauri::command]
+pub async fn rdp_send_combo(
+    state: State<'_, RdpManager>,
+    session_id: String,
+    combo: String,
+) -> Result<(), String> {
+    if let Some(entry) = state.sessions.read().await.get(&session_id) {
+        let ptr = entry.shared.raw_ptr();
+        if !ptr.is_null() {
+            send_combo_raw(ptr, &combo);
+        }
+    }
+    Ok(())
+}
+
+#[tauri::command]
+pub async fn rdp_set_clipboard_text(
+    state: State<'_, RdpManager>,
+    session_id: String,
+    text: String,
+) -> Result<(), String> {
+    if let Some(entry) = state.sessions.read().await.get(&session_id) {
+        let ptr = entry.shared.raw_ptr();
+        if !ptr.is_null() {
+            if let Ok(mut clip) = entry.shared.clip.lock() {
+                clip.local_text = text;
+                clip.upload_entries.clear();
+            }
+            unsafe { issh_frdp_clip_announce_text(ptr) };
+        }
+    }
+    Ok(())
+}
+
+#[tauri::command]
+pub async fn rdp_sync_local_clipboard(
+    state: State<'_, RdpManager>,
+    session_id: String,
+    paste_after: Option<bool>,
+) -> Result<(), String> {
+    let Some(entry) = state.sessions.read().await.get(&session_id) else {
+        return Ok(());
+    };
+    let ptr = entry.shared.raw_ptr();
+    if ptr.is_null() {
+        return Ok(());
+    }
+
+    if let Some(files) = read_windows_hdrop_files() {
+        let mut expanded = Vec::new();
+        for p in files {
+            let root = p.parent().unwrap_or_else(|| Path::new(""));
+            expand_upload_path(root, &p, &mut expanded);
+        }
+        if !expanded.is_empty() {
+            if let Ok(mut clip) = entry.shared.clip.lock() {
+                clip.upload_entries = expanded;
+            }
+            unsafe { issh_frdp_clip_announce_files(ptr) };
+            if paste_after.unwrap_or(false) {
+                tokio::time::sleep(Duration::from_millis(60)).await;
+                send_combo_raw(ptr, "ctrl_v");
+            }
+            return Ok(());
+        }
+    }
+
+    #[cfg(not(mobile))]
+    if let Ok(mut cb) = arboard::Clipboard::new() {
+        if let Ok(txt) = cb.get_text() {
+            if !txt.is_empty() {
+                if let Ok(mut clip) = entry.shared.clip.lock() {
+                    clip.local_text = txt;
+                    clip.upload_entries.clear();
+                }
+                unsafe { issh_frdp_clip_announce_text(ptr) };
+                if paste_after.unwrap_or(false) {
+                    tokio::time::sleep(Duration::from_millis(40)).await;
+                    send_combo_raw(ptr, "ctrl_v");
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+#[tauri::command]
+pub async fn rdp_upload_files(
+    state: State<'_, RdpManager>,
+    session_id: String,
+    files: Vec<RdpUploadFileItem>,
+    auto_paste: Option<bool>,
+    _target_dir: Option<String>,
+) -> Result<(), String> {
+    let Some(entry) = state.sessions.read().await.get(&session_id) else {
+        return Err("RDP 会话不存在".to_string());
+    };
+    let ptr = entry.shared.raw_ptr();
+    if ptr.is_null() {
+        return Err("RDP 会话已断开".to_string());
+    }
+
+    let mut entries = Vec::new();
+    for item in files {
+        if let Some(p_str) = item.path {
+            let p = PathBuf::from(&p_str);
+            if p.exists() {
+                let root = p.parent().unwrap_or_else(|| Path::new(""));
+                expand_upload_path(root, &p, &mut entries);
+                continue;
+            }
+        }
+        if let Some(b64) = item.data_b64 {
+            let bytes = base64::engine::general_purpose::STANDARD
+                .decode(b64.trim())
+                .map_err(|e| format!("文件解码失败: {e}"))?;
+            let size = bytes.len() as u64;
+            entries.push(UploadEntry {
+                relative_name: item.name,
+                size,
+                source: UploadSource::Memory(bytes),
+            });
+        }
+    }
+
+    if entries.is_empty() {
+        return Err("没有可上传的有效文件".to_string());
+    }
+
+    if let Ok(mut clip) = entry.shared.clip.lock() {
+        clip.upload_entries = entries;
+    }
+    unsafe { issh_frdp_clip_announce_files(ptr) };
+
+    if auto_paste.unwrap_or(true) {
+        tokio::time::sleep(Duration::from_millis(80)).await;
+        send_combo_raw(ptr, "ctrl_v");
+    }
+    Ok(())
+}
+
+#[tauri::command]
+pub async fn rdp_download_selected_files(
+    state: State<'_, RdpManager>,
+    session_id: String,
+) -> Result<(), String> {
+    let Some(entry) = state.sessions.read().await.get(&session_id) else {
+        return Err("RDP 会话不存在".to_string());
+    };
+    let ptr = entry.shared.raw_ptr();
+    if ptr.is_null() {
+        return Err("RDP 会话已断开".to_string());
+    }
+    if let Ok(mut clip) = entry.shared.clip.lock() {
+        clip.download_triggered_by_button = true;
+    }
+    // Trigger Ctrl+C on remote desktop so Windows Explorer announces FileGroupDescriptorW
+    send_combo_raw(ptr, "ctrl_c");
+    Ok(())
+}
+
+#[tauri::command]
+pub async fn rdp_set_download_dir(
+    state: State<'_, RdpManager>,
+    session_id: String,
+    dir: String,
+) -> Result<(), String> {
+    if let Some(entry) = state.sessions.read().await.get(&session_id) {
+        let trimmed = dir.trim();
+        let next = if trimmed.is_empty() {
+            default_download_dir()
+        } else {
+            let p = PathBuf::from(trimmed);
+            let _ = std::fs::create_dir_all(&p);
+            p
+        };
+        if let Ok(mut clip) = entry.shared.clip.lock() {
+            clip.download_dir = next;
+        }
+    }
+    Ok(())
+}
+
+#[tauri::command]
+pub fn rdp_get_default_download_dir() -> String {
+    default_download_dir().display().to_string()
+}
