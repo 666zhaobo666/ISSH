@@ -64,6 +64,7 @@ import {
   writeRdpTouchMode,
 } from '../utils/rdpGpuRenderer';
 import { RdpAudioPlayer } from '../utils/rdpAudioPlayer';
+import { pushBackHandler } from '../utils/backStack';
 import { isTouchDevice } from '../utils/touchEnv';
 import {
   checkLocalDirExists,
@@ -361,6 +362,14 @@ export function RdpPane({
   const zoomRef = useRef(1);
   const panRef = useRef({ x: 0, y: 0 });
   const [mobileDockCollapsed, setMobileDockCollapsed] = useState(true);
+  const [pillPos, setPillPos] = useState<{ x: number; y: number } | null>(null);
+  const pillDragRef = useRef<{
+    startX: number;
+    startY: number;
+    origX: number;
+    origY: number;
+    moved: boolean;
+  } | null>(null);
   const [mobileKeyboardFocused, setMobileKeyboardFocused] = useState(false);
   const [mobileKeysOpen, setMobileKeysOpen] = useState(false);
   const [rightClickRing, setRightClickRing] = useState<{ x: number; y: number } | null>(null);
@@ -472,6 +481,15 @@ export function RdpPane({
       unlisten?.();
     };
   }, [standalone, touchModeEnv]);
+
+  // Android system Back gesture/button exits fullscreen RDP cleanly
+  useEffect(() => {
+    if (!touchModeEnv || !active || !onCloseTab) return;
+    return pushBackHandler(() => {
+      onCloseTab();
+      return true;
+    });
+  }, [touchModeEnv, active, onCloseTab]);
 
   // Mobile True Immersive Fullscreen + Android LAN network binding for FreeRDP TCP+UDP 3389
   useEffect(() => {
@@ -2397,17 +2415,29 @@ export function RdpPane({
                 {errorMsg}
               </p>
             )}
-            {status !== 'connecting' && (
-              <button
-                type="button"
-                onClick={() => setConnectSeq((n) => n + 1)}
-                className="jelly-press mt-1 flex items-center gap-1.5 rounded-lg bg-emerald-500 px-4 py-2 text-xs font-medium hover:bg-emerald-400"
-                style={{ color: '#ffffff' }}
-              >
-                <RefreshCw className="h-3.5 w-3.5" />
-                <span>重新连接</span>
-              </button>
-            )}
+            <div className="mt-1 flex items-center gap-2.5">
+              {status !== 'connecting' && (
+                <button
+                  type="button"
+                  onClick={() => setConnectSeq((n) => n + 1)}
+                  className="jelly-press flex items-center gap-1.5 rounded-lg bg-emerald-500 px-4 py-2 text-xs font-medium hover:bg-emerald-400"
+                  style={{ color: '#ffffff' }}
+                >
+                  <RefreshCw className="h-3.5 w-3.5" />
+                  <span>重新连接</span>
+                </button>
+              )}
+              {onCloseTab && (
+                <button
+                  type="button"
+                  onClick={onCloseTab}
+                  className="jelly-press flex items-center gap-1.5 rounded-lg border border-white/15 bg-white/10 px-4 py-2 text-xs font-medium text-slate-200 hover:bg-white/20"
+                >
+                  <X className="h-3.5 w-3.5" />
+                  <span>{status === 'connecting' ? '取消退出' : '退出'}</span>
+                </button>
+              )}
+            </div>
           </div>
         )}
 
@@ -2472,9 +2502,9 @@ export function RdpPane({
         </div>
       )}
 
-      {/* Mobile / Tablet Minimalist Top Floating Control Bar (collapses to top-center •••) */}
-      {touchModeEnv && status === 'connected' && (
-        <div className="pointer-events-none absolute inset-x-0 top-1.5 z-40 flex flex-col items-center px-3">
+      {/* Mobile / Tablet Minimalist Floating Control Bar (floats over entire screen, never squeezes viewport) */}
+      {touchModeEnv && (
+        <>
           {/* Hidden Direct Native Keyboard Proxy */}
           <input
             ref={imeInputRef}
@@ -2527,14 +2557,61 @@ export function RdpPane({
           {mobileDockCollapsed ? (
             <button
               type="button"
-              onClick={() => setMobileDockCollapsed(false)}
-              className="pointer-events-auto flex h-6 items-center justify-center rounded-full border border-white/15 bg-black/55 px-3 text-slate-200 shadow-lg backdrop-blur-md active:scale-95"
-              title="展开工具栏"
+              onTouchStart={(e) => {
+                e.stopPropagation();
+                const t = e.touches[0];
+                if (!t) return;
+                const rect = e.currentTarget.getBoundingClientRect();
+                pillDragRef.current = {
+                  startX: t.clientX,
+                  startY: t.clientY,
+                  origX: rect.left,
+                  origY: rect.top,
+                  moved: false,
+                };
+              }}
+              onTouchMove={(e) => {
+                e.stopPropagation();
+                const drag = pillDragRef.current;
+                const t = e.touches[0];
+                if (!drag || !t) return;
+                const dx = t.clientX - drag.startX;
+                const dy = t.clientY - drag.startY;
+                if (Math.hypot(dx, dy) > 8) {
+                  drag.moved = true;
+                }
+                if (drag.moved) {
+                  const maxX = Math.max(8, window.innerWidth - 52);
+                  const maxY = Math.max(8, window.innerHeight - 36);
+                  setPillPos({
+                    x: Math.max(8, Math.min(maxX, Math.round(drag.origX + dx))),
+                    y: Math.max(8, Math.min(maxY, Math.round(drag.origY + dy))),
+                  });
+                }
+              }}
+              onTouchEnd={(e) => {
+                e.stopPropagation();
+                const drag = pillDragRef.current;
+                pillDragRef.current = null;
+                if (drag && !drag.moved) {
+                  setMobileDockCollapsed(false);
+                }
+              }}
+              onClick={() => {
+                if (!pillDragRef.current) setMobileDockCollapsed(false);
+              }}
+              style={
+                pillPos
+                  ? { left: `${pillPos.x}px`, top: `${pillPos.y}px` }
+                  : { left: '50%', top: '6px', transform: 'translateX(-50%)' }
+              }
+              className="fixed z-50 flex h-7 items-center justify-center rounded-full border border-white/20 bg-black/60 px-3 text-slate-100 shadow-xl backdrop-blur-md touch-none"
+              title="拖动可移动，点击展开工具栏"
             >
               <MoreHorizontal className="h-4 w-4" />
             </button>
           ) : (
-            <div className="pointer-events-auto flex items-center gap-1 rounded-full border border-white/15 bg-[#101622]/90 px-2 py-1 text-[11px] text-slate-200 shadow-2xl backdrop-blur-md">
+            <div className="fixed left-1/2 top-2 z-50 flex -translate-x-1/2 items-center gap-1 rounded-full border border-white/15 bg-[#101622]/92 px-2 py-1 text-[11px] text-slate-200 shadow-2xl backdrop-blur-md">
               {/* 1. 触控板 / 直触切换 */}
               <button
                 type="button"
@@ -2617,7 +2694,7 @@ export function RdpPane({
                 </button>
               )}
 
-              {/* 收起为顶部三个点 */}
+              {/* 收起为可拖动三个点 */}
               <button
                 type="button"
                 onClick={() => setMobileDockCollapsed(true)}
@@ -2628,7 +2705,7 @@ export function RdpPane({
               </button>
             </div>
           )}
-        </div>
+        </>
       )}
 
       <RemoteTransferModal
