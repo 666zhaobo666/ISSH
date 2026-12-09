@@ -1,4 +1,5 @@
 mod local_pty;
+mod local_utils;
 mod desktop_shell;
 mod metrics;
 #[cfg(target_os = "windows")]
@@ -7,7 +8,6 @@ mod protocols;
 mod rdp;
 mod sftp;
 mod ssh;
-pub mod stream_host;
 
 use local_pty::LocalPtyManager;
 use protocols::ProtocolManager;
@@ -187,26 +187,11 @@ fn shutdown_background_services(app: &tauri::AppHandle) {
     let app = app.clone();
     let rdp_mgr = app.state::<rdp::RdpManager>();
     tauri::async_runtime::block_on(rdp_mgr.disconnect_all());
-    let stream_mgr = app.state::<stream_host::StreamHostManager>();
-    tauri::async_runtime::block_on(stream_mgr.stop_all());
 }
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     let _ = rustls::crypto::ring::default_provider().install_default();
-
-    // WebView2: expose real LAN IPs in WebRTC ICE candidates (Chromium hides them behind
-    // unresolvable mDNS `.local` names by default, which breaks same-LAN P2P with webrtc-rs host).
-    #[cfg(target_os = "windows")]
-    {
-        let extra = "--disable-features=WebRtcHideLocalIpsWithMdns";
-        let merged = match std::env::var("WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS") {
-            Ok(cur) if !cur.contains(extra) => format!("{cur} {extra}"),
-            Ok(cur) => cur,
-            Err(_) => extra.to_string(),
-        };
-        std::env::set_var("WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS", merged);
-    }
 
     let builder = tauri::Builder::default()
         .plugin(tauri_plugin_process::init())
@@ -214,8 +199,7 @@ pub fn run() {
         .manage(rdp::RdpManager::default())
         .manage(LocalPtyManager::default())
         .manage(ProtocolManager::default())
-        .manage(desktop_shell::ShellPrefs::default())
-        .manage(stream_host::StreamHostManager::new());
+        .manage(desktop_shell::ShellPrefs::default());
 
     #[cfg(not(mobile))]
     let builder = builder
@@ -331,26 +315,10 @@ pub fn run() {
             rdp::rdp_download_selected_files,
             rdp::rdp_set_download_dir,
             rdp::rdp_get_default_download_dir,
-            stream_host::stream_host_get_info,
-            stream_host::stream_host_start,
-            stream_host::stream_host_stop,
-            stream_host::stream_send_wol,
-            stream_host::stream_get_system_infra,
-            stream_host::stream_install_service,
-            stream_host::stream_uninstall_service,
-            stream_host::stream_get_display_capabilities,
-            stream_host::stream_client_ensure_ready,
-            stream_host::stream_client_check_pair,
-            stream_host::stream_client_start_pair,
-            stream_host::stream_client_launch,
-            stream_host::stream_client_set_bounds,
-            stream_host::stream_client_focus,
-            stream_host::stream_client_stop,
-            stream_host::stream_get_default_download_dir,
-            stream_host::local_expand_paths,
-            stream_host::local_read_file_base64,
-            stream_host::local_check_dir_exists,
-            stream_host::local_save_downloaded_file,
+            local_utils::local_get_display_capabilities,
+            local_utils::local_expand_paths,
+            local_utils::local_read_file_base64,
+            local_utils::local_check_dir_exists,
             desktop_shell::app_set_close_to_tray,
             desktop_shell::app_get_autostart,
             desktop_shell::app_set_autostart,

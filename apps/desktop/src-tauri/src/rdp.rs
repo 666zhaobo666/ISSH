@@ -1769,8 +1769,8 @@ pub async fn rdp_connect(
     let (resolved_user, resolved_domain) =
         split_user_domain(&params.username, params.domain.as_deref());
     let port = if params.port == 0 { 3389 } else { params.port };
-    let width = params.width.clamp(640, 3840) & !1; // even width required by some RDP servers
-    let height = params.height.clamp(480, 2160) & !1;
+    let width = params.width.clamp(480, 3840) & !1; // even width required by some RDP servers
+    let height = params.height.clamp(480, 3840) & !1;
     let session_id = format!("rdp-{}", Uuid::new_v4());
 
     let flight_key = format!("{}:{}", sanitize_host(&params.host), port);
@@ -2309,7 +2309,7 @@ pub async fn rdp_connect(
                                 scale_factor,
                             } => {
                                 let w = req_w.clamp(200, 8192) & !1;
-                                let h = req_h.clamp(200, 8192);
+                                let h = req_h.clamp(200, 8192) & !1;
                                 let sf = scale_factor.filter(|&s| (100..=500).contains(&s));
                                 match active_stage.encode_resize(w, h, sf, None) {
                                     Some(Ok(frame)) if !frame.is_empty() => {

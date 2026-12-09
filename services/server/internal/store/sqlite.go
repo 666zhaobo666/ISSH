@@ -2,7 +2,6 @@ package store
 
 import (
 	"database/sql"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"strings"
@@ -120,33 +119,12 @@ func (s *SQLiteStore) migrate() error {
 			expires_at INTEGER NOT NULL DEFAULT 0,
 			created_at INTEGER NOT NULL
 		);`,
-		`CREATE TABLE IF NOT EXISTS stream_devices (
-			device_id TEXT PRIMARY KEY,
-			user_id TEXT NOT NULL,
-			name TEXT NOT NULL DEFAULT '',
-			os_type TEXT NOT NULL DEFAULT 'windows',
-			gpu_name TEXT NOT NULL DEFAULT '',
-			width INTEGER NOT NULL DEFAULT 1920,
-			height INTEGER NOT NULL DEFAULT 1080,
-			refresh_rate INTEGER NOT NULL DEFAULT 60,
-			monitor_count INTEGER NOT NULL DEFAULT 1,
-			mac_address TEXT NOT NULL DEFAULT '',
-			local_ips TEXT NOT NULL DEFAULT '[]',
-			access_hash TEXT NOT NULL DEFAULT '',
-			last_seen_at INTEGER NOT NULL DEFAULT 0,
-			created_at INTEGER NOT NULL,
-			updated_at INTEGER NOT NULL
-		);`,
-		`CREATE INDEX IF NOT EXISTS idx_stream_devices_user ON stream_devices(user_id, updated_at DESC);`,
 	}
 	for _, st := range stmts {
 		if _, err := s.db.Exec(st); err != nil {
 			return err
 		}
 	}
-	// Idempotent column migrations for existing databases
-	_, _ = s.db.Exec(`ALTER TABLE stream_devices ADD COLUMN monitor_count INTEGER NOT NULL DEFAULT 1`)
-	_, _ = s.db.Exec(`ALTER TABLE stream_devices ADD COLUMN mac_address TEXT NOT NULL DEFAULT ''`)
 	return nil
 }
 
@@ -722,108 +700,4 @@ func (s *SQLiteStore) GetAdminStats() (*AdminStats, error) {
 	_ = s.db.QueryRow(`SELECT COUNT(*) FROM audit_logs`).Scan(&st.AuditLogCount)
 	_ = s.db.QueryRow(`SELECT COUNT(*) FROM banned_ips`).Scan(&st.BannedIPCount)
 	return st, nil
-}
-
-func (s *SQLiteStore) UpsertStreamDevice(d *StreamDevice) error {
-	now := time.Now().UnixMilli()
-	if d.CreatedAt == 0 {
-		d.CreatedAt = now
-	}
-	if d.LastSeenAt == 0 {
-		d.LastSeenAt = now
-	}
-	d.UpdatedAt = now
-	if d.MonitorCount <= 0 {
-		d.MonitorCount = 1
-	}
-	ips := d.LocalIPs
-	if ips == nil {
-		ips = []string{}
-	}
-	ipsJSON, _ := json.Marshal(ips)
-	_, err := s.db.Exec(
-		`INSERT INTO stream_devices (
-			device_id, user_id, name, os_type, gpu_name, width, height, refresh_rate,
-			monitor_count, mac_address, local_ips, access_hash, last_seen_at, created_at, updated_at
-		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-		ON CONFLICT(device_id) DO UPDATE SET
-			user_id = excluded.user_id,
-			name = excluded.name,
-			os_type = excluded.os_type,
-			gpu_name = excluded.gpu_name,
-			width = excluded.width,
-			height = excluded.height,
-			refresh_rate = excluded.refresh_rate,
-			monitor_count = excluded.monitor_count,
-			mac_address = CASE WHEN excluded.mac_address != '' THEN excluded.mac_address ELSE stream_devices.mac_address END,
-			local_ips = excluded.local_ips,
-			access_hash = CASE WHEN excluded.access_hash != '' THEN excluded.access_hash ELSE stream_devices.access_hash END,
-			last_seen_at = excluded.last_seen_at,
-			updated_at = excluded.updated_at`,
-		d.DeviceID, d.UserID, d.Name, d.OSType, d.GPUName, d.Width, d.Height, d.RefreshRate,
-		d.MonitorCount, d.MacAddress, string(ipsJSON), d.AccessHash, d.LastSeenAt, d.CreatedAt, d.UpdatedAt,
-	)
-	return err
-}
-
-func scanStreamDevice(row interface{ Scan(...any) error }) (*StreamDevice, error) {
-	d := &StreamDevice{}
-	var ipsRaw string
-	err := row.Scan(
-		&d.DeviceID, &d.UserID, &d.Name, &d.OSType, &d.GPUName,
-		&d.Width, &d.Height, &d.RefreshRate, &d.MonitorCount, &d.MacAddress,
-		&ipsRaw, &d.AccessHash, &d.LastSeenAt, &d.CreatedAt, &d.UpdatedAt,
-	)
-	if errors.Is(err, sql.ErrNoRows) {
-		return nil, ErrNotFound
-	}
-	if err != nil {
-		return nil, err
-	}
-	_ = json.Unmarshal([]byte(ipsRaw), &d.LocalIPs)
-	if d.LocalIPs == nil {
-		d.LocalIPs = []string{}
-	}
-	d.HasAccess = d.AccessHash != ""
-	return d, nil
-}
-
-func (s *SQLiteStore) GetStreamDevice(deviceID string) (*StreamDevice, error) {
-	row := s.db.QueryRow(
-		`SELECT device_id, user_id, name, os_type, gpu_name, width, height, refresh_rate,
-		        monitor_count, mac_address, local_ips, access_hash, last_seen_at, created_at, updated_at
-		 FROM stream_devices WHERE device_id = ?`, deviceID,
-	)
-	return scanStreamDevice(row)
-}
-
-func (s *SQLiteStore) ListStreamDevicesByUser(userID string) ([]*StreamDevice, error) {
-	rows, err := s.db.Query(
-		`SELECT device_id, user_id, name, os_type, gpu_name, width, height, refresh_rate,
-		        monitor_count, mac_address, local_ips, access_hash, last_seen_at, created_at, updated_at
-		 FROM stream_devices WHERE user_id = ? ORDER BY updated_at DESC`, userID,
-	)
-	if err != nil {
-		return nil, err
-	}
-	defer rows.Close()
-	out := []*StreamDevice{}
-	for rows.Next() {
-		d, err := scanStreamDevice(rows)
-		if err != nil {
-			return nil, err
-		}
-		out = append(out, d)
-	}
-	return out, nil
-}
-
-func (s *SQLiteStore) DeleteStreamDevice(userID, deviceID string) error {
-	_, err := s.db.Exec(`DELETE FROM stream_devices WHERE device_id = ? AND user_id = ?`, deviceID, userID)
-	return err
-}
-
-func (s *SQLiteStore) TouchStreamDevice(deviceID string, nowMs int64) error {
-	_, err := s.db.Exec(`UPDATE stream_devices SET last_seen_at = ? WHERE device_id = ?`, nowMs, deviceID)
-	return err
 }

@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState } from 'react';
+import { useMemo, useState } from 'react';
 import {
   ArrowUpDown,
   Copy,
@@ -13,22 +13,15 @@ import {
   Lock,
   Play,
   Plus,
-  Power,
   Search,
   Server,
   Tag,
   Trash2,
   Upload,
 } from 'lucide-react';
-import type { HostConfig, StreamDeviceInfo } from '@issh/core';
+import type { HostConfig } from '@issh/core';
 import { useDialog } from './DialogProvider';
 import { HostBadgeIcon } from './HostBadges';
-import {
-  deleteStreamDevice,
-  getStreamHostInfo,
-  streamPresenceHub,
-  triggerStreamWOL,
-} from '../transport/streamClient';
 
 const VIEW_MODE_KEY = 'issh.hosts_view_mode.v1';
 const MASK_IP_KEY = 'issh.hosts_mask_ip.v1';
@@ -106,130 +99,6 @@ export function HostsManagerPane({
       return false;
     }
   });
-  const [streamDevices, setStreamDevices] = useState<StreamDeviceInfo[]>([]);
-  const [streamPresence, setStreamPresence] = useState<Record<string, boolean>>({});
-  const [localDeviceId, setLocalDeviceId] = useState<string>('');
-  const [wolMessage, setWolMessage] = useState<string | null>(null);
-
-  useEffect(() => {
-    void getStreamHostInfo()
-      .then((info) => {
-        if (info.supported && info.deviceId) {
-          setLocalDeviceId(info.deviceId);
-        }
-      })
-      .catch(() => {});
-  }, []);
-
-  const isSelfStreamHost = (h: HostConfig) =>
-    h.protocol === 'stream' &&
-    Boolean(localDeviceId) &&
-    (h.stream?.deviceId || h.host) === localDeviceId;
-
-  const handleWakeHost = async (h: HostConfig) => {
-    const devId = h.stream?.deviceId || h.host;
-    if (!devId) return;
-    setWolMessage(`正在向「${h.name}」发送 WOL 唤醒魔术包...`);
-    try {
-      const res = await triggerStreamWOL(devId);
-      const via = [
-        res.localSent ? '本机局域网' : '',
-        res.relayedTo > 0 ? `${res.relayedTo} 台在线辅助主机` : '',
-      ]
-        .filter(Boolean)
-        .join(' + ');
-      setWolMessage(
-        `已向 ${h.name} (${res.macAddress}) 发送唤醒包${via ? `（经由 ${via}）` : ''}，请等待设备开机上线`,
-      );
-      setTimeout(() => setWolMessage(null), 5000);
-    } catch (err) {
-      setWolMessage(`唤醒失败：${err instanceof Error ? err.message : String(err)}`);
-      setTimeout(() => setWolMessage(null), 5000);
-    }
-  };
-
-  // Subscribe to real-time online/offline status & auto-discovered same-account stream devices
-  useEffect(() => {
-    const streamIds = hosts
-      .filter((h) => h.protocol === 'stream')
-      .map((h) => h.stream?.deviceId || h.host)
-      .filter(Boolean);
-    if (streamIds.length > 0) {
-      streamPresenceHub.watchDevices(streamIds);
-    }
-    return streamPresenceHub.subscribe((devs, map) => {
-      setStreamDevices(devs);
-      setStreamPresence(map);
-    });
-  }, [hosts]);
-
-  // Auto-merge same-account registered PCs into the host list under the dedicated "串流" group
-  const mergedHosts = useMemo<HostConfig[]>(() => {
-    const seenStreamIds = new Set<string>();
-    const normalized: HostConfig[] = hosts.map((h) => {
-      if (h.protocol === 'stream') {
-        const devId = h.stream?.deviceId || h.host;
-        if (devId) seenStreamIds.add(devId);
-        return {
-          ...h,
-          group: h.group?.trim() || '串流',
-          osType: h.osType?.trim() || 'windows',
-        };
-      }
-      return h;
-    });
-
-    // Deduplicate cloud stream devices by MAC address (prefer online, then most recently seen)
-    const dedupedByMac = new Map<string, StreamDeviceInfo>();
-    const noMacDevices: StreamDeviceInfo[] = [];
-    for (const dev of streamDevices) {
-      if (!dev.deviceId) continue;
-      const macKey = (dev.macAddress || '').trim().toUpperCase();
-      if (!macKey) {
-        noMacDevices.push(dev);
-        continue;
-      }
-      const prev = dedupedByMac.get(macKey);
-      if (!prev) {
-        dedupedByMac.set(macKey, dev);
-      } else {
-        const prevOnline = Boolean(streamPresence[prev.deviceId] ?? prev.online);
-        const curOnline = Boolean(streamPresence[dev.deviceId] ?? dev.online);
-        const prevTs = prev.updatedAt || prev.lastSeenAt || 0;
-        const curTs = dev.updatedAt || dev.lastSeenAt || 0;
-        if ((curOnline && !prevOnline) || (curOnline === prevOnline && curTs > prevTs)) {
-          dedupedByMac.set(macKey, dev);
-        }
-      }
-    }
-    const uniqueStreamDevices = [...dedupedByMac.values(), ...noMacDevices];
-
-    const autoEntries: HostConfig[] = [];
-    for (const dev of uniqueStreamDevices) {
-      if (!dev.deviceId || seenStreamIds.has(dev.deviceId)) continue;
-      seenStreamIds.add(dev.deviceId);
-      const now = dev.updatedAt || dev.lastSeenAt || Date.now();
-      autoEntries.push({
-        id: `auto-stream-${dev.deviceId}`,
-        name: dev.name || dev.deviceId,
-        protocol: 'stream',
-        host: dev.deviceId,
-        port: 47989,
-        username: dev.gpuName || dev.osType || 'Windows',
-        osType: dev.osType || 'windows',
-        group: '串流',
-        auth: { type: 'auto' },
-        stream: {
-          deviceId: dev.deviceId,
-          targetFps: dev.refreshRate || 60,
-        },
-        createdAt: now,
-        updatedAt: now,
-      });
-    }
-
-    return [...autoEntries, ...normalized];
-  }, [hosts, streamDevices, streamPresence]);
 
   const [sortBy, setSortBy] = useState<'default' | 'name' | 'group'>('default');
 
@@ -285,31 +154,27 @@ export function HostsManagerPane({
 
   const groups = useMemo(() => {
     const map = new Map<string, number>();
-    for (const h of mergedHosts) {
+    for (const h of hosts) {
       const g = h.group?.trim() || '未分组';
       map.set(g, (map.get(g) ?? 0) + 1);
     }
-    return Array.from(map.entries()).sort((a, b) => {
-      if (a[0] === '串流') return -1;
-      if (b[0] === '串流') return 1;
-      return a[0].localeCompare(b[0]);
-    });
-  }, [mergedHosts]);
+    return Array.from(map.entries()).sort((a, b) => a[0].localeCompare(b[0]));
+  }, [hosts]);
 
   const allTags = useMemo(() => {
     const map = new Map<string, number>();
-    for (const h of mergedHosts) {
+    for (const h of hosts) {
       for (const t of h.tags ?? []) {
         const clean = t.trim();
         if (clean) map.set(clean, (map.get(clean) ?? 0) + 1);
       }
     }
     return Array.from(map.entries()).sort((a, b) => b[1] - a[1]);
-  }, [mergedHosts]);
+  }, [hosts]);
 
   const filtered = useMemo(() => {
     const q = query.trim().toLowerCase();
-    const list = mergedHosts.filter((h) => {
+    const list = hosts.filter((h) => {
       const g = h.group?.trim() || '未分组';
       if (selectedGroup !== '__ALL__' && g !== selectedGroup) return false;
       if (selectedTag && !(h.tags ?? []).includes(selectedTag)) return false;
@@ -331,7 +196,7 @@ export function HostsManagerPane({
       );
     }
     return list;
-  }, [mergedHosts, query, selectedGroup, selectedTag, sortBy]);
+  }, [hosts, query, selectedGroup, selectedTag, sortBy]);
 
   return (
     <div className="flex h-full flex-col bg-[#090d14] p-4 text-xs text-slate-200">
@@ -418,7 +283,7 @@ export function HostsManagerPane({
             >
               <span>全部</span>
               <span className="rounded-full bg-black/25 px-1.5 text-[10px] opacity-80">
-                {mergedHosts.length}
+                {hosts.length}
               </span>
             </button>
             {groups.map(([g, count]) => (
@@ -526,20 +391,6 @@ export function HostsManagerPane({
         )}
       </div>
 
-      {/* WOL feedback banner */}
-      {wolMessage && (
-        <div className="mb-2 flex items-center justify-between rounded-lg border border-sky-500/30 bg-sky-500/10 px-3 py-1.5 text-xs text-sky-200">
-          <span>{wolMessage}</span>
-          <button
-            type="button"
-            onClick={() => setWolMessage(null)}
-            className="ml-2 text-sky-300 hover:text-white"
-          >
-            ✕
-          </button>
-        </div>
-      )}
-
       {/* Host List / Cards */}
       {filtered.length === 0 ? (
         <div className="flex flex-1 flex-col items-center justify-center gap-3 rounded-xl border border-dashed border-white/10 text-slate-500">
@@ -548,75 +399,36 @@ export function HostsManagerPane({
         </div>
       ) : viewMode === 'list' ? (
         <div className="min-h-0 flex-1 space-y-1.5 overflow-y-auto">
-          {filtered.map((h) => {
-            const isSelf = isSelfStreamHost(h);
-            return (
+          {filtered.map((h) => (
             <div
               key={h.id}
-              onDoubleClick={() => {
-                if (!isSelf) onConnect(h);
-              }}
-              className={`group flex items-center justify-between gap-3 rounded-xl border px-3.5 py-2.5 transition ${
-                isSelf
-                  ? 'border-white/10 bg-[#0e1420] opacity-75'
-                  : 'border-white/10 bg-[#0e1420] hover:border-emerald-500/40 hover:bg-[#111827]'
-              }`}
+              onDoubleClick={() => onConnect(h)}
+              className="group flex items-center justify-between gap-3 rounded-xl border border-white/10 bg-[#0e1420] px-3.5 py-2.5 transition hover:border-emerald-500/40 hover:bg-[#111827]"
             >
               <div className="flex min-w-0 flex-1 items-center gap-3">
                 <HostBadgeIcon host={h} size="sm" />
                 <div className="min-w-0 flex-1 sm:w-44 sm:flex-none">
                   <div className="flex items-center gap-1.5">
                     <span className="truncate font-semibold text-white">{h.name}</span>
-                    {isSelf && (
-                      <span className="shrink-0 rounded bg-sky-500/20 px-1.5 py-0.5 text-[10px] font-medium text-sky-300">
-                        本机
-                      </span>
-                    )}
                   </div>
                   <div className="truncate text-[11px] text-slate-400">{h.username}</div>
                 </div>
                 <div className="hidden min-w-0 flex-1 truncate font-mono text-[11.5px] text-slate-300 md:block">
-                  {h.protocol === 'stream' ? (
-                    <span className="inline-flex items-center gap-1.5">
-                      <span
-                        className={`h-2 w-2 rounded-full ${
-                          streamPresence[h.stream?.deviceId || h.host]
-                            ? 'bg-emerald-400'
-                            : 'bg-slate-500'
-                        }`}
-                      />
-                      <span
-                        className={
-                          streamPresence[h.stream?.deviceId || h.host]
-                            ? 'text-emerald-300'
-                            : 'text-slate-500'
-                        }
-                      >
-                        {streamPresence[h.stream?.deviceId || h.host] ? '在线' : '离线'}
-                      </span>
-                      <span className="text-slate-400">· {h.stream?.deviceId || h.host}</span>
-                    </span>
-                  ) : (
-                    <>
-                      {maskHostAddr(h.host, maskIp)}
-                      {h.port !== 22 ? `:${h.port}` : ''}
-                    </>
-                  )}
+                  {maskHostAddr(h.host, maskIp)}
+                  {h.port !== 22 ? `:${h.port}` : ''}
                 </div>
                 <span
                   className={`hidden shrink-0 rounded px-1.5 py-0.5 font-mono text-[10px] font-semibold sm:inline-block ${
                     h.protocol === 'rdp'
                       ? 'bg-indigo-500/20 text-indigo-300'
-                      : h.protocol === 'stream'
-                        ? 'bg-emerald-500/20 text-emerald-300'
-                        : h.protocol === 'telnet'
-                          ? 'bg-amber-500/15 text-amber-300'
-                          : h.protocol === 'serial'
-                            ? 'bg-cyan-500/15 text-cyan-300'
-                            : 'bg-sky-500/15 text-sky-300'
+                      : h.protocol === 'telnet'
+                        ? 'bg-amber-500/15 text-amber-300'
+                        : h.protocol === 'serial'
+                          ? 'bg-cyan-500/15 text-cyan-300'
+                          : 'bg-sky-500/15 text-sky-300'
                   }`}
                 >
-                  {h.protocol === 'stream' ? '串流' : (h.protocol ?? 'ssh').toUpperCase()}
+                  {(h.protocol ?? 'ssh').toUpperCase()}
                 </span>
                 <span className="hidden shrink-0 rounded bg-white/5 px-1.5 py-0.5 text-[10px] text-slate-400 lg:inline-block">
                   {h.group?.trim() || '未分组'}
@@ -657,55 +469,25 @@ export function HostsManagerPane({
                 >
                   <Trash2 className="h-3.5 w-3.5" />
                 </button>
-                {isSelf ? (
-                  <button
-                    type="button"
-                    disabled
-                    className="ml-1 flex shrink-0 cursor-not-allowed items-center gap-1 whitespace-nowrap rounded-md border border-white/10 bg-white/5 px-2.5 py-1 text-[11px] font-medium text-slate-500"
-                    title="当前为本机，不可连接自身"
-                  >
-                    本机
-                  </button>
-                ) : h.protocol === 'stream' && !streamPresence[h.stream?.deviceId || h.host] ? (
-                  <button
-                    type="button"
-                    onClick={() => void handleWakeHost(h)}
-                    className="jelly-press ml-1 flex shrink-0 items-center gap-1 whitespace-nowrap rounded-md border border-amber-500/40 bg-amber-500/15 px-2.5 py-1 text-[11px] font-medium text-amber-300 transition hover:bg-amber-500 hover:text-slate-950"
-                    title="通过 Wake-on-LAN 远程唤醒开机"
-                  >
-                    <Power className="h-3 w-3 shrink-0" />
-                    唤醒
-                  </button>
-                ) : (
-                  <button
-                    type="button"
-                    onClick={() => onConnect(h)}
-                    className="jelly-press ml-1 flex shrink-0 items-center gap-1 whitespace-nowrap rounded-md border border-emerald-500/40 bg-emerald-500/20 px-2.5 py-1 text-[11px] font-medium text-emerald-300 transition hover:bg-emerald-500 hover:text-white"
-                  >
-                    <Play className="h-3 w-3 shrink-0" />
-                    连接
-                  </button>
-                )}
+                <button
+                  type="button"
+                  onClick={() => onConnect(h)}
+                  className="jelly-press ml-1 flex shrink-0 items-center gap-1 whitespace-nowrap rounded-md border border-emerald-500/40 bg-emerald-500/20 px-2.5 py-1 text-[11px] font-medium text-emerald-300 transition hover:bg-emerald-500 hover:text-white"
+                >
+                  <Play className="h-3 w-3 shrink-0" />
+                  连接
+                </button>
               </div>
             </div>
-            );
-          })}
+          ))}
         </div>
       ) : (
         <div className="grid grid-cols-[repeat(auto-fill,minmax(270px,1fr))] content-start gap-3 overflow-y-auto">
-          {filtered.map((h) => {
-            const isSelf = isSelfStreamHost(h);
-            return (
+          {filtered.map((h) => (
             <div
               key={h.id}
-              onDoubleClick={() => {
-                if (!isSelf) onConnect(h);
-              }}
-              className={`group flex flex-col justify-between rounded-xl border p-3.5 transition ${
-                isSelf
-                  ? 'border-white/10 bg-[#0e1420] opacity-75'
-                  : 'border-white/10 bg-[#0e1420] hover:border-sky-500/40 hover:bg-[#111827]'
-              }`}
+              onDoubleClick={() => onConnect(h)}
+              className="group flex flex-col justify-between rounded-xl border border-white/10 bg-[#0e1420] p-3.5 transition hover:border-sky-500/40 hover:bg-[#111827]"
             >
               <div>
                 <div className="flex items-start justify-between gap-2">
@@ -721,34 +503,6 @@ export function HostsManagerPane({
                             RDP
                           </span>
                         )}
-                        {h.protocol === 'stream' && (
-                          <>
-                            <span className="shrink-0 rounded bg-emerald-500/20 px-1.5 py-0.5 text-[9.5px] font-semibold text-emerald-300">
-                              串流
-                            </span>
-                            {isSelf && (
-                              <span className="shrink-0 rounded bg-sky-500/20 px-1.5 py-0.5 text-[9.5px] font-semibold text-sky-300">
-                                本机
-                              </span>
-                            )}
-                            <span
-                              className={`inline-flex shrink-0 items-center gap-1 rounded px-1.5 py-0.5 text-[9.5px] font-medium ${
-                                streamPresence[h.stream?.deviceId || h.host]
-                                  ? 'bg-emerald-500/15 text-emerald-300'
-                                  : 'bg-white/5 text-slate-400'
-                              }`}
-                            >
-                              <span
-                                className={`h-1.5 w-1.5 rounded-full ${
-                                  streamPresence[h.stream?.deviceId || h.host]
-                                    ? 'bg-emerald-400'
-                                    : 'bg-slate-500'
-                                }`}
-                              />
-                              {streamPresence[h.stream?.deviceId || h.host] ? '在线' : '离线'}
-                            </span>
-                          </>
-                        )}
                         {h.protocol === 'telnet' && (
                           <span className="shrink-0 rounded bg-amber-500/15 px-1.5 py-0.5 font-mono text-[9.5px] font-semibold text-amber-300">
                             TELNET
@@ -761,9 +515,7 @@ export function HostsManagerPane({
                         )}
                       </div>
                       <div className="truncate font-mono text-[11px] text-slate-400">
-                        {h.protocol === 'stream'
-                          ? `${h.stream?.deviceId || h.host} · ${h.stream?.targetFps ?? 60}Hz`
-                          : `${h.username}@${maskHostAddr(h.host, maskIp)}:${h.port}`}
+                        {h.username}@{maskHostAddr(h.host, maskIp)}:{h.port}
                       </div>
                     </div>
                   </div>
@@ -791,9 +543,7 @@ export function HostsManagerPane({
               {/* Actions */}
               <div className="mt-3 flex items-center justify-between gap-2 border-t border-white/5 pt-2.5">
                 <span className="flex min-w-0 items-center gap-1 truncate text-[10px] text-slate-500">
-                  {h.protocol === 'stream' ? (
-                    <span className="truncate">{h.username || 'Windows'}</span>
-                  ) : h.auth.type === 'password' ? (
+                  {h.auth.type === 'password' ? (
                     <>
                       <Lock className="h-3 w-3 shrink-0" /> 密码
                     </>
@@ -809,47 +559,32 @@ export function HostsManagerPane({
                 </span>
 
                 <div className="flex shrink-0 items-center gap-1">
-                  {!h.id.startsWith('auto-stream-') && (
-                    <>
-                      <button
-                        type="button"
-                        onClick={() => onEditHost(h)}
-                        className="rounded p-1 text-slate-400 hover:bg-white/10 hover:text-white"
-                        title="编辑"
-                      >
-                        <Edit2 className="h-3.5 w-3.5" />
-                      </button>
-                      <button
-                        type="button"
-                        onClick={() => onDuplicateHost(h)}
-                        className="rounded p-1 text-slate-400 hover:bg-white/10 hover:text-white"
-                        title="复制配置"
-                      >
-                        <Copy className="h-3.5 w-3.5" />
-                      </button>
-                    </>
-                  )}
+                  <button
+                    type="button"
+                    onClick={() => onEditHost(h)}
+                    className="rounded p-1 text-slate-400 hover:bg-white/10 hover:text-white"
+                    title="编辑"
+                  >
+                    <Edit2 className="h-3.5 w-3.5" />
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => onDuplicateHost(h)}
+                    className="rounded p-1 text-slate-400 hover:bg-white/10 hover:text-white"
+                    title="复制配置"
+                  >
+                    <Copy className="h-3.5 w-3.5" />
+                  </button>
                   <button
                     type="button"
                     onClick={() => {
-                      const isAuto = h.id.startsWith('auto-stream-');
                       void confirm({
-                        title: isAuto ? '移除云端设备' : '删除主机',
-                        message: isAuto
-                          ? `确定从账号中移除串流设备「${h.name}」吗？（目标电脑再次上线时会自动恢复）`
-                          : `确定删除主机「${h.name}」吗？`,
+                        title: '删除主机',
+                        message: `确定删除主机「${h.name}」吗？`,
                         confirmText: '删除',
                         danger: true,
                       }).then((ok) => {
-                        if (!ok) return;
-                        if (isAuto) {
-                          const devId = h.stream?.deviceId || h.host;
-                          void deleteStreamDevice(devId).then(() => {
-                            setStreamDevices((prev) => prev.filter((d) => d.deviceId !== devId));
-                          });
-                        } else {
-                          onDeleteHost(h.id);
-                        }
+                        if (ok) onDeleteHost(h.id);
                       });
                     }}
                     className="rounded p-1 text-slate-400 hover:bg-white/10 hover:text-rose-400"
@@ -857,40 +592,18 @@ export function HostsManagerPane({
                   >
                     <Trash2 className="h-3.5 w-3.5" />
                   </button>
-                  {isSelf ? (
-                    <button
-                      type="button"
-                      disabled
-                      className="ml-1 flex shrink-0 cursor-not-allowed items-center gap-1 whitespace-nowrap rounded-md border border-white/10 bg-white/5 px-2.5 py-1 text-[11px] font-medium text-slate-500"
-                      title="当前为本机，不可连接自身"
-                    >
-                      本机
-                    </button>
-                  ) : h.protocol === 'stream' && !streamPresence[h.stream?.deviceId || h.host] ? (
-                    <button
-                      type="button"
-                      onClick={() => void handleWakeHost(h)}
-                      className="jelly-press ml-1 flex shrink-0 items-center gap-1 whitespace-nowrap rounded-md border border-amber-500/40 bg-amber-500/15 px-2.5 py-1 text-[11px] font-medium text-amber-300 transition hover:bg-amber-500 hover:text-slate-950"
-                      title="通过 Wake-on-LAN 远程唤醒开机"
-                    >
-                      <Power className="h-3 w-3 shrink-0" />
-                      唤醒
-                    </button>
-                  ) : (
-                    <button
-                      type="button"
-                      onClick={() => onConnect(h)}
-                      className="jelly-press ml-1 flex shrink-0 items-center gap-1 whitespace-nowrap rounded-md border border-emerald-500/40 bg-emerald-500/20 px-2.5 py-1 text-[11px] font-medium text-emerald-300 transition hover:bg-emerald-500 hover:text-white"
-                    >
-                      <Play className="h-3 w-3 shrink-0" />
-                      连接
-                    </button>
-                  )}
+                  <button
+                    type="button"
+                    onClick={() => onConnect(h)}
+                    className="jelly-press ml-1 flex shrink-0 items-center gap-1 whitespace-nowrap rounded-md border border-emerald-500/40 bg-emerald-500/20 px-2.5 py-1 text-[11px] font-medium text-emerald-300 transition hover:bg-emerald-500 hover:text-white"
+                  >
+                    <Play className="h-3 w-3 shrink-0" />
+                    连接
+                  </button>
                 </div>
               </div>
             </div>
-            );
-          })}
+          ))}
         </div>
       )}
     </div>

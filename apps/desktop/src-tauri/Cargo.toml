@@ -1,6 +1,6 @@
 [package]
 name = "issh-desktop"
-version = "0.1.58"
+version = "0.1.59"
 description = "ISSH — Modern AI SSH Workspace"
 authors = ["ISSH"]
 edition = "2021"
@@ -9,10 +9,6 @@ default-run = "issh-desktop"
 [lib]
 name = "issh_desktop_lib"
 crate-type = ["staticlib", "cdylib", "rlib"]
-
-[[bin]]
-name = "issh-agent"
-path = "src/bin/issh_agent.rs"
 
 [build-dependencies]
 tauri-build = { version = "2", features = [] }
@@ -80,8 +76,6 @@ windows = { version = "0.62", features = [
     "Win32_UI_WindowsAndMessaging",
 ] }
 yuv = "0.8"
-futures-util = "0.3"
-tokio-tungstenite = { version = "0.26", features = ["rustls-tls-webpki-roots"] }
 
 # Optimize RDP pixel/codec decoding crates even in `tauri dev` so 2K/4K 60 FPS decoding
 # runs at full native speed instead of ~30x slower unoptimized debug mode.

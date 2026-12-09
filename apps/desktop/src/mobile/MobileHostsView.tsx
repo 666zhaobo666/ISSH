@@ -7,7 +7,6 @@ import {
   MoreVertical,
   Play,
   Plus,
-  Power,
   Search,
   Server,
   Trash2,
@@ -20,7 +19,6 @@ import { HostBadgeIcon } from '../components/HostBadges';
 import { parseQuickSshTarget } from '../components/HostsManagerPane';
 import { pushBackHandler } from '../utils/backStack';
 import { useI18n } from '../i18n';
-import { streamPresenceHub, triggerStreamWOL } from '../transport/streamClient';
 
 interface MobileHostsViewProps {
   hosts: HostConfig[];
@@ -55,35 +53,6 @@ export function MobileHostsView({
       return false;
     }
   });
-  const [streamPresence, setStreamPresence] = useState<Record<string, boolean>>({});
-  const [wolBanner, setWolBanner] = useState<string | null>(null);
-
-  const handleMobileWake = async (h: HostConfig) => {
-    const devId = h.stream?.deviceId || h.host;
-    if (!devId) return;
-    setWolBanner(`正在唤醒 ${h.name}...`);
-    try {
-      const res = await triggerStreamWOL(devId);
-      setWolBanner(`已发送 WOL 唤醒包 (${res.macAddress})`);
-      setTimeout(() => setWolBanner(null), 4000);
-    } catch (err) {
-      setWolBanner(`唤醒失败: ${err instanceof Error ? err.message : String(err)}`);
-      setTimeout(() => setWolBanner(null), 4000);
-    }
-  };
-
-  useEffect(() => {
-    const streamIds = hosts
-      .filter((h) => h.protocol === 'stream')
-      .map((h) => h.stream?.deviceId || h.host)
-      .filter(Boolean);
-    if (streamIds.length > 0) {
-      streamPresenceHub.watchDevices(streamIds);
-    }
-    return streamPresenceHub.subscribe((_devs, map) => {
-      setStreamPresence(map);
-    });
-  }, [hosts]);
   const quickTarget = useMemo(() => parseQuickSshTarget(query), [query]);
   const toggleMaskIp = () => {
     setMaskIp((prev) => {
@@ -228,11 +197,6 @@ export function MobileHostsView({
 
       {/* Termius-Style Big Touch Cards */}
       <div className="min-h-0 flex-1 overflow-y-auto p-4 pb-24">
-        {wolBanner && (
-          <div className="mb-3 rounded-xl border border-sky-500/30 bg-sky-500/15 px-3.5 py-2 text-xs text-sky-200">
-            {wolBanner}
-          </div>
-        )}
         {filtered.length === 0 ? (
           <div className="flex h-full flex-col items-center justify-center gap-3 text-center text-slate-500">
             <div className="flex h-16 w-16 items-center justify-center rounded-2xl bg-white/5 text-slate-400">
@@ -268,29 +232,9 @@ export function MobileHostsView({
                       <span className="truncate text-[15px] font-semibold text-white">
                         {h.name}
                       </span>
-                      {h.protocol === 'stream' && (
-                        <span
-                          className={`inline-flex shrink-0 items-center gap-1 rounded-md px-1.5 py-0.5 text-[10px] font-medium ${
-                            streamPresence[h.stream?.deviceId || h.host]
-                              ? 'bg-emerald-500/20 text-emerald-300'
-                              : 'bg-white/5 text-slate-400'
-                          }`}
-                        >
-                          <span
-                            className={`h-1.5 w-1.5 rounded-full ${
-                              streamPresence[h.stream?.deviceId || h.host]
-                                ? 'bg-emerald-400'
-                                : 'bg-slate-500'
-                            }`}
-                          />
-                          {streamPresence[h.stream?.deviceId || h.host] ? '在线' : '离线'}
-                        </span>
-                      )}
                     </div>
                     <div className="mt-0.5 truncate font-mono text-xs text-slate-400">
-                      {h.protocol === 'stream'
-                        ? `串流 · ${h.stream?.deviceId || h.host}`
-                        : `${h.username}@${maskIp ? '•••.•••.•••.•••' : h.host}:${h.port}`}
+                      {h.username}@{maskIp ? '•••.•••.•••.•••' : h.host}:{h.port}
                     </div>
                     {h.tags && h.tags.length > 0 && (
                       <div className="mt-1.5 flex flex-wrap gap-1">
@@ -308,19 +252,6 @@ export function MobileHostsView({
                 </div>
 
                 <div className="flex shrink-0 items-center gap-1">
-                  {h.protocol === 'stream' && !streamPresence[h.stream?.deviceId || h.host] && (
-                    <button
-                      type="button"
-                      onClick={(e) => {
-                        e.stopPropagation();
-                        void handleMobileWake(h);
-                      }}
-                      className="flex h-9 items-center gap-1 rounded-xl border border-amber-500/40 bg-amber-500/15 px-2.5 text-xs font-medium text-amber-300 active:scale-95"
-                    >
-                      <Power className="h-3.5 w-3.5" />
-                      唤醒
-                    </button>
-                  )}
                   <button
                     type="button"
                     onClick={(e) => {

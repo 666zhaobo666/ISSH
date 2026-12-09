@@ -62,7 +62,7 @@ import {
   getLocalDisplayCapabilities,
   readLocalFileBase64,
   type LocalDisplayCapabilities,
-} from '../transport/streamClient';
+} from '../transport/localFsClient';
 import {
   RemoteTransferModal,
   type TransferProgressItem,
@@ -157,22 +157,40 @@ function parseResolution(
   containerH?: number
 ): { width: number; height: number } {
   const maxW = isMobileEnv ? 2560 : 3840;
-  const maxH = isMobileEnv ? 1600 : 2160;
+  const maxH = isMobileEnv ? 2560 : 2160;
 
   if (preset && preset !== 'auto' && preset !== 'window') {
     const [w, h] = preset.split('x').map(Number);
     if (w >= 640 && h >= 480) return { width: Math.min(maxW, w) & ~1, height: Math.min(maxH, h) & ~1 };
   }
 
-  // 'auto' (自动跟随窗口): use exact CSS logical viewport dimensions (like motty: e.g. 1400x807 -> 1:1 large crisp icons, 0% shrinking!)
-  if (containerW && containerH && containerW >= 200 && containerH >= 200) {
-    const w = Math.max(640, Math.min(maxW, Math.round(containerW))) & ~1;
-    const h = Math.max(480, Math.min(maxH, Math.round(containerH))) & ~1;
-    return { width: w, height: h };
+  const cw =
+    containerW && containerW >= 160 ? containerW : window.innerWidth || (isMobileEnv ? 390 : 1600);
+  const ch =
+    containerH && containerH >= 160 ? containerH : window.innerHeight || (isMobileEnv ? 844 : 900);
+
+  if (isMobileEnv) {
+    // Mobile: match exact screen aspect ratio (0% black bars in both portrait & landscape)
+    // using physical pixel density so Windows icons aren't oversized and the full desktop fits.
+    const dpr = Math.max(1, window.devicePixelRatio || 1);
+    let w = cw * dpr;
+    let h = ch * dpr;
+    const longEdge = Math.max(w, h);
+    // Guarantee at least 1600px on the long edge (enough desktop space) and cap at 2160px (smooth 60fps)
+    const targetLong = Math.max(1600, Math.min(2160, longEdge));
+    if (longEdge > 0 && Math.abs(targetLong - longEdge) > 1) {
+      const ratio = targetLong / longEdge;
+      w *= ratio;
+      h *= ratio;
+    }
+    const finalW = Math.max(480, Math.min(maxW, Math.round(w))) & ~1;
+    const finalH = Math.max(480, Math.min(maxH, Math.round(h))) & ~1;
+    return { width: finalW, height: finalH };
   }
 
-  const w = Math.max(800, Math.min(maxW, Math.round(window.innerWidth || 1600))) & ~1;
-  const h = Math.max(600, Math.min(maxH, Math.round(window.innerHeight || 900))) & ~1;
+  // Desktop 'auto' (自动跟随窗口): use exact CSS logical viewport dimensions (1:1 crisp icons)
+  const w = Math.max(640, Math.min(maxW, Math.round(cw))) & ~1;
+  const h = Math.max(480, Math.min(maxH, Math.round(ch))) & ~1;
   return { width: w || 1600, height: h || 900 };
 }
 
@@ -267,14 +285,17 @@ export function RdpPane({
       cursorShadow: r?.cursorShadow ?? base.cursorShadow,
     };
   });
+  const touchModeEnv = isMobile || isTouchDevice();
   const [activeResPreset, setActiveResPreset] = useState<string>(() => {
-    if (host.rdp?.resolution) return host.rdp.resolution;
+    const key = touchModeEnv ? `issh.rdp_res_mobile.${host.id}` : `issh.rdp_res.${host.id}`;
     try {
-      const saved = localStorage.getItem(`issh.rdp_res.${host.id}`);
+      const saved = localStorage.getItem(key);
       if (saved) return saved;
     } catch {
       // ignore
     }
+    // On mobile always default to 'auto' so phone screen ratio & orientation hot-resize work out of the box
+    if (!touchModeEnv && host.rdp?.resolution) return host.rdp.resolution;
     return 'auto';
   });
   const [localDisplayCaps, setLocalDisplayCaps] = useState<LocalDisplayCapabilities | null>(null);
@@ -305,7 +326,6 @@ export function RdpPane({
   const rdpDlTimeoutRef = useRef<number | null>(null);
 
   // Mobile / Touch state (Windows App + UU 远程 dual-mode, persisted)
-  const touchModeEnv = isMobile || isTouchDevice();
   const [touchControlMode, setTouchControlMode] = useState<'trackpad' | 'direct'>(readRdpTouchMode);
   const [trackpadSensitivity, setTrackpadSensitivity] = useState<number>(() => {
     try {
@@ -445,12 +465,9 @@ export function RdpPane({
   };
 
   useEffect(() => {
-    if (host.rdp?.resolution) {
-      setActiveResPreset(host.rdp.resolution);
-      return;
-    }
+    const key = touchModeEnv ? `issh.rdp_res_mobile.${host.id}` : `issh.rdp_res.${host.id}`;
     try {
-      const saved = localStorage.getItem(`issh.rdp_res.${host.id}`);
+      const saved = localStorage.getItem(key);
       if (saved) {
         setActiveResPreset(saved);
         return;
@@ -458,29 +475,35 @@ export function RdpPane({
     } catch {
       // ignore
     }
+    if (!touchModeEnv && host.rdp?.resolution) {
+      setActiveResPreset(host.rdp.resolution);
+      return;
+    }
     setActiveResPreset('auto');
-  }, [host.id, host.rdp?.resolution]);
+  }, [host.id, host.rdp?.resolution, touchModeEnv]);
 
   const handleHotSwitchResolution = (preset: string) => {
     setResMenuOpen(false);
     setCustomResOpen(false);
+    const key = touchModeEnv ? `issh.rdp_res_mobile.${host.id}` : `issh.rdp_res.${host.id}`;
     try {
-      localStorage.setItem(`issh.rdp_res.${host.id}`, preset);
+      localStorage.setItem(key, preset);
     } catch {
       // ignore
     }
     if (preset === activeResPreset) {
       if (preset === 'auto' && sessionIdRef.current && status === 'connected') {
         const rect = viewportRef.current?.getBoundingClientRect();
-        if (rect && rect.width >= 200 && rect.height >= 200) {
+        if (rect && rect.width >= 160 && rect.height >= 160) {
           const { width: w, height: h } = parseResolution('auto', touchModeEnv, rect.width, rect.height);
           rdpResize(sessionIdRef.current, w, h, 100);
+          showToast(`已适配当前屏幕 (${w} × ${h})`);
         }
       }
       return;
     }
     setActiveResPreset(preset);
-    const label = preset === 'auto' ? '自动（跟随窗口）' : preset.replace('x', ' × ');
+    const label = preset === 'auto' ? '自动（跟随屏幕）' : preset.replace('x', ' × ');
     showToast(`正在切换分辨率至 ${label}...`);
   };
 
@@ -652,31 +675,71 @@ export function RdpPane({
     updateStatus,
   ]);
 
-  // Hot window-follow resolution via MS-RDPEDISP (DisplayControl DVC) without reconnecting!
+  // Hot window/screen-follow resolution via MS-RDPEDISP (DisplayControl DVC) without reconnecting!
+  // Handles desktop window resize AND mobile portrait/landscape rotation smoothly.
+  const lastOrientationRef = useRef<'portrait' | 'landscape' | null>(null);
   useEffect(() => {
     const vp = viewportRef.current;
-    if (!vp || typeof ResizeObserver === 'undefined') return;
+    if (!vp) return;
     let timer: number | null = null;
-    const ro = new ResizeObserver((entries) => {
-      const box = entries[0]?.contentRect;
-      if (!box || box.width < 200 || box.height < 200) return;
-      setViewportDims({ width: Math.round(box.width), height: Math.round(box.height) });
+
+    const triggerSync = (delayMs: number) => {
+      const rect = vp.getBoundingClientRect();
+      if (rect.width < 160 || rect.height < 160) return;
+      const rw = Math.round(rect.width);
+      const rh = Math.round(rect.height);
+      setViewportDims({ width: rw, height: rh });
+      setViewportSize((prev) =>
+        Math.abs(prev.w - rect.width) < 1 && Math.abs(prev.h - rect.height) < 1
+          ? prev
+          : { w: rect.width, h: rect.height }
+      );
+
+      const orient: 'portrait' | 'landscape' = rw >= rh ? 'landscape' : 'portrait';
+      if (lastOrientationRef.current && lastOrientationRef.current !== orient) {
+        // Orientation flipped: reset pinch zoom & pan so the full rotated desktop is centered
+        zoomRef.current = 1;
+        panRef.current = { x: 0, y: 0 };
+        setZoom(1);
+        setPan({ x: 0, y: 0 });
+      }
+      lastOrientationRef.current = orient;
+
       if (activeResPreset !== 'auto' || status !== 'connected' || !sessionIdRef.current) return;
       if (timer !== null) window.clearTimeout(timer);
       timer = window.setTimeout(() => {
         timer = null;
         const sid = sessionIdRef.current;
         if (!sid) return;
-        const { width: w, height: h } = parseResolution('auto', touchModeEnv, box.width, box.height);
+        const latest = vp.getBoundingClientRect();
+        if (latest.width < 160 || latest.height < 160) return;
+        const { width: w, height: h } = parseResolution('auto', touchModeEnv, latest.width, latest.height);
         const cur = desktopSizeRef.current;
         if (Math.abs(w - cur.width) >= 4 || Math.abs(h - cur.height) >= 4) {
           rdpResize(sid, w, h, 100);
         }
-      }, 220);
-    });
-    ro.observe(vp);
+      }, delayMs);
+    };
+
+    // Reconcile immediately once connected (in case layout settled or phone rotated during handshake)
+    if (status === 'connected') {
+      triggerSync(180);
+    }
+
+    const ro =
+      typeof ResizeObserver !== 'undefined'
+        ? new ResizeObserver(() => triggerSync(touchModeEnv ? 260 : 220))
+        : null;
+    ro?.observe(vp);
+
+    const onWinResize = () => triggerSync(touchModeEnv ? 300 : 220);
+    window.addEventListener('resize', onWinResize);
+    window.addEventListener('orientationchange', onWinResize);
+
     return () => {
-      ro.disconnect();
+      ro?.disconnect();
+      window.removeEventListener('resize', onWinResize);
+      window.removeEventListener('orientationchange', onWinResize);
       if (timer !== null) window.clearTimeout(timer);
     };
   }, [activeResPreset, status, touchModeEnv, qualityPrefs.scaleMode, rdpScaleFactor]);
@@ -689,6 +752,10 @@ export function RdpPane({
       desktopSizeRef.current = { width: payload.width, height: payload.height };
       setDesktopSize({ width: payload.width, height: payload.height });
       gpuRendererRef.current?.resize(payload.width, payload.height);
+      const clampedX = Math.max(0, Math.min(payload.width - 1, virtualCursorRef.current.x));
+      const clampedY = Math.max(0, Math.min(payload.height - 1, virtualCursorRef.current.y));
+      virtualCursorRef.current = { x: clampedX, y: clampedY };
+      setVirtualCursor({ x: clampedX, y: clampedY });
     }).then((fn) => {
       unlisten = fn;
     });
@@ -2243,6 +2310,15 @@ export function RdpPane({
                 title={showFpsOverlay ? '隐藏实时帧率' : '显示实时帧率'}
               >
                 <Gauge className="h-4 w-4" />
+              </button>
+
+              <button
+                type="button"
+                onClick={() => handleHotSwitchResolution('auto')}
+                className="rounded-full p-2 text-sky-400 active:bg-white/10"
+                title={`适配屏幕 (${desktopSize.width}×${desktopSize.height})`}
+              >
+                <Monitor className="h-4 w-4" />
               </button>
 
               <button

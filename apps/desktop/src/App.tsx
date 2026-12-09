@@ -63,14 +63,6 @@ import { KnownHostsPane } from './components/KnownHostsPane';
 import { SessionLogsPane } from './components/SessionLogsPane';
 import { NotesPane } from './components/NotesPane';
 import { RdpPane } from './components/RdpPane';
-import { StreamPane } from './components/StreamPane';
-import {
-  getStreamHostInfo,
-  getStreamSystemInfra,
-  readStreamHostPrefs,
-  startStreamHost,
-  streamPresenceHub,
-} from './transport/streamClient';
 import { applyCloseToTrayToNative } from './utils/shellPrefs';
 import {
   listLocalShells,
@@ -1176,7 +1168,7 @@ export function App() {
     setMobileTab('terminal');
     setMetrics(null);
 
-    if (host.protocol !== 'rdp' && host.protocol !== 'stream') {
+    if (host.protocol !== 'rdp') {
       void connectHostToTab(tabId, host);
     }
     return tabId;
@@ -1834,32 +1826,12 @@ export function App() {
     );
   }
 
-  // Start P2P stream presence hub (PC & Android) and auto-resume Windows controlled host if enabled
   useEffect(() => {
     void applyCloseToTrayToNative();
   }, []);
-  useEffect(() => {
-    if (!isTauriRuntime() || !cloudUser) {
-      streamPresenceHub.stop();
-      return;
-    }
-    streamPresenceHub.start();
-    const prefs = readStreamHostPrefs();
-    if (prefs.enabled) {
-      void Promise.all([getStreamHostInfo(), getStreamSystemInfra()])
-        .then(([info, infra]) => {
-          // Only start in-process agent if the LocalSystem pre-login presence service isn't already running
-          if (info.supported && !info.running && !infra.presenceServiceRunning) {
-            return startStreamHost({ name: prefs.name, accessCode: prefs.accessCode });
-          }
-        })
-        .catch(() => {});
-    }
-  }, [cloudUser]);
 
   const isRemoteDesktopActive =
-    activeView === 'terminal' &&
-    Boolean(activeTab && (activeTab.host.protocol === 'rdp' || activeTab.host.protocol === 'stream'));
+    activeView === 'terminal' && Boolean(activeTab && activeTab.host.protocol === 'rdp');
 
   return (
     <div className="flex h-screen w-screen flex-col bg-[#0b0f17] text-slate-200">
@@ -2678,7 +2650,7 @@ export function App() {
         >
           {/* Terminal / RDP Pane */}
           <section className="flex min-h-0 flex-1 flex-col bg-[#090d14]">
-            {activeTab?.host.protocol !== 'rdp' && activeTab?.host.protocol !== 'stream' && (
+            {activeTab?.host.protocol !== 'rdp' && (
             <div className="flex items-center justify-between border-b border-white/5 px-3 py-1.5 text-xs text-slate-400">
               <div className="flex min-w-0 items-center gap-2">
                 <TerminalIcon className="h-3.5 w-3.5 shrink-0 text-emerald-400" />
@@ -2879,26 +2851,6 @@ export function App() {
                                   }}
                                   onCloseTab={() => void handleCloseTab(tab)}
                                 />
-                              ) : tab.host.protocol === 'stream' ? (
-                                <StreamPane
-                                  host={tab.host}
-                                  active={isVisible && activeView === 'terminal'}
-                                  isMobile={false}
-                                  onStatusChange={(st, err) => {
-                                    setTabs((prev) => {
-                                      const existing = prev.find((item) => item.tabId === tab.tabId);
-                                      if (existing && existing.status === st && existing.error === err) {
-                                        return prev;
-                                      }
-                                      return prev.map((item) =>
-                                        item.tabId === tab.tabId
-                                          ? { ...item, status: st, error: err }
-                                          : item
-                                      );
-                                    });
-                                  }}
-                                  onCloseTab={() => void handleCloseTab(tab)}
-                                />
                               ) : (
                                 <TerminalPane
                                   sessionId={tab.sessionId}
@@ -2940,7 +2892,7 @@ export function App() {
                 );
               })()}
 
-              {activeTab && activeTab.host.protocol !== 'rdp' && activeTab.host.protocol !== 'stream' && (
+              {activeTab && activeTab.host.protocol !== 'rdp' && (
                 <TerminalRightRail
                   sessionId={activeTab.sessionId}
                   isLocalSession={
@@ -3047,9 +2999,7 @@ export function App() {
                 />
               )}
             </div>
-            {features.commandInput &&
-              activeTab?.host.protocol !== 'rdp' &&
-              activeTab?.host.protocol !== 'stream' && (
+            {features.commandInput && activeTab?.host.protocol !== 'rdp' && (
               <TerminalCommandInput
                 disabled={activeTab?.status !== 'connected'}
                 isMobile={false}
@@ -3088,9 +3038,7 @@ export function App() {
 
           {/* Horizontal Resize Handle + File Manager / Commands (hidden when bottom bar toggled off, fullscreen, or RDP) */}
           {showBottomPane &&
-            !terminalFullscreen &&
-            activeTab?.host.protocol !== 'rdp' &&
-            activeTab?.host.protocol !== 'stream' && (
+            !terminalFullscreen && activeTab?.host.protocol !== 'rdp' && (
           <>
           <div
             role="separator"

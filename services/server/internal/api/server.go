@@ -23,11 +23,9 @@ const ctxUserKey ctxKey = "auth_user"
 type Server struct {
 	Cfg            *config.Config
 	Cipher         *icrypto.Cipher
-	storeMu        sync.RWMutex
-	store          store.Store
-	wsRouter       http.Handler // optional WebSocket SSH gateway mounted in Phase 4B
-	streamRouter   http.Handler // WebSocket P2P Stream Presence & WebRTC Signaling Hub
-	streamPresence StreamPresenceProvider
+	storeMu  sync.RWMutex
+	store    store.Store
+	wsRouter http.Handler // optional WebSocket SSH gateway mounted in Phase 4B
 }
 
 func NewServer(cfg *config.Config, st store.Store, c *icrypto.Cipher) *Server {
@@ -40,11 +38,6 @@ func NewServer(cfg *config.Config, st store.Store, c *icrypto.Cipher) *Server {
 
 func (s *Server) SetGatewayHandler(h http.Handler) {
 	s.wsRouter = h
-}
-
-func (s *Server) SetStreamHandler(h http.Handler, presence StreamPresenceProvider) {
-	s.streamRouter = h
-	s.streamPresence = presence
 }
 
 func (s *Server) Store() store.Store {
@@ -171,13 +164,6 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("GET /api/sync/threads", s.withAuth(s.handleGetSyncThreads, false))
 	mux.HandleFunc("POST /api/sync/threads", s.withAuth(s.handlePostSyncThreads, false))
 
-	// Stream P2P Presence & ICE APIs
-	mux.HandleFunc("GET /api/stream/devices", s.withAuth(s.handleListStreamDevices, false))
-	mux.HandleFunc("DELETE /api/stream/devices/{deviceId}", s.withAuth(s.handleDeleteStreamDevice, false))
-	mux.HandleFunc("POST /api/stream/presence", s.withAuth(s.handleStreamPresence, false))
-	mux.HandleFunc("GET /api/stream/ice-servers", s.withAuth(s.handleStreamIceServers, false))
-	mux.HandleFunc("POST /api/stream/wol", s.withAuth(s.handleStreamWOL, false))
-
 	// Admin APIs
 	mux.HandleFunc("GET /api/admin/stats", s.withAuth(s.handleAdminStats, true))
 	mux.HandleFunc("GET /api/admin/users", s.withAuth(s.handleAdminListUsers, true))
@@ -221,15 +207,6 @@ func (s *Server) Handler() http.Handler {
 			return
 		}
 		s.wsRouter.ServeHTTP(w, r)
-	})
-
-	// WebSocket Stream Presence & WebRTC Signaling Hub
-	mux.HandleFunc("/ws/stream", func(w http.ResponseWriter, r *http.Request) {
-		if s.streamRouter == nil {
-			writeError(w, http.StatusNotImplemented, "NOT_READY", "串流信令服务尚未启用")
-			return
-		}
-		s.streamRouter.ServeHTTP(w, r)
 	})
 
 	// Admin SPA static hosting (/admin)

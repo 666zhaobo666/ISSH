@@ -1,42 +1,4 @@
-export type HostProtocol = 'ssh' | 'rdp' | 'stream' | 'telnet' | 'serial';
-
-export type StreamCodec = 'auto' | 'h264' | 'hevc' | 'av1';
-
-export interface StreamConfig {
-  /** Persistent device identifier registered by the controlled ISSH host */
-  deviceId: string;
-  /** Optional access code for cross-account or secondary verification */
-  accessCode?: string;
-  /** Target capture/encode frame rate (supports any monitor refresh rate) */
-  targetFps?: number;
-  /** Maximum video bitrate in Mbps (default 15) */
-  maxBitrateMbps?: number;
-  /** Preferred hardware video codec */
-  codec?: StreamCodec;
-  /** Enable remote audio streaming (default true) */
-  audio?: boolean;
-  /** Enable bidirectional clipboard sync (default true) */
-  clipboard?: boolean;
-  /** Hide top toolbar by default for pure full-window desktop view */
-  hideToolbar?: boolean;
-}
-
-export interface StreamDeviceInfo {
-  deviceId: string;
-  name: string;
-  osType: string;
-  gpuName: string;
-  width: number;
-  height: number;
-  refreshRate: number;
-  monitorCount?: number;
-  macAddress?: string;
-  localIps: string[];
-  hasAccessCode: boolean;
-  online: boolean;
-  lastSeenAt: number;
-  updatedAt: number;
-}
+export type HostProtocol = 'ssh' | 'rdp' | 'telnet' | 'serial';
 
 export type RdpAudioPlayback = 'local' | 'remote' | 'none';
 
@@ -112,8 +74,6 @@ export interface HostConfig {
   serial?: SerialConfig;
   /** RDP parameters when protocol === 'rdp' */
   rdp?: RdpConfig;
-  /** High-refresh P2P streaming parameters when protocol === 'stream' */
-  stream?: StreamConfig;
   /** Optional jump host ID */
   jumpHostId?: string;
   /** Enable OSC 7 shell hook injection for accurate directory tracking */

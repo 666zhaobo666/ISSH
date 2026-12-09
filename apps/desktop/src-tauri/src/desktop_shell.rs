@@ -42,10 +42,6 @@ mod desktop {
                 .state::<crate::rdp::RdpManager>()
                 .disconnect_all()
                 .await;
-            handle
-                .state::<crate::stream_host::StreamHostManager>()
-                .stop_all()
-                .await;
             handle.exit(0);
         });
     }

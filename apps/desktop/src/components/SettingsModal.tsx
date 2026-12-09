@@ -540,10 +540,10 @@ export function SettingsModal({
       : [
           {
             id: 'system' as const,
-            label: '系统与串流',
-            desc: '托盘 · 开机自启 · 被控端',
+            label: '系统与托盘',
+            desc: '托盘 · 开机自启',
             icon: Link2,
-            keywords: 'system 系统 托盘 tray 开机自启 autostart 串流 被控 stream 允许被控制 后台',
+            keywords: 'system 系统 托盘 tray 开机自启 autostart 后台',
           },
         ]),
     { id: 'providers' as const, label: t('settings.tab.providers'), desc: t('settings.tab.providersDesc'), icon: Bot, keywords: 'ai provider 模型 api key openai deepseek ollama' },

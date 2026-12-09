@@ -13,7 +13,7 @@ import {
   X,
 } from 'lucide-react';
 import { isTauriRuntime } from '../transport/runtime';
-import { expandLocalPaths } from '../transport/streamClient';
+import { expandLocalPaths } from '../transport/localFsClient';
 
 export interface TransferProgressItem {
   name: string;
