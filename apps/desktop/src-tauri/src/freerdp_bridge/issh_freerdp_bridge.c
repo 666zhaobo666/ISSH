@@ -11,6 +11,8 @@
 #include <winpr/clipboard.h>
 
 #include <freerdp/freerdp.h>
+#include <freerdp/addin.h>
+#include <freerdp/client.h>
 #include <freerdp/constants.h>
 #include <freerdp/error.h>
 #include <freerdp/gdi/gdi.h>
@@ -369,14 +371,10 @@ static DWORD issh_verify_cert_ex(
 static BOOL issh_pre_connect(freerdp* instance) {
     if (!instance || !instance->context) return FALSE;
     rdpContext* ctx = instance->context;
-    rdpSettings* settings = ctx->settings;
 
     PubSub_SubscribeChannelConnected(ctx->pubSub, issh_on_channel_connected);
     PubSub_SubscribeChannelDisconnected(ctx->pubSub, issh_on_channel_disconnected);
 
-    if (!freerdp_client_load_addins(ctx->channels, settings)) {
-        return FALSE;
-    }
     return TRUE;
 }
 
@@ -434,6 +432,8 @@ IsshFrdpSession* issh_frdp_connect(
     s->clip_file_group_fmt_id = ISSH_CLIP_FMT_FILEGROUP_W;
     InitializeCriticalSection(&s->lock);
 
+    freerdp_register_addin_provider(freerdp_channels_load_static_addin_entry, 0);
+
     freerdp* instance = freerdp_new();
     if (!instance) {
         DeleteCriticalSection(&s->lock);
@@ -447,6 +447,7 @@ IsshFrdpSession* issh_frdp_connect(
     instance->PostConnect = issh_post_connect;
     instance->PostDisconnect = issh_post_disconnect;
     instance->VerifyCertificateEx = issh_verify_cert_ex;
+    instance->LoadChannels = freerdp_client_load_channels;
 
     if (!freerdp_context_new(instance)) {
         freerdp_free(instance);

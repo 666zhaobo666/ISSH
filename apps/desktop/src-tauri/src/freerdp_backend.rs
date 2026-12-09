@@ -14,7 +14,7 @@ use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{Arc, Mutex as StdMutex};
 use std::time::{Duration, Instant};
 use tauri::ipc::{Channel, InvokeResponseBody};
-use tauri::{AppHandle, Emitter, State};
+use tauri::{AppHandle, Emitter, Manager, State};
 use tokio::sync::{oneshot, Mutex, RwLock};
 use uuid::Uuid;
 
@@ -1112,8 +1112,29 @@ fn send_combo_raw(ptr: *mut IsshFrdpSession, combo: &str) {
 // Tauri Commands (100% API compatible with ironrdp backend)
 // ============================================================================
 
+fn ensure_freerdp_home_env(app: Option<&AppHandle>) {
+    let has_home = std::env::var("HOME")
+        .map(|v| !v.trim().is_empty())
+        .unwrap_or(false)
+        || std::env::var("USERPROFILE")
+            .map(|v| !v.trim().is_empty())
+            .unwrap_or(false);
+    if has_home {
+        return;
+    }
+    let dir = app
+        .and_then(|a| a.path().app_data_dir().ok().or_else(|| a.path().app_cache_dir().ok()))
+        .unwrap_or_else(|| std::env::temp_dir().join("issh-freerdp"));
+    let _ = std::fs::create_dir_all(&dir);
+    let _ = std::fs::create_dir_all(dir.join(".config").join("freerdp"));
+    std::env::set_var("HOME", &dir);
+    std::env::set_var("XDG_CONFIG_HOME", dir.join(".config"));
+    std::env::set_var("XDG_DATA_HOME", &dir);
+}
+
 #[tauri::command]
-pub async fn rdp_test_connection(params: RdpConnectParams) -> Result<(), String> {
+pub async fn rdp_test_connection(app: AppHandle, params: RdpConnectParams) -> Result<(), String> {
+    ensure_freerdp_home_env(Some(&app));
     let host = crate::net_utils::sanitize_host(&params.host);
     let port = if params.port == 0 { 3389 } else { params.port };
     let (user, domain) = split_user_domain(&params.username, params.domain.as_deref());
@@ -1187,6 +1208,7 @@ pub async fn rdp_connect(
     on_frame: Channel<InvokeResponseBody>,
     _on_audio: Channel<InvokeResponseBody>,
 ) -> Result<RdpConnectResult, String> {
+    ensure_freerdp_home_env(Some(&app));
     let session_id = Uuid::new_v4().to_string();
     let host = crate::net_utils::sanitize_host(&params.host);
     let port = if params.port == 0 { 3389 } else { params.port };
