@@ -1,11 +1,16 @@
 #include "issh_freerdp_bridge.h"
 
+#ifdef _WIN32
+#include <winsock2.h>
+#endif
+
 #include <stdlib.h>
 #include <string.h>
 #include <stdio.h>
 
 #include <winpr/crt.h>
 #include <winpr/interlocked.h>
+#include <winpr/ssl.h>
 #include <winpr/synch.h>
 #include <winpr/thread.h>
 #include <winpr/clipboard.h>
@@ -412,6 +417,18 @@ static void issh_post_disconnect(freerdp* instance) {
  * Public C API
  * ============================================================================ */
 
+static void issh_ensure_runtime_init(void) {
+    static volatile LONG s_inited = 0;
+    if (InterlockedCompareExchange(&s_inited, 1, 0) == 0) {
+#ifdef _WIN32
+        WSADATA wsa;
+        WSAStartup(MAKEWORD(2, 2), &wsa);
+#endif
+        winpr_InitializeSSL(WINPR_SSL_INIT_DEFAULT);
+        freerdp_register_addin_provider(freerdp_channels_load_static_addin_entry, 0);
+    }
+}
+
 IsshFrdpSession* issh_frdp_connect(
     const IsshFrdpConnectConfig* cfg,
     const IsshFrdpCallbacks* cbs,
@@ -423,6 +440,8 @@ IsshFrdpSession* issh_frdp_connect(
         return NULL;
     }
 
+    issh_ensure_runtime_init();
+
     IsshFrdpSession* s = (IsshFrdpSession*)calloc(1, sizeof(IsshFrdpSession));
     if (!s) {
         write_err(err_buf, err_buf_len, "Out of memory");
@@ -431,8 +450,6 @@ IsshFrdpSession* issh_frdp_connect(
     s->cbs = *cbs;
     s->clip_file_group_fmt_id = ISSH_CLIP_FMT_FILEGROUP_W;
     InitializeCriticalSection(&s->lock);
-
-    freerdp_register_addin_provider(freerdp_channels_load_static_addin_entry, 0);
 
     freerdp* instance = freerdp_new();
     if (!instance) {
