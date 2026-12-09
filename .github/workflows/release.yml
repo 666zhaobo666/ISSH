@@ -45,6 +45,10 @@ jobs:
           path: C:\freerdp3-win64
           key: freerdp3-win64-3.10.3-v1
 
+      - name: Setup MSVC Developer Environment
+        if: steps.cache-freerdp-win.outputs.cache-hit != 'true'
+        uses: ilammy/msvc-dev-cmd@v1
+
       - name: Build FreeRDP 3 (Windows x64 + UDP + OpenH264)
         if: steps.cache-freerdp-win.outputs.cache-hit != 'true'
         shell: pwsh
@@ -52,8 +56,11 @@ jobs:
           $ErrorActionPreference = 'Stop'
           $vcpkg = $env:VCPKG_INSTALLATION_ROOT
           & "$vcpkg\vcpkg.exe" install openssl:x64-windows zlib:x64-windows openh264:x64-windows
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           git clone --depth 1 --branch 3.10.3 https://github.com/FreeRDP/FreeRDP.git C:\freerdp-src
-          cmake -S C:\freerdp-src -B C:\freerdp-build -G "Visual Studio 17 2022" -A x64 `
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          cmake -S C:\freerdp-src -B C:\freerdp-build -G Ninja `
+            -DCMAKE_BUILD_TYPE=Release `
             -DCMAKE_TOOLCHAIN_FILE="$vcpkg\scripts\buildsystems\vcpkg.cmake" `
             -DCMAKE_INSTALL_PREFIX="C:/freerdp3-win64" `
             -DBUILD_SHARED_LIBS=ON `
@@ -78,8 +85,12 @@ jobs:
             -DWITH_WINPR_TOOLS=OFF `
             -DWITH_BINARY_VERSIONING=OFF `
             -DWITH_VERBOSE_WINPR_ASSERT=OFF
-          cmake --build C:\freerdp-build --config Release --parallel
-          cmake --install C:\freerdp-build --config Release
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          cmake --build C:\freerdp-build --parallel
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          cmake --install C:\freerdp-build
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          New-Item -ItemType Directory -Force -Path "C:\freerdp3-win64\bin" | Out-Null
           Copy-Item "$vcpkg\installed\x64-windows\bin\*.dll" "C:\freerdp3-win64\bin\" -Force
 
       - name: Stage FreeRDP 3 runtime DLLs for Windows installer
