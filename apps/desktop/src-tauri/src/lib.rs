@@ -297,7 +297,21 @@ pub fn run() {
 
     builder
         .on_window_event(|window, event| {
-            if window.label() != "main" {
+            let label = window.label().to_string();
+            if label.starts_with("rdp-") {
+                if matches!(
+                    event,
+                    tauri::WindowEvent::CloseRequested { .. } | tauri::WindowEvent::Destroyed
+                ) {
+                    let app = window.app_handle().clone();
+                    tauri::async_runtime::spawn(async move {
+                        let rdp_mgr = app.state::<rdp::RdpManager>();
+                        rdp_mgr.disconnect_by_window(&label).await;
+                    });
+                }
+                return;
+            }
+            if label != "main" {
                 return;
             }
             match event {

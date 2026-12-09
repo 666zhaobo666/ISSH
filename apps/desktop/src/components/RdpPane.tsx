@@ -33,10 +33,12 @@ import { isTauriRuntime } from '../transport/runtime';
 import {
   codeToRdpScancode,
   listenRdpClipboard,
+  listenRdpCursor,
   listenRdpDownloadDone,
   listenRdpFileProgress,
   listenRdpResize,
   listenRdpStatus,
+  listenRdpTransport,
   rdpConnect,
   rdpDisconnect,
   rdpDownloadSelectedFiles,
@@ -275,6 +277,8 @@ export function RdpPane({
   const [fsPinned, setFsPinned] = useState<boolean>(true);
   const [fsHoverTop, setFsHoverTop] = useState<boolean>(false);
   const [connInfoOpen, setConnInfoOpen] = useState<boolean>(false);
+  const [transportProto, setTransportProto] = useState<string>('TCP');
+  const [remoteCursorCss, setRemoteCursorCss] = useState<string>('default');
   const exitingFsRef = useRef<boolean>(false);
   const [viewOnly, setViewOnly] = useState<boolean>(false);
   const viewOnlyRef = useRef<boolean>(false);
@@ -701,6 +705,7 @@ export function RdpPane({
             return;
           }
           sessionIdRef.current = res.sessionId;
+          if (res.transport) setTransportProto(res.transport);
           desktopSizeRef.current = { width: res.width, height: res.height };
           setDesktopSize({ width: res.width, height: res.height });
           const canvas = canvasRef.current;
@@ -912,6 +917,46 @@ export function RdpPane({
         updateStatus('disconnected');
       } else if (st.status === 'connected') {
         updateStatus('connected');
+      }
+    }).then((u) => unsubs.push(u));
+
+    void listenRdpTransport((tr) => {
+      if (!activeListener || tr.sessionId !== sessionIdRef.current) return;
+      if (tr.protocol) setTransportProto(tr.protocol);
+    }).then((u) => unsubs.push(u));
+
+    void listenRdpCursor((cur) => {
+      if (!activeListener || cur.sessionId !== sessionIdRef.current) return;
+      if (cur.kind === 'hidden') {
+        setRemoteCursorCss('none');
+      } else if (cur.kind === 'custom' && cur.rgbaB64 && cur.width > 0 && cur.height > 0) {
+        try {
+          const bin = atob(cur.rgbaB64);
+          const bytes = new Uint8ClampedArray(bin.length);
+          for (let i = 0; i < bin.length; i++) bytes[i] = bin.charCodeAt(i);
+          if (bytes.length >= cur.width * cur.height * 4) {
+            const c = document.createElement('canvas');
+            c.width = cur.width;
+            c.height = cur.height;
+            const ctx = c.getContext('2d');
+            if (ctx) {
+              const imgData = new ImageData(
+                bytes.subarray(0, cur.width * cur.height * 4),
+                cur.width,
+                cur.height
+              );
+              ctx.putImageData(imgData, 0, 0);
+              const url = c.toDataURL('image/png');
+              const hx = Math.max(0, Math.min(cur.width - 1, cur.hotX));
+              const hy = Math.max(0, Math.min(cur.height - 1, cur.hotY));
+              setRemoteCursorCss(`url(${url}) ${hx} ${hy}, default`);
+            }
+          }
+        } catch {
+          setRemoteCursorCss('default');
+        }
+      } else {
+        setRemoteCursorCss('default');
       }
     }).then((u) => unsubs.push(u));
 
@@ -1750,14 +1795,20 @@ export function RdpPane({
                     </span>
                   </div>
                   <div className="flex justify-between">
+                    <span className="text-slate-500">传输协议</span>
+                    <span
+                      className={`font-mono font-medium ${
+                        transportProto === 'UDP' ? 'text-emerald-600' : 'text-sky-600'
+                      }`}
+                    >
+                      {transportProto === 'UDP' ? 'UDP (多路传输)' : 'TCP'}
+                    </span>
+                  </div>
+                  <div className="flex justify-between">
                     <span className="text-slate-500">当前分辨率</span>
                     <span className="font-mono text-slate-800">
                       {desktopSize.width} × {desktopSize.height}
                     </span>
-                  </div>
-                  <div className="flex justify-between">
-                    <span className="text-slate-500">实时帧率</span>
-                    <span className="font-mono text-slate-800">{liveFps} FPS</span>
                   </div>
                   <div className="flex justify-between">
                     <span className="text-slate-500">视频编码</span>
@@ -2343,10 +2394,16 @@ export function RdpPane({
                 className="block bg-black shadow-2xl"
                 style={
                   fitted
-                    ? { width: `${fitted.w}px`, height: `${fitted.h}px` }
+                    ? { width: `${fitted.w}px`, height: `${fitted.h}px`, cursor: remoteCursorCss }
                     : fitMode === 'fit'
-                      ? { maxWidth: '100%', maxHeight: '100%', width: 'auto', height: 'auto' }
-                      : undefined
+                      ? {
+                          maxWidth: '100%',
+                          maxHeight: '100%',
+                          width: 'auto',
+                          height: 'auto',
+                          cursor: remoteCursorCss,
+                        }
+                      : { cursor: remoteCursorCss }
                 }
               />
 

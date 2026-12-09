@@ -35,6 +35,22 @@ export interface RdpConnectResult {
   height: number;
   frameWsPort?: number | null;
   frameWsToken?: string | null;
+  transport?: string | null;
+}
+
+export interface RdpTransportPayload {
+  sessionId: string;
+  protocol: string;
+}
+
+export interface RdpCursorPayload {
+  sessionId: string;
+  kind: 'default' | 'hidden' | 'custom';
+  width: number;
+  height: number;
+  hotX: number;
+  hotY: number;
+  rgbaB64?: string | null;
 }
 
 export interface RdpBinaryFrame {
@@ -407,6 +423,20 @@ export async function listenRdpResize(
 ): Promise<() => void> {
   if (!isTauriRuntime()) return () => {};
   return await listen<RdpResizePayload>('rdp-resize', (ev) => cb(ev.payload));
+}
+
+export async function listenRdpTransport(
+  cb: (payload: RdpTransportPayload) => void
+): Promise<() => void> {
+  if (!isTauriRuntime()) return () => {};
+  return await listen<RdpTransportPayload>('rdp-transport', (ev) => cb(ev.payload));
+}
+
+export async function listenRdpCursor(
+  cb: (payload: RdpCursorPayload) => void
+): Promise<() => void> {
+  if (!isTauriRuntime()) return () => {};
+  return await listen<RdpCursorPayload>('rdp-cursor', (ev) => cb(ev.payload));
 }
 
 // Standard PS/2 Set 1 Scancode map for DOM KeyboardEvent.code

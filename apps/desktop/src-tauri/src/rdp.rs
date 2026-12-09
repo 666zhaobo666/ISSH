@@ -97,6 +97,7 @@ pub struct RdpConnectResult {
     pub height: u16,
     pub frame_ws_port: Option<u16>,
     pub frame_ws_token: Option<String>,
+    pub transport: Option<String>,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -226,6 +227,18 @@ struct RdpResizePayload {
     height: u16,
 }
 
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct RdpCursorPayload {
+    session_id: String,
+    kind: String,
+    width: u16,
+    height: u16,
+    hot_x: u16,
+    hot_y: u16,
+    rgba_b64: Option<String>,
+}
+
 #[derive(Debug, Clone, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct RdpUploadFileItem {
@@ -308,6 +321,7 @@ enum ClipInternalEvent {
 
 pub struct RdpSessionHandle {
     target_key: String,
+    window_label: String,
     cmd_tx: mpsc::UnboundedSender<RdpCmd>,
 }
 
@@ -865,6 +879,23 @@ impl RdpManager {
 
     /// Gracefully disconnects all active RDP sessions and cancels any in-flight handshakes
     /// (called when the main window closes / app exits).
+    pub async fn disconnect_by_window(&self, label: &str) {
+        let matched: Vec<Arc<RdpSessionHandle>> = {
+            let mut sessions = self.sessions.write().await;
+            let ids: Vec<String> = sessions
+                .iter()
+                .filter(|(_, h)| h.window_label == label)
+                .map(|(id, _)| id.clone())
+                .collect();
+            ids.into_iter()
+                .filter_map(|id| sessions.remove(&id))
+                .collect()
+        };
+        for s in matched {
+            let _ = s.cmd_tx.send(RdpCmd::Disconnect);
+        }
+    }
+
     pub async fn disconnect_all(&self) {
         if let Ok(mut guard) = self.in_flight.lock() {
             for (_, entry) in guard.drain() {
@@ -1611,7 +1642,7 @@ pub async fn rdp_test_connection(params: RdpConnectParams) -> Result<(), String>
         license_cache: None,
         timezone_info: TimezoneInfo::default(),
         compression_type: None,
-        enable_server_pointer: false,
+        enable_server_pointer: true,
         pointer_software_rendering: false,
         multitransport_flags: None,
         support_dyn_vc_gfx_protocol: false,
@@ -1667,6 +1698,7 @@ pub async fn rdp_test_connection(params: RdpConnectParams) -> Result<(), String>
 #[tauri::command]
 pub async fn rdp_connect(
     app: AppHandle,
+    window: tauri::WebviewWindow,
     state: State<'_, RdpManager>,
     params: RdpConnectParams,
     on_frame: Channel<InvokeResponseBody>,
@@ -1785,7 +1817,7 @@ pub async fn rdp_connect(
         license_cache: None,
         timezone_info: TimezoneInfo::default(),
         compression_type: None,
-        enable_server_pointer: false,
+        enable_server_pointer: true,
         pointer_software_rendering: false,
         multitransport_flags: None,
         support_dyn_vc_gfx_protocol: use_egfx,
@@ -1961,7 +1993,7 @@ pub async fn rdp_connect(
         message_channel_id: conn_result.message_channel_id,
         share_id: conn_result.share_id,
         compression_type: conn_result.compression_type,
-        enable_server_pointer: false,
+        enable_server_pointer: true,
         pointer_software_rendering: false,
     }
     .build();
@@ -1973,6 +2005,7 @@ pub async fn rdp_connect(
     let ws_cmd_tx = cmd_tx.clone();
     let handle = Arc::new(RdpSessionHandle {
         target_key: flight_key,
+        window_label: window.label().to_string(),
         cmd_tx,
     });
     state
@@ -2616,6 +2649,51 @@ pub async fn rdp_connect(
                                                     }
                                                 }
                                             }
+                                            ActiveStageOutput::PointerBitmap(ptr) => {
+                                                let _ = app_clone.emit(
+                                                    "rdp-cursor",
+                                                    RdpCursorPayload {
+                                                        session_id: sid.clone(),
+                                                        kind: "custom".to_string(),
+                                                        width: ptr.width,
+                                                        height: ptr.height,
+                                                        hot_x: ptr.hotspot_x,
+                                                        hot_y: ptr.hotspot_y,
+                                                        rgba_b64: Some(
+                                                            base64::engine::general_purpose::STANDARD
+                                                                .encode(&ptr.bitmap_data),
+                                                        ),
+                                                    },
+                                                );
+                                            }
+                                            ActiveStageOutput::PointerDefault => {
+                                                let _ = app_clone.emit(
+                                                    "rdp-cursor",
+                                                    RdpCursorPayload {
+                                                        session_id: sid.clone(),
+                                                        kind: "default".to_string(),
+                                                        width: 0,
+                                                        height: 0,
+                                                        hot_x: 0,
+                                                        hot_y: 0,
+                                                        rgba_b64: None,
+                                                    },
+                                                );
+                                            }
+                                            ActiveStageOutput::PointerHidden => {
+                                                let _ = app_clone.emit(
+                                                    "rdp-cursor",
+                                                    RdpCursorPayload {
+                                                        session_id: sid.clone(),
+                                                        kind: "hidden".to_string(),
+                                                        width: 0,
+                                                        height: 0,
+                                                        hot_x: 0,
+                                                        hot_y: 0,
+                                                        rgba_b64: None,
+                                                    },
+                                                );
+                                            }
                                             ActiveStageOutput::Terminate(_) => {
                                                 exit_err = None;
                                                 break;
@@ -2836,6 +2914,7 @@ pub async fn rdp_connect(
         height: final_h,
         frame_ws_port,
         frame_ws_token,
+        transport: Some("TCP".to_string()),
     })
 }
 

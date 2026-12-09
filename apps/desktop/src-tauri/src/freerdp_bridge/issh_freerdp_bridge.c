@@ -22,6 +22,8 @@
 #include <freerdp/error.h>
 #include <freerdp/gdi/gdi.h>
 #include <freerdp/gdi/gfx.h>
+#include <freerdp/graphics.h>
+#include <freerdp/codec/color.h>
 #include <freerdp/client/channels.h>
 #include <freerdp/client/cmdline.h>
 #include <freerdp/client/cliprdr.h>
@@ -53,6 +55,7 @@ struct IsshFrdpSession {
     uint32_t pending_w;
     uint32_t pending_h;
     uint32_t pending_scale;
+    int last_udp_reported;
 };
 
 static void write_err(char* buf, size_t len, const char* msg) {
@@ -299,33 +302,74 @@ static BOOL issh_end_paint(rdpContext* context) {
 
     rdpGdi* gdi = context->gdi;
     HGDI_WND hwnd = gdi->primary->hdc->hwnd;
-    if (!hwnd || !hwnd->invalid || hwnd->invalid->null) return TRUE;
+    if (!hwnd || !gdi->primary_buffer) return TRUE;
 
-    int32_t x = hwnd->invalid->x;
-    int32_t y = hwnd->invalid->y;
-    int32_t w = hwnd->invalid->w;
-    int32_t h = hwnd->invalid->h;
-
-    if (x < 0) { w += x; x = 0; }
-    if (y < 0) { h += y; y = 0; }
-    if (x + w > (int32_t)gdi->width) w = (int32_t)gdi->width - x;
-    if (y + h > (int32_t)gdi->height) h = (int32_t)gdi->height - y;
-
-    if (w > 0 && h > 0 && gdi->primary_buffer) {
-        s->cbs.on_frame(
-            s->cbs.user_data,
-            (uint32_t)x,
-            (uint32_t)y,
-            (uint32_t)w,
-            (uint32_t)h,
-            (uint32_t)gdi->width,
-            (uint32_t)gdi->height,
-            gdi->primary_buffer,
-            (uint32_t)gdi->stride
-        );
+    /* Emit individual disjoint dirty rectangles from cinvalid[] instead of one giant
+     * bounding box (avoids sending 14.7MB full-screen frames for cursor + clock updates!). */
+    if (hwnd->ninvalid > 0 && hwnd->cinvalid) {
+        int32_t count = hwnd->ninvalid;
+        if (count > 16) {
+            /* Many small regions: fall back to the combined bounding box */
+            if (hwnd->invalid && !hwnd->invalid->null) {
+                int32_t x = hwnd->invalid->x;
+                int32_t y = hwnd->invalid->y;
+                int32_t w = hwnd->invalid->w;
+                int32_t h = hwnd->invalid->h;
+                if (x < 0) { w += x; x = 0; }
+                if (y < 0) { h += y; y = 0; }
+                if (x + w > (int32_t)gdi->width) w = (int32_t)gdi->width - x;
+                if (y + h > (int32_t)gdi->height) h = (int32_t)gdi->height - y;
+                if (w > 0 && h > 0) {
+                    s->cbs.on_frame(
+                        s->cbs.user_data,
+                        (uint32_t)x, (uint32_t)y, (uint32_t)w, (uint32_t)h,
+                        (uint32_t)gdi->width, (uint32_t)gdi->height,
+                        gdi->primary_buffer, (uint32_t)gdi->stride
+                    );
+                }
+            }
+        } else {
+            for (int32_t i = 0; i < count; i++) {
+                GDI_RGN* r = &hwnd->cinvalid[i];
+                if (r->null) continue;
+                int32_t x = r->x;
+                int32_t y = r->y;
+                int32_t w = r->w;
+                int32_t h = r->h;
+                if (x < 0) { w += x; x = 0; }
+                if (y < 0) { h += y; y = 0; }
+                if (x + w > (int32_t)gdi->width) w = (int32_t)gdi->width - x;
+                if (y + h > (int32_t)gdi->height) h = (int32_t)gdi->height - y;
+                if (w > 0 && h > 0) {
+                    s->cbs.on_frame(
+                        s->cbs.user_data,
+                        (uint32_t)x, (uint32_t)y, (uint32_t)w, (uint32_t)h,
+                        (uint32_t)gdi->width, (uint32_t)gdi->height,
+                        gdi->primary_buffer, (uint32_t)gdi->stride
+                    );
+                }
+            }
+        }
+    } else if (hwnd->invalid && !hwnd->invalid->null) {
+        int32_t x = hwnd->invalid->x;
+        int32_t y = hwnd->invalid->y;
+        int32_t w = hwnd->invalid->w;
+        int32_t h = hwnd->invalid->h;
+        if (x < 0) { w += x; x = 0; }
+        if (y < 0) { h += y; y = 0; }
+        if (x + w > (int32_t)gdi->width) w = (int32_t)gdi->width - x;
+        if (y + h > (int32_t)gdi->height) h = (int32_t)gdi->height - y;
+        if (w > 0 && h > 0) {
+            s->cbs.on_frame(
+                s->cbs.user_data,
+                (uint32_t)x, (uint32_t)y, (uint32_t)w, (uint32_t)h,
+                (uint32_t)gdi->width, (uint32_t)gdi->height,
+                gdi->primary_buffer, (uint32_t)gdi->stride
+            );
+        }
     }
 
-    hwnd->invalid->null = TRUE;
+    if (hwnd->invalid) hwnd->invalid->null = TRUE;
     hwnd->ninvalid = 0;
     return TRUE;
 }
@@ -386,6 +430,92 @@ static BOOL issh_pre_connect(freerdp* instance) {
     return TRUE;
 }
 
+typedef struct IsshRdpPointer {
+    rdpPointer pointer;
+    uint8_t* rgba;
+    uint32_t rgba_len;
+} IsshRdpPointer;
+
+static BOOL issh_pointer_new(rdpContext* context, rdpPointer* pointer) {
+    if (!context || !pointer) return FALSE;
+    IsshRdpPointer* p = (IsshRdpPointer*)pointer;
+    uint32_t w = pointer->width;
+    uint32_t h = pointer->height;
+    if (w == 0 || h == 0 || w > 256 || h > 256) return TRUE;
+    uint32_t len = w * h * 4;
+    p->rgba = (uint8_t*)calloc(1, len);
+    if (!p->rgba) return FALSE;
+    p->rgba_len = len;
+    if (!freerdp_image_copy_from_pointer_data(
+            p->rgba,
+            PIXEL_FORMAT_RGBA32,
+            0, 0, 0,
+            w, h,
+            pointer->xorMaskData,
+            pointer->lengthXorMask,
+            pointer->andMaskData,
+            pointer->lengthAndMask,
+            pointer->xorBpp,
+            &context->gdi->palette
+        )) {
+        free(p->rgba);
+        p->rgba = NULL;
+        p->rgba_len = 0;
+    }
+    return TRUE;
+}
+
+static void issh_pointer_free(rdpContext* context, rdpPointer* pointer) {
+    (void)context;
+    if (!pointer) return;
+    IsshRdpPointer* p = (IsshRdpPointer*)pointer;
+    if (p->rgba) {
+        free(p->rgba);
+        p->rgba = NULL;
+        p->rgba_len = 0;
+    }
+}
+
+static BOOL issh_pointer_set(rdpContext* context, rdpPointer* pointer) {
+    if (!context || !pointer) return TRUE;
+    IsshRdpContext* rctx = (IsshRdpContext*)context;
+    IsshFrdpSession* s = rctx->session;
+    IsshRdpPointer* p = (IsshRdpPointer*)pointer;
+    if (s && s->cbs.on_cursor && p->rgba && p->rgba_len > 0) {
+        s->cbs.on_cursor(
+            s->cbs.user_data,
+            2,
+            pointer->width,
+            pointer->height,
+            pointer->xPos,
+            pointer->yPos,
+            p->rgba,
+            p->rgba_len
+        );
+    }
+    return TRUE;
+}
+
+static BOOL issh_pointer_set_null(rdpContext* context) {
+    if (!context) return TRUE;
+    IsshRdpContext* rctx = (IsshRdpContext*)context;
+    IsshFrdpSession* s = rctx->session;
+    if (s && s->cbs.on_cursor) {
+        s->cbs.on_cursor(s->cbs.user_data, 1, 0, 0, 0, 0, NULL, 0);
+    }
+    return TRUE;
+}
+
+static BOOL issh_pointer_set_default(rdpContext* context) {
+    if (!context) return TRUE;
+    IsshRdpContext* rctx = (IsshRdpContext*)context;
+    IsshFrdpSession* s = rctx->session;
+    if (s && s->cbs.on_cursor) {
+        s->cbs.on_cursor(s->cbs.user_data, 0, 0, 0, 0, 0, NULL, 0);
+    }
+    return TRUE;
+}
+
 static BOOL issh_post_connect(freerdp* instance) {
     if (!instance || !instance->context) return FALSE;
     rdpContext* ctx = instance->context;
@@ -397,6 +527,17 @@ static BOOL issh_post_connect(freerdp* instance) {
     }
     if (s && s->gfx && ctx->gdi) {
         gdi_graphics_pipeline_init(ctx->gdi, s->gfx);
+    }
+
+    if (ctx->graphics) {
+        rdpPointer ptr = { 0 };
+        ptr.size = sizeof(IsshRdpPointer);
+        ptr.New = issh_pointer_new;
+        ptr.Free = issh_pointer_free;
+        ptr.Set = issh_pointer_set;
+        ptr.SetNull = issh_pointer_set_null;
+        ptr.SetDefault = issh_pointer_set_default;
+        graphics_register_pointer(ctx->graphics, &ptr);
     }
 
     ctx->update->EndPaint = issh_end_paint;
@@ -525,6 +666,10 @@ IsshFrdpSession* issh_frdp_connect(
     /* Graphics Pipeline (EGFX + H.264 / AVC444) + UDP 3389 Multitransport */
     freerdp_settings_set_bool(settings, FreeRDP_SupportDynamicChannels, TRUE);
     freerdp_settings_set_bool(settings, FreeRDP_SupportGraphicsPipeline, TRUE);
+    freerdp_settings_set_bool(settings, FreeRDP_GfxProgressive, TRUE);
+    freerdp_settings_set_bool(settings, FreeRDP_GfxProgressiveV2, TRUE);
+    freerdp_settings_set_bool(settings, FreeRDP_NetworkAutoDetect, TRUE);
+    freerdp_settings_set_bool(settings, FreeRDP_TcpKeepAlive, TRUE);
     freerdp_settings_set_bool(settings, FreeRDP_RemoteFxCodec, TRUE);
     freerdp_settings_set_bool(settings, FreeRDP_FastPathOutput, TRUE);
     freerdp_settings_set_bool(settings, FreeRDP_FastPathInput, TRUE);
@@ -584,6 +729,13 @@ void issh_frdp_run_loop(IsshFrdpSession* s) {
     int is_error = 0;
     char reason[256] = { 0 };
 
+    s->last_udp_reported = -1;
+    if (s->cbs.on_transport) {
+        int udp_flag = freerdp_settings_get_bool(ctx->settings, FreeRDP_SupportMultitransport) ? 1 : 0;
+        s->last_udp_reported = udp_flag;
+        s->cbs.on_transport(s->cbs.user_data, udp_flag);
+    }
+
     while (!InterlockedCompareExchange(&s->stopping, 0, 0) && !freerdp_shall_disconnect_context(ctx)) {
         DWORD nCount = freerdp_get_event_handles(ctx, handles, 64);
         if (nCount == 0) {
@@ -591,7 +743,7 @@ void issh_frdp_run_loop(IsshFrdpSession* s) {
             snprintf(reason, sizeof(reason), "无法获取 FreeRDP 事件句柄");
             break;
         }
-        DWORD status = WaitForMultipleObjects(nCount, handles, FALSE, 100);
+        DWORD status = WaitForMultipleObjects(nCount, handles, FALSE, 16);
         if (status == WAIT_FAILED) {
             is_error = 1;
             snprintf(reason, sizeof(reason), "FreeRDP 事件循环等待失败");

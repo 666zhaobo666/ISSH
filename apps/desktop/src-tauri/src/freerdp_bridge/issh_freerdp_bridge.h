@@ -59,6 +59,21 @@ typedef struct IsshFrdpCallbacks {
     /* Called when remote desktop resolution changes */
     void (*on_resize)(void* user_data, uint32_t width, uint32_t height);
 
+    /* Called when transport protocol is determined/upgraded (1 = UDP, 0 = TCP) */
+    void (*on_transport)(void* user_data, int is_udp);
+
+    /* Called when remote cursor changes: kind 0=default, 1=hidden, 2=custom RGBA32 */
+    void (*on_cursor)(
+        void* user_data,
+        int kind,
+        uint32_t width,
+        uint32_t height,
+        uint32_t hot_x,
+        uint32_t hot_y,
+        const uint8_t* rgba,
+        uint32_t rgba_len
+    );
+
     /* Called on TLS certificate verification: returns 1 to accept, 0 to reject */
     int (*on_verify_cert)(
         void* user_data,
