@@ -278,7 +278,7 @@ jobs:
           # 3. Enable REQUEST_INSTALL_PACKAGES + Network/Wi-Fi state + Foreground Service (SSH background keep-alive) + FileProvider cache-path
           MANIFEST="src-tauri/gen/android/app/src/main/AndroidManifest.xml"
           if [ -f "$MANIFEST" ] && ! grep -q "REQUEST_INSTALL_PACKAGES" "$MANIFEST"; then
-            sed -i 's|<application|<uses-permission android:name="android.permission.ACCESS_NETWORK_STATE" />\n    <uses-permission android:name="android.permission.ACCESS_WIFI_STATE" />\n    <uses-permission android:name="android.permission.CHANGE_NETWORK_STATE" />\n    <uses-permission android:name="android.permission.REQUEST_INSTALL_PACKAGES" />\n    <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />\n    <uses-permission android:name="android.permission.FOREGROUND_SERVICE_DATA_SYNC" />\n    <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />\n    <application|' "$MANIFEST"
+            sed -i 's|<application|<uses-permission android:name="android.permission.ACCESS_NETWORK_STATE" />\n    <uses-permission android:name="android.permission.ACCESS_WIFI_STATE" />\n    <uses-permission android:name="android.permission.CHANGE_NETWORK_STATE" />\n    <uses-permission android:name="android.permission.NEARBY_WIFI_DEVICES" android:usesPermissionFlags="neverForLocation" />\n    <uses-permission android:name="android.permission.REQUEST_INSTALL_PACKAGES" />\n    <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />\n    <uses-permission android:name="android.permission.FOREGROUND_SERVICE_DATA_SYNC" />\n    <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />\n    <application|' "$MANIFEST"
           fi
           if [ -f "$MANIFEST" ] && ! grep -q "SshKeepAliveService" "$MANIFEST"; then
             sed -i 's|</application>|    <service android:name=".SshKeepAliveService" android:exported="false" android:foregroundServiceType="dataSync" />\n    </application>|' "$MANIFEST"
@@ -420,10 +420,35 @@ jobs:
             private var appWebView: WebView? = null
             private var lastBackPressedAt: Long = 0L
             private var immersiveFullscreen: Boolean = false
-            private var lanNetworkCallback: ConnectivityManager.NetworkCallback? = null
+            private val activeEthNetworks = java.util.concurrent.ConcurrentHashMap<Long, Network>()
+            private val activeWifiNetworks = java.util.concurrent.ConcurrentHashMap<Long, Network>()
+            private var wifiNetworkCallback: ConnectivityManager.NetworkCallback? = null
+            private var ethNetworkCallback: ConnectivityManager.NetworkCallback? = null
+
+            fun getPreferredLanNetwork(): Network? {
+              activeEthNetworks.values.firstOrNull()?.let { return it }
+              activeWifiNetworks.values.firstOrNull()?.let { return it }
+              try {
+                val cm = getSystemService(ConnectivityManager::class.java) ?: return null
+                var wifiFallback: Network? = null
+                @Suppress("DEPRECATION")
+                for (net in cm.allNetworks) {
+                  val caps = cm.getNetworkCapabilities(net) ?: continue
+                  if (caps.hasTransport(NetworkCapabilities.TRANSPORT_ETHERNET)) return net
+                  if (caps.hasTransport(NetworkCapabilities.TRANSPORT_WIFI) && wifiFallback == null) {
+                    wifiFallback = net
+                  }
+                }
+                return wifiFallback
+              } catch (_: Exception) {
+                return null
+              }
+            }
 
             fun collectLanNetHandlesJson(): String {
               val handles = mutableListOf<Long>()
+              handles.addAll(activeEthNetworks.keys)
+              handles.addAll(activeWifiNetworks.keys)
               try {
                 val cm = getSystemService(ConnectivityManager::class.java)
                 if (cm != null) {
@@ -446,7 +471,7 @@ jobs:
               } catch (_: Exception) {
                 // ignore
               }
-              return handles.distinct().joinToString(prefix = "[", postfix = "]") { "\"$it\"" }
+              return handles.filter { it != 0L }.distinct().joinToString(prefix = "[", postfix = "]") { "\"$it\"" }
             }
 
             private fun pushLanNetHandlesToWebView() {
@@ -462,17 +487,50 @@ jobs:
             private fun registerLanNetworkMonitor() {
               try {
                 val cm = getSystemService(ConnectivityManager::class.java) ?: return
-                val cb = object : ConnectivityManager.NetworkCallback() {
-                  override fun onAvailable(network: Network) = pushLanNetHandlesToWebView()
-                  override fun onLost(network: Network) = pushLanNetHandlesToWebView()
-                  override fun onCapabilitiesChanged(network: Network, caps: NetworkCapabilities) = pushLanNetHandlesToWebView()
+                // IMPORTANT: Register Wi-Fi and Ethernet as TWO separate NetworkRequests!
+                // Putting both transports in one NetworkRequest requires BOTH simultaneously (AND), never matching Wi-Fi.
+                // Also remove NET_CAPABILITY_INTERNET so LAN-only / unvalidated Wi-Fi networks are still captured.
+                val wifiCb = object : ConnectivityManager.NetworkCallback() {
+                  override fun onAvailable(network: Network) {
+                    if (network.networkHandle != 0L) activeWifiNetworks[network.networkHandle] = network
+                    pushLanNetHandlesToWebView()
+                  }
+                  override fun onLost(network: Network) {
+                    activeWifiNetworks.remove(network.networkHandle)
+                    pushLanNetHandlesToWebView()
+                  }
+                  override fun onCapabilitiesChanged(network: Network, caps: NetworkCapabilities) {
+                    if (network.networkHandle != 0L) activeWifiNetworks[network.networkHandle] = network
+                    pushLanNetHandlesToWebView()
+                  }
                 }
-                val req = NetworkRequest.Builder()
+                val wifiReq = NetworkRequest.Builder()
                   .addTransportType(NetworkCapabilities.TRANSPORT_WIFI)
-                  .addTransportType(NetworkCapabilities.TRANSPORT_ETHERNET)
+                  .removeCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)
                   .build()
-                cm.registerNetworkCallback(req, cb)
-                lanNetworkCallback = cb
+                cm.registerNetworkCallback(wifiReq, wifiCb)
+                wifiNetworkCallback = wifiCb
+
+                val ethCb = object : ConnectivityManager.NetworkCallback() {
+                  override fun onAvailable(network: Network) {
+                    if (network.networkHandle != 0L) activeEthNetworks[network.networkHandle] = network
+                    pushLanNetHandlesToWebView()
+                  }
+                  override fun onLost(network: Network) {
+                    activeEthNetworks.remove(network.networkHandle)
+                    pushLanNetHandlesToWebView()
+                  }
+                  override fun onCapabilitiesChanged(network: Network, caps: NetworkCapabilities) {
+                    if (network.networkHandle != 0L) activeEthNetworks[network.networkHandle] = network
+                    pushLanNetHandlesToWebView()
+                  }
+                }
+                val ethReq = NetworkRequest.Builder()
+                  .addTransportType(NetworkCapabilities.TRANSPORT_ETHERNET)
+                  .removeCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)
+                  .build()
+                cm.registerNetworkCallback(ethReq, ethCb)
+                ethNetworkCallback = ethCb
               } catch (_: Exception) {
                 // ignore
               }
@@ -586,6 +644,7 @@ jobs:
               webView.addJavascriptInterface(AndroidUpdaterBridge(this, webView), "ISSHAndroidUpdater")
               webView.addJavascriptInterface(AndroidKeepAliveBridge(this), "ISSHAndroidKeepAlive")
               webView.addJavascriptInterface(AndroidSystemUIBridge(this), "ISSHAndroidSystemUI")
+              webView.postDelayed({ pushLanNetHandlesToWebView() }, 800L)
             }
 
             private class AndroidSystemUIBridge(private val activity: MainActivity) {
@@ -604,31 +663,18 @@ jobs:
 
               @JavascriptInterface
               fun bindLanNetwork(enabled: Boolean) {
-                activity.runOnUiThread {
-                  try {
-                    val cm = activity.getSystemService(ConnectivityManager::class.java) ?: return@runOnUiThread
-                    if (!enabled) {
-                      cm.bindProcessToNetwork(null)
-                      return@runOnUiThread
-                    }
-                    var chosen: Network? = null
-                    @Suppress("DEPRECATION")
-                    for (net in cm.allNetworks) {
-                      val caps = cm.getNetworkCapabilities(net) ?: continue
-                      if (caps.hasTransport(NetworkCapabilities.TRANSPORT_ETHERNET)) {
-                        chosen = net
-                        break
-                      }
-                      if (caps.hasTransport(NetworkCapabilities.TRANSPORT_WIFI) && chosen == null) {
-                        chosen = net
-                      }
-                    }
-                    if (chosen != null) {
-                      cm.bindProcessToNetwork(chosen)
-                    }
-                  } catch (_: Exception) {
-                    // ignore
+                try {
+                  val cm = activity.getSystemService(ConnectivityManager::class.java) ?: return
+                  if (!enabled) {
+                    cm.bindProcessToNetwork(null)
+                    return
                   }
+                  val chosen = activity.getPreferredLanNetwork()
+                  if (chosen != null) {
+                    cm.bindProcessToNetwork(chosen)
+                  }
+                } catch (_: Exception) {
+                  // ignore
                 }
               }
 

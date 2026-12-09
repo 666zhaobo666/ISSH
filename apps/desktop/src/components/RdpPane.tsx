@@ -499,40 +499,32 @@ export function RdpPane({
     });
   }, [touchModeEnv, active, onCloseTab]);
 
-  // Mobile True Immersive Fullscreen + Android LAN network binding for FreeRDP TCP+UDP 3389
+  // Mobile True Immersive Fullscreen (Android LAN routing is handled synchronously in Rust NDK)
   useEffect(() => {
     if (!touchModeEnv) return;
     const bridge = (window as unknown as {
       ISSHAndroidSystemUI?: {
         setFullscreen?: (enabled: boolean) => void;
-        bindLanNetwork?: (enabled: boolean) => void;
       };
     }).ISSHAndroidSystemUI;
-    const isLanHost =
-      /^(10\.|192\.168\.|172\.(1[6-9]|2\d|3[01])\.|169\.254\.)/.test(host.host.trim());
     if (active) {
       bridge?.setFullscreen?.(true);
-      if (isLanHost) {
-        bridge?.bindLanNetwork?.(true);
-      }
       if (!document.fullscreenElement) {
         void document.documentElement.requestFullscreen?.().catch(() => {});
       }
     } else {
       bridge?.setFullscreen?.(false);
-      bridge?.bindLanNetwork?.(false);
       if (document.fullscreenElement) {
         void document.exitFullscreen?.().catch(() => {});
       }
     }
     return () => {
       bridge?.setFullscreen?.(false);
-      bridge?.bindLanNetwork?.(false);
       if (document.fullscreenElement) {
         void document.exitFullscreen?.().catch(() => {});
       }
     };
-  }, [touchModeEnv, active, host.host]);
+  }, [touchModeEnv, active]);
 
   const toggleShowFpsOverlay = () => {
     writeRdpShowFpsOverlay(!showFpsOverlay);

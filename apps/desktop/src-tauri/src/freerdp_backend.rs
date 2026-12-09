@@ -1616,6 +1616,8 @@ pub async fn rdp_test_connection(app: AppHandle, params: RdpConnectParams) -> Re
     let password = params.password.clone();
 
     tokio::task::spawn_blocking(move || {
+        #[cfg(target_os = "android")]
+        let is_lan_host = crate::net_utils::is_private_lan_host(&host);
         let c_host = CString::new(host).map_err(|_| "主机名包含非法字符".to_string())?;
         let c_user = CString::new(user).map_err(|_| "用户名包含非法字符".to_string())?;
         let c_pass = CString::new(password).map_err(|_| "密码包含非法字符".to_string())?;
@@ -1662,7 +1664,28 @@ pub async fn rdp_test_connection(app: AppHandle, params: RdpConnectParams) -> Re
             on_clip_file_contents_response: None,
         };
         let mut err_buf = [0 as c_char; 512];
-        let ptr = unsafe { issh_frdp_connect(&cfg, &cbs, err_buf.as_mut_ptr(), err_buf.len()) };
+        let mut ptr: *mut IsshFrdpSession = std::ptr::null_mut();
+        #[cfg(target_os = "android")]
+        {
+            if is_lan_host {
+                for h in crate::net_utils::get_android_lan_network_handles() {
+                    let _ = crate::net_utils::set_android_process_network(h);
+                    ptr = unsafe { issh_frdp_connect(&cfg, &cbs, err_buf.as_mut_ptr(), err_buf.len()) };
+                    if !ptr.is_null() {
+                        break;
+                    }
+                }
+            }
+            if ptr.is_null() {
+                let _ = crate::net_utils::set_android_process_network(0);
+                ptr = unsafe { issh_frdp_connect(&cfg, &cbs, err_buf.as_mut_ptr(), err_buf.len()) };
+            }
+            let _ = crate::net_utils::set_android_process_network(0);
+        }
+        #[cfg(not(target_os = "android"))]
+        {
+            ptr = unsafe { issh_frdp_connect(&cfg, &cbs, err_buf.as_mut_ptr(), err_buf.len()) };
+        }
         if ptr.is_null() {
             let msg = unsafe { CStr::from_ptr(err_buf.as_ptr()).to_string_lossy().into_owned() };
             return Err(msg);
@@ -1737,6 +1760,8 @@ pub async fn rdp_connect(
 
     let shared_connect = shared.clone();
     let raw_addr = tokio::task::spawn_blocking(move || -> Result<usize, String> {
+        #[cfg(target_os = "android")]
+        let is_lan_host = crate::net_utils::is_private_lan_host(&host);
         let c_host = CString::new(host).map_err(|_| "主机名包含非法字符".to_string())?;
         let c_user = CString::new(user).map_err(|_| "用户名包含非法字符".to_string())?;
         let c_pass = CString::new(password).map_err(|_| "密码包含非法字符".to_string())?;
@@ -1786,9 +1811,34 @@ pub async fn rdp_connect(
         };
 
         let mut err_buf = [0 as c_char; 512];
-        let ptr = unsafe { issh_frdp_connect(&cfg, &cbs, err_buf.as_mut_ptr(), err_buf.len()) };
+        let mut ptr: *mut IsshFrdpSession = std::ptr::null_mut();
+        #[cfg(target_os = "android")]
+        {
+            if is_lan_host {
+                for h in crate::net_utils::get_android_lan_network_handles() {
+                    let _ = crate::net_utils::set_android_process_network(h);
+                    ptr = unsafe { issh_frdp_connect(&cfg, &cbs, err_buf.as_mut_ptr(), err_buf.len()) };
+                    if !ptr.is_null() {
+                        break;
+                    }
+                }
+            }
+            if ptr.is_null() {
+                let _ = crate::net_utils::set_android_process_network(0);
+                ptr = unsafe { issh_frdp_connect(&cfg, &cbs, err_buf.as_mut_ptr(), err_buf.len()) };
+            }
+        }
+        #[cfg(not(target_os = "android"))]
+        {
+            ptr = unsafe { issh_frdp_connect(&cfg, &cbs, err_buf.as_mut_ptr(), err_buf.len()) };
+        }
         if ptr.is_null() {
             let msg = unsafe { CStr::from_ptr(err_buf.as_ptr()).to_string_lossy().into_owned() };
+            #[cfg(target_os = "android")]
+            let msg = format!(
+                "{msg} (Wi-Fi/LAN网卡数: {})",
+                crate::net_utils::get_android_lan_network_handles().len()
+            );
             return Err(msg);
         }
         Ok(ptr as usize)
@@ -2022,6 +2072,10 @@ pub async fn rdp_connect(
             let ptr = raw_addr as *mut IsshFrdpSession;
             unsafe {
                 issh_frdp_run_loop(ptr);
+                #[cfg(target_os = "android")]
+                {
+                    let _ = crate::net_utils::set_android_process_network(0);
+                }
                 crate::rdp_kbd_hook::unregister_window_hook(shared_loop.hwnd);
                 shared_loop.stopped.store(true, Ordering::Relaxed);
                 shared_loop.frame_notify.notify_one();

@@ -57,6 +57,15 @@ pub fn is_private_lan_v4(ip: Ipv4Addr) -> bool {
         || (o[0] == 169 && o[1] == 254)
 }
 
+#[allow(dead_code)]
+pub fn is_private_lan_host(raw_host: &str) -> bool {
+    let clean = sanitize_host(raw_host);
+    match clean.parse::<IpAddr>() {
+        Ok(IpAddr::V4(v4)) => is_private_lan_v4(v4),
+        _ => false,
+    }
+}
+
 /// Zero-packet kernel routing table lookup: tells us which local interface IP the OS chose.
 pub fn probe_outbound_route(target: SocketAddr) -> String {
     let bind_addr = if target.is_ipv4() {
@@ -94,6 +103,7 @@ mod android_net {
     #[link(name = "android")]
     extern "C" {
         fn android_setsocknetwork(network: u64, fd: std::os::raw::c_int) -> std::os::raw::c_int;
+        fn android_setprocnetwork(network: u64) -> std::os::raw::c_int;
     }
 
     pub fn bind_socket_to_network(sock: &TcpSocket, net_handle: u64) -> Result<(), i32> {
@@ -104,6 +114,27 @@ mod android_net {
             Err(rc)
         }
     }
+
+    pub fn set_process_network(net_handle: u64) -> Result<(), i32> {
+        let rc = unsafe { android_setprocnetwork(net_handle) };
+        if rc == 0 {
+            Ok(())
+        } else {
+            Err(rc)
+        }
+    }
+}
+
+#[cfg(target_os = "android")]
+#[allow(dead_code)]
+pub fn set_android_process_network(net_handle: u64) -> Result<(), i32> {
+    android_net::set_process_network(net_handle)
+}
+
+#[cfg(not(target_os = "android"))]
+#[allow(dead_code)]
+pub fn set_android_process_network(_net_handle: u64) -> Result<(), i32> {
+    Ok(())
 }
 
 pub async fn connect_tcp_smart(
@@ -186,12 +217,20 @@ pub async fn connect_tcp_smart(
             }
             Ok(Err(e)) => {
                 let route_info = probe_outbound_route(target);
-                last_err = Some(format!("TCP 连接 {target} 失败: {e} ({route_info})"));
+                #[cfg(target_os = "android")]
+                let extra = format!(", Wi-Fi/LAN网卡数: {}", get_android_lan_network_handles().len());
+                #[cfg(not(target_os = "android"))]
+                let extra = "";
+                last_err = Some(format!("TCP 连接 {target} 失败: {e} ({route_info}{extra})"));
             }
             Err(_) => {
                 let route_info = probe_outbound_route(target);
+                #[cfg(target_os = "android")]
+                let extra = format!(", Wi-Fi/LAN网卡数: {}", get_android_lan_network_handles().len());
+                #[cfg(not(target_os = "android"))]
+                let extra = "";
                 last_err = Some(format!(
-                    "连接 {target} 超时 ({timeout_secs}s, {route_info})"
+                    "连接 {target} 超时 ({timeout_secs}s, {route_info}{extra})"
                 ));
             }
         }
