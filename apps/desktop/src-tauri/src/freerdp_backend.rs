@@ -321,15 +321,104 @@ struct ClipState {
     next_stream_id: u32,
 }
 
+#[derive(Debug, Clone, Copy)]
+struct DirtyRect {
+    left: u16,
+    top: u16,
+    right: u16,
+    bottom: u16,
+}
+
+impl DirtyRect {
+    fn area(&self) -> u64 {
+        let w = u64::from(self.right.saturating_sub(self.left).saturating_add(1));
+        let h = u64::from(self.bottom.saturating_sub(self.top).saturating_add(1));
+        w * h
+    }
+
+    fn union(&self, other: &DirtyRect) -> DirtyRect {
+        DirtyRect {
+            left: self.left.min(other.left),
+            top: self.top.min(other.top),
+            right: self.right.max(other.right),
+            bottom: self.bottom.max(other.bottom),
+        }
+    }
+}
+
+#[derive(Default)]
+struct DirtyRectBatch {
+    rects: Vec<DirtyRect>,
+}
+
+impl DirtyRectBatch {
+    fn is_empty(&self) -> bool {
+        self.rects.is_empty()
+    }
+
+    fn push(&mut self, rect: DirtyRect) {
+        for existing in &mut self.rects {
+            let combined = existing.union(&rect);
+            let sum_area = existing.area() + rect.area();
+            if combined.area() * 100 <= sum_area * 135 {
+                *existing = combined;
+                return;
+            }
+        }
+        if self.rects.len() >= 10 {
+            let mut best_idx = 0;
+            let mut best_bloat = u64::MAX;
+            for (i, existing) in self.rects.iter().enumerate() {
+                let bloat = existing
+                    .union(&rect)
+                    .area()
+                    .saturating_sub(existing.area() + rect.area());
+                if bloat < best_bloat {
+                    best_bloat = bloat;
+                    best_idx = i;
+                }
+            }
+            self.rects[best_idx] = self.rects[best_idx].union(&rect);
+        } else {
+            self.rects.push(rect);
+        }
+    }
+
+    fn take_for_flush(&mut self, img_w: u16, img_h: u16) -> Vec<DirtyRect> {
+        if self.rects.is_empty() {
+            return Vec::new();
+        }
+        let total_screen = u64::from(img_w) * u64::from(img_h);
+        let sum_area: u64 = self.rects.iter().map(DirtyRect::area).sum();
+        if self.rects.len() > 1 && total_screen > 0 && sum_area * 100 >= total_screen * 65 {
+            let mut all = self.rects[0];
+            for r in &self.rects[1..] {
+                all = all.union(r);
+            }
+            self.rects.clear();
+            return vec![all];
+        }
+        std::mem::take(&mut self.rects)
+    }
+}
+
+#[derive(Default)]
+struct ShadowFramebuffer {
+    width: u16,
+    height: u16,
+    rgba: Vec<u8>,
+    dirty: DirtyRectBatch,
+}
+
 struct SessionShared {
     session_id: String,
     app: AppHandle,
-    frame_tx: std::sync::mpsc::SyncSender<Vec<u8>>,
+    fb: StdMutex<ShadowFramebuffer>,
     ws_tx: StdMutex<Option<mpsc::Sender<Vec<u8>>>>,
     ws_connected: Arc<AtomicBool>,
+    stopped: AtomicBool,
     active: AtomicBool,
     target_fps: AtomicU32,
-    last_frame_at: StdMutex<Instant>,
     connected_dims: StdMutex<(u16, u16)>,
     raw_session: StdMutex<usize>,
     clip: StdMutex<ClipState>,
@@ -954,54 +1043,63 @@ extern "C" fn cb_on_frame(
     rgba_data: *const u8,
     stride: u32,
 ) {
-    if rgba_data.is_null() || w == 0 || h == 0 {
+    if rgba_data.is_null() || w == 0 || h == 0 || desktop_w == 0 || desktop_h == 0 {
         return;
     }
     let shared = unsafe { &*(user_data as *const SessionShared) };
-    if !shared.active.load(Ordering::Relaxed) {
+    let dw = desktop_w as u16;
+    let dh = desktop_h as u16;
+    let rx = (x as u16).min(dw.saturating_sub(1));
+    let ry = (y as u16).min(dh.saturating_sub(1));
+    let rw = (w as u16).min(dw.saturating_sub(rx));
+    let rh = (h as u16).min(dh.saturating_sub(ry));
+    if rw == 0 || rh == 0 {
         return;
     }
-    let row_bytes = (w as usize) * 4;
-    let stride_usize = stride as usize;
 
-    // Fast path: Zero-copy loopback binary WebSocket (`RDPF` header + dirty RGBA rect)
-    if shared.ws_connected.load(Ordering::Acquire) {
-        if let Ok(guard) = shared.ws_tx.lock() {
-            if let Some(ref tx) = *guard {
-                // Header: [b"RDPF", count=1u16, img_w: u16, img_h: u16, x: u16, y: u16, w: u16, h: u16]
-                let mut packet = Vec::with_capacity(18 + row_bytes * (h as usize));
-                packet.extend_from_slice(b"RDPF");
-                packet.extend_from_slice(&1u16.to_le_bytes());
-                packet.extend_from_slice(&(desktop_w as u16).to_le_bytes());
-                packet.extend_from_slice(&(desktop_h as u16).to_le_bytes());
-                packet.extend_from_slice(&(x as u16).to_le_bytes());
-                packet.extend_from_slice(&(y as u16).to_le_bytes());
-                packet.extend_from_slice(&(w as u16).to_le_bytes());
-                packet.extend_from_slice(&(h as u16).to_le_bytes());
-                for row in 0..(h as usize) {
-                    let offset = ((y as usize) + row) * stride_usize + (x as usize) * 4;
-                    let slice = unsafe { std::slice::from_raw_parts(rgba_data.add(offset), row_bytes) };
-                    packet.extend_from_slice(slice);
-                }
-                let _ = tx.try_send(packet);
-                return;
-            }
+    let Ok(mut fb) = shared.fb.lock() else {
+        return;
+    };
+    let expected_len = usize::from(dw) * usize::from(dh) * 4;
+    if fb.width != dw || fb.height != dh || fb.rgba.len() != expected_len {
+        fb.width = dw;
+        fb.height = dh;
+        fb.rgba.resize(expected_len, 0);
+        fb.dirty.rects.clear();
+        // Copy entire framebuffer on resize so nothing is stale
+        let dst_stride = usize::from(dw) * 4;
+        let src_stride = stride as usize;
+        for row in 0..usize::from(dh) {
+            let src_slice = unsafe {
+                std::slice::from_raw_parts(rgba_data.add(row * src_stride), dst_stride)
+            };
+            let dst_off = row * dst_stride;
+            fb.rgba[dst_off..dst_off + dst_stride].copy_from_slice(src_slice);
         }
+        fb.dirty.push(DirtyRect {
+            left: 0,
+            top: 0,
+            right: dw.saturating_sub(1),
+            bottom: dh.saturating_sub(1),
+        });
+        return;
     }
 
-    // Fallback before WS connects: async Tauri Channel
-    let mut packet = Vec::with_capacity(8 + row_bytes * (h as usize));
-    packet.extend_from_slice(&(x as u16).to_le_bytes());
-    packet.extend_from_slice(&(y as u16).to_le_bytes());
-    packet.extend_from_slice(&(w as u16).to_le_bytes());
-    packet.extend_from_slice(&(h as u16).to_le_bytes());
-
-    for row in 0..(h as usize) {
-        let offset = ((y as usize) + row) * stride_usize + (x as usize) * 4;
-        let slice = unsafe { std::slice::from_raw_parts(rgba_data.add(offset), row_bytes) };
-        packet.extend_from_slice(slice);
+    let dst_stride = usize::from(dw) * 4;
+    let src_stride = stride as usize;
+    let row_bytes = usize::from(rw) * 4;
+    for row in 0..usize::from(rh) {
+        let src_off = (usize::from(ry) + row) * src_stride + usize::from(rx) * 4;
+        let dst_off = (usize::from(ry) + row) * dst_stride + usize::from(rx) * 4;
+        let src_slice = unsafe { std::slice::from_raw_parts(rgba_data.add(src_off), row_bytes) };
+        fb.rgba[dst_off..dst_off + row_bytes].copy_from_slice(src_slice);
     }
-    let _ = shared.frame_tx.try_send(packet);
+    fb.dirty.push(DirtyRect {
+        left: rx,
+        top: ry,
+        right: rx.saturating_add(rw).saturating_sub(1),
+        bottom: ry.saturating_add(rh).saturating_sub(1),
+    });
 }
 
 extern "C" fn cb_on_transport(user_data: *mut c_void, is_udp: c_int) {
@@ -1578,29 +1676,16 @@ pub async fn rdp_connect(
         .unwrap_or_else(default_download_dir);
     let _ = std::fs::create_dir_all(&dl_dir);
 
-    // Bounded async frame channel (capacity 8): decouples FreeRDP decode thread from WebView2 IPC
-    let (frame_tx, frame_rx) = std::sync::mpsc::sync_channel::<Vec<u8>>(8);
-    std::thread::Builder::new()
-        .name(format!("rdp-ipc-{}", &session_id[..8]))
-        .spawn(move || {
-            while let Ok(packet) = frame_rx.recv() {
-                if on_frame.send(InvokeResponseBody::Raw(packet)).is_err() {
-                    break;
-                }
-            }
-        })
-        .map_err(|e| format!("启动画面推送线程失败: {e}"))?;
-
     let ws_connected = Arc::new(AtomicBool::new(false));
     let shared = Arc::new(SessionShared {
         session_id: session_id.clone(),
         app: app.clone(),
-        frame_tx,
+        fb: StdMutex::new(ShadowFramebuffer::default()),
         ws_tx: StdMutex::new(None),
         ws_connected: ws_connected.clone(),
+        stopped: AtomicBool::new(false),
         active: AtomicBool::new(params.active.unwrap_or(true)),
         target_fps: AtomicU32::new(u32::from(params.target_fps.unwrap_or(60).clamp(15, 120))),
-        last_frame_at: StdMutex::new(Instant::now() - Duration::from_secs(1)),
         connected_dims: StdMutex::new((params.width.max(480), params.height.max(480))),
         raw_session: StdMutex::new(0),
         clip: StdMutex::new(ClipState {
@@ -1716,6 +1801,162 @@ pub async fn rdp_connect(
         },
     );
 
+    // Dedicated 60fps lossless frame pacer: merges all dirty rects into ONE single `RDPF` WS packet
+    // per tick with lossless backpressure (never drops a single rect -> zero screen tearing/artifacts!).
+    let shared_pacer = shared.clone();
+    tokio::spawn(async move {
+        let mut ticker = tokio::time::interval(Duration::from_millis(16));
+        ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        while !shared_pacer.stopped.load(Ordering::Relaxed) {
+            ticker.tick().await;
+            if !shared_pacer.active.load(Ordering::Relaxed) {
+                continue;
+            }
+            let use_ws = shared_pacer.ws_connected.load(Ordering::Acquire);
+            if use_ws {
+                let tx_opt = shared_pacer.ws_tx.lock().ok().and_then(|g| g.clone());
+                if let Some(tx) = tx_opt {
+                    if tx.capacity() == 0 {
+                        // Backpressure: keep dirty_batch intact for next tick (zero dropped pixels!)
+                        continue;
+                    }
+                    let packet_opt = {
+                        let Ok(mut fb) = shared_pacer.fb.lock() else {
+                            continue;
+                        };
+                        if fb.width == 0 || fb.height == 0 || fb.dirty.is_empty() {
+                            None
+                        } else {
+                            let img_w = fb.width;
+                            let img_h = fb.height;
+                            let rects = fb.dirty.take_for_flush(img_w, img_h);
+                            let stride = usize::from(img_w) * 4;
+                            let mut valid: Vec<(u16, u16, u16, u16)> = Vec::with_capacity(rects.len());
+                            let mut total_bytes = 10usize;
+                            for d in rects {
+                                if d.left < img_w && d.top < img_h {
+                                    let rw = d
+                                        .right
+                                        .saturating_sub(d.left)
+                                        .saturating_add(1)
+                                        .min(img_w.saturating_sub(d.left));
+                                    let rh = d
+                                        .bottom
+                                        .saturating_sub(d.top)
+                                        .saturating_add(1)
+                                        .min(img_h.saturating_sub(d.top));
+                                    if rw > 0 && rh > 0 {
+                                        valid.push((d.left, d.top, rw, rh));
+                                        total_bytes += 8 + usize::from(rw) * usize::from(rh) * 4;
+                                    }
+                                }
+                            }
+                            if valid.is_empty() {
+                                None
+                            } else {
+                                let mut packet = Vec::with_capacity(total_bytes);
+                                packet.extend_from_slice(b"RDPF");
+                                packet.extend_from_slice(&(valid.len() as u16).to_le_bytes());
+                                packet.extend_from_slice(&img_w.to_le_bytes());
+                                packet.extend_from_slice(&img_h.to_le_bytes());
+                                for (rx, ry, rw, rh) in valid {
+                                    packet.extend_from_slice(&rx.to_le_bytes());
+                                    packet.extend_from_slice(&ry.to_le_bytes());
+                                    packet.extend_from_slice(&rw.to_le_bytes());
+                                    packet.extend_from_slice(&rh.to_le_bytes());
+                                    let row_bytes = usize::from(rw) * 4;
+                                    if rx == 0 && rw == img_w {
+                                        let start = usize::from(ry) * stride;
+                                        let end = start + row_bytes * usize::from(rh);
+                                        if end <= fb.rgba.len() {
+                                            packet.extend_from_slice(&fb.rgba[start..end]);
+                                        }
+                                    } else {
+                                        for row in 0..usize::from(rh) {
+                                            let start = (usize::from(ry) + row) * stride + usize::from(rx) * 4;
+                                            let end = start + row_bytes;
+                                            if end <= fb.rgba.len() {
+                                                packet.extend_from_slice(&fb.rgba[start..end]);
+                                            }
+                                        }
+                                    }
+                                }
+                                Some(packet)
+                            }
+                        }
+                    };
+                    if let Some(packet) = packet_opt {
+                        if tx.try_send(packet).is_err() {
+                            if let Ok(mut fb) = shared_pacer.fb.lock() {
+                                let w = fb.width;
+                                let h = fb.height;
+                                if w > 0 && h > 0 {
+                                    fb.dirty.push(DirtyRect {
+                                        left: 0,
+                                        top: 0,
+                                        right: w.saturating_sub(1),
+                                        bottom: h.saturating_sub(1),
+                                    });
+                                }
+                            }
+                        }
+                    }
+                    continue;
+                }
+            }
+
+            // Fallback before WS connects: Tauri Channel
+            let fallback_packets = {
+                let Ok(mut fb) = shared_pacer.fb.lock() else {
+                    continue;
+                };
+                if fb.width == 0 || fb.height == 0 || fb.dirty.is_empty() {
+                    Vec::new()
+                } else {
+                    let img_w = fb.width;
+                    let img_h = fb.height;
+                    let rects = fb.dirty.take_for_flush(img_w, img_h);
+                    let stride = usize::from(img_w) * 4;
+                    let mut out = Vec::with_capacity(rects.len());
+                    for d in rects {
+                        if d.left < img_w && d.top < img_h {
+                            let rw = d
+                                .right
+                                .saturating_sub(d.left)
+                                .saturating_add(1)
+                                .min(img_w.saturating_sub(d.left));
+                            let rh = d
+                                .bottom
+                                .saturating_sub(d.top)
+                                .saturating_add(1)
+                                .min(img_h.saturating_sub(d.top));
+                            if rw > 0 && rh > 0 {
+                                let row_bytes = usize::from(rw) * 4;
+                                let mut pkt = Vec::with_capacity(8 + row_bytes * usize::from(rh));
+                                pkt.extend_from_slice(&d.left.to_le_bytes());
+                                pkt.extend_from_slice(&d.top.to_le_bytes());
+                                pkt.extend_from_slice(&rw.to_le_bytes());
+                                pkt.extend_from_slice(&rh.to_le_bytes());
+                                for row in 0..usize::from(rh) {
+                                    let start = (usize::from(d.top) + row) * stride + usize::from(d.left) * 4;
+                                    let end = start + row_bytes;
+                                    if end <= fb.rgba.len() {
+                                        pkt.extend_from_slice(&fb.rgba[start..end]);
+                                    }
+                                }
+                                out.push(pkt);
+                            }
+                        }
+                    }
+                    out
+                }
+            };
+            for pkt in fallback_packets {
+                let _ = on_frame.send(InvokeResponseBody::Raw(pkt));
+            }
+        }
+    });
+
     // Dedicated OS thread running the FreeRDP event loop (handles TCP + UDP 3389 + all virtual channels)
     let shared_loop = shared.clone();
     std::thread::Builder::new()
@@ -1724,6 +1965,7 @@ pub async fn rdp_connect(
             let ptr = raw_addr as *mut IsshFrdpSession;
             unsafe {
                 issh_frdp_run_loop(ptr);
+                shared_loop.stopped.store(true, Ordering::Relaxed);
                 *shared_loop.raw_session.lock().unwrap() = 0;
                 if let Ok(mut guard) = shared_loop.ws_tx.lock() {
                     *guard = None;
