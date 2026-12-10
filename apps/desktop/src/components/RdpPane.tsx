@@ -185,14 +185,16 @@ function parseResolution(
     containerH && containerH >= 160 ? containerH : window.innerHeight || (isMobileEnv ? 844 : 900);
 
   if (isMobileEnv) {
-    // Mobile: match exact screen aspect ratio (0% black bars in both portrait & landscape)
-    // using physical pixel density so Windows icons aren't oversized and the full desktop fits.
+    // Mobile / Tablet: match exact device aspect ratio (0% black bars in portrait & landscape)
+    // with Windows App-style comfortable touch sizing (phone ~1280px, tablet ~1440px long edge)
+    // so icons are easy to tap AND GPU video streaming stays butter-smooth at 60fps!
     const dpr = Math.max(1, window.devicePixelRatio || 1);
     let w = cw * dpr;
     let h = ch * dpr;
     const longEdge = Math.max(w, h);
-    // Guarantee at least 1600px on the long edge (enough desktop space) and cap at 2160px (smooth 60fps)
-    const targetLong = Math.max(1600, Math.min(2160, longEdge));
+    const cssLongEdge = Math.max(cw, ch);
+    const idealLong = cssLongEdge >= 960 ? 1440 : 1280;
+    const targetLong = Math.min(idealLong, Math.max(960, longEdge));
     if (longEdge > 0 && Math.abs(targetLong - longEdge) > 1) {
       const ratio = targetLong / longEdge;
       w *= ratio;

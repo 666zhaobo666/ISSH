@@ -43,13 +43,13 @@ jobs:
         uses: actions/cache@v4
         with:
           path: C:\freerdp3-win64
-          key: freerdp3-win64-3.10.3-v1
+          key: freerdp3-win64-3.34.2-mf-v1
 
       - name: Setup MSVC Developer Environment
         if: steps.cache-freerdp-win.outputs.cache-hit != 'true'
         uses: ilammy/msvc-dev-cmd@v1
 
-      - name: Build FreeRDP 3 (Windows x64 + UDP + OpenH264)
+      - name: Build FreeRDP 3 (Windows x64 + UDP + Media Foundation GPU H.264)
         if: steps.cache-freerdp-win.outputs.cache-hit != 'true'
         shell: pwsh
         run: |
@@ -57,7 +57,7 @@ jobs:
           $vcpkg = $env:VCPKG_INSTALLATION_ROOT
           & "$vcpkg\vcpkg.exe" install openssl:x64-windows zlib:x64-windows openh264:x64-windows
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          git clone --depth 1 --branch 3.10.3 https://github.com/FreeRDP/FreeRDP.git C:\freerdp-src
+          git clone --depth 1 --branch 3.34.2 https://github.com/FreeRDP/FreeRDP.git C:\freerdp-src
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           cmake -S C:\freerdp-src -B C:\freerdp-build -G Ninja `
             -DCMAKE_BUILD_TYPE=Release `
@@ -69,7 +69,11 @@ jobs:
             -DWITH_CLIENT_CHANNELS=ON `
             -DWITH_SERVER=OFF `
             -DWITH_SAMPLE=OFF `
+            -DWITH_MEDIA_FOUNDATION=ON `
             -DWITH_OPENH264=ON `
+            -DWITH_JSON_DISABLED=ON `
+            -DWITH_AAD=OFF `
+            -DWITH_WEBVIEW=OFF `
             -DWITH_FFMPEG=OFF `
             -DWITH_SWSCALE=OFF `
             -DWITH_CAIRO=OFF `
@@ -157,9 +161,9 @@ jobs:
         uses: actions/cache@v4
         with:
           path: /tmp/freerdp3-android-arm64
-          key: freerdp3-android-arm64-3.10.3-v2
+          key: freerdp3-android-arm64-3.34.2-mc-v1
 
-      - name: Build FreeRDP 3 (Android arm64-v8a + OpenSSL + UDP)
+      - name: Build FreeRDP 3 (Android arm64-v8a + OpenSSL + UDP + MediaCodec GPU H.264)
         if: steps.cache-freerdp-android.outputs.cache-hit != 'true'
         shell: bash
         run: |
@@ -185,8 +189,8 @@ jobs:
           make install_dev
           popd
 
-          # 2. Build FreeRDP 3.10.3 for Android arm64-v8a
-          git clone --depth 1 --branch 3.10.3 https://github.com/FreeRDP/FreeRDP.git /tmp/freerdp-android-src
+          # 2. Build FreeRDP 3.34.2 for Android arm64-v8a with MediaCodec GPU H.264 hardware decoding
+          git clone --depth 1 --branch 3.34.2 https://github.com/FreeRDP/FreeRDP.git /tmp/freerdp-android-src
           cmake -S /tmp/freerdp-android-src -B /tmp/freerdp-android-build -G Ninja \
             -DCMAKE_TOOLCHAIN_FILE="$NDK_DIR/build/cmake/android.toolchain.cmake" \
             -DANDROID_ABI=arm64-v8a \
@@ -202,6 +206,10 @@ jobs:
             -DWITH_CLIENT_ANDROID=OFF \
             -DWITH_SERVER=OFF \
             -DWITH_SAMPLE=OFF \
+            -DWITH_MEDIACODEC=ON \
+            -DWITH_JSON_DISABLED=ON \
+            -DWITH_AAD=OFF \
+            -DWITH_WEBVIEW=OFF \
             -DWITH_FFMPEG=OFF \
             -DWITH_SWSCALE=OFF \
             -DWITH_CAIRO=OFF \
