@@ -887,17 +887,9 @@ int issh_frdp_send_touch(IsshFrdpSession* s, int kind, int32_t contact_id, int32
     } else if (kind == 1 && rdpei->TouchUpdate) {
         rdpei->TouchUpdate(rdpei, (int)contact_id, (int)x, (int)y, &cid);
         return 1;
-    } else if (kind == 2 && rdpei->TouchEnd) {
+    } else if ((kind == 2 || kind == 3) && rdpei->TouchEnd) {
         rdpei->TouchEnd(rdpei, (int)contact_id, (int)x, (int)y, &cid);
         return 1;
-    } else if (kind == 3) {
-        if (rdpei->TouchCancel) {
-            rdpei->TouchCancel(rdpei, (int)contact_id, (int)x, (int)y);
-            return 1;
-        } else if (rdpei->TouchEnd) {
-            rdpei->TouchEnd(rdpei, (int)contact_id, (int)x, (int)y, &cid);
-            return 1;
-        }
     }
     return 0;
 }
