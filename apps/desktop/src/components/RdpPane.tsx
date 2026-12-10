@@ -49,6 +49,7 @@ import {
   rdpSendCombo,
   rdpSendKey,
   rdpSendMouse as rdpSendMouseRaw,
+  rdpSendTouch,
   rdpSendUnicode,
   rdpSetActive,
   rdpSetClipboardText,
@@ -406,6 +407,41 @@ export function RdpPane({
   const [viewportSize, setViewportSize] = useState<{ w: number; h: number }>({ w: 0, h: 0 });
   const [virtualCursor, setVirtualCursor] = useState<{ x: number; y: number }>({ x: 640, y: 360 });
   const virtualCursorRef = useRef<{ x: number; y: number }>({ x: 640, y: 360 });
+  const virtualCursorElRef = useRef<HTMLDivElement>(null);
+  const fittedSizeRef = useRef<{ w: number; h: number } | null>(null);
+  const lastTouchMouseSentRef = useRef<number>(0);
+  const lastTouchRdpeiSentRef = useRef<number>(0);
+  const rdpeiSupportedRef = useRef<boolean | null>(null);
+  const edgePanRafRef = useRef<number | null>(null);
+  const edgePanDirRef = useRef<{ vx: number; vy: number }>({ vx: 0, vy: 0 });
+  const edgePanLastTsRef = useRef<number>(0);
+
+  // Zero-React-rerender DOM update for mobile virtual cursor (60-120fps with 0% React overhead)
+  const syncVirtualCursorDom = useCallback((x: number, y: number) => {
+    virtualCursorRef.current = { x, y };
+    const el = virtualCursorElRef.current;
+    if (!el) return;
+    const sz = desktopSizeRef.current;
+    const fitted = fittedSizeRef.current;
+    if (fitted && fitted.w > 0 && fitted.h > 0) {
+      const px = (x / Math.max(1, sz.width)) * fitted.w;
+      const py = (y / Math.max(1, sz.height)) * fitted.h;
+      el.style.transform = `translate3d(${px}px, ${py}px, 0)`;
+    } else {
+      el.style.left = `${(x / Math.max(1, sz.width)) * 100}%`;
+      el.style.top = `${(y / Math.max(1, sz.height)) * 100}%`;
+    }
+  }, []);
+
+  const stopEdgePan = useCallback(() => {
+    edgePanDirRef.current = { vx: 0, vy: 0 };
+    if (edgePanRafRef.current !== null) {
+      window.cancelAnimationFrame(edgePanRafRef.current);
+      edgePanRafRef.current = null;
+    }
+  }, []);
+
+  useEffect(() => () => stopEdgePan(), [stopEdgePan]);
   const [zoom, setZoom] = useState(1);
   const [pan, setPan] = useState<{ x: number; y: number }>({ x: 0, y: 0 });
   const zoomRef = useRef(1);
@@ -846,7 +882,8 @@ export function RdpPane({
           }
           const cx = Math.round(res.width / 2);
           const cy = Math.round(res.height / 2);
-          virtualCursorRef.current = { x: cx, y: cy };
+          rdpeiSupportedRef.current = null;
+          syncVirtualCursorDom(cx, cy);
           setVirtualCursor({ x: cx, y: cy });
           rdpSetActive(res.sessionId, activeRef.current);
           rdpSetTargetFps(res.sessionId, 60);
@@ -1497,10 +1534,74 @@ export function RdpPane({
     }
   };
 
+  const startEdgePan = (vx: number, vy: number) => {
+    edgePanDirRef.current = { vx, vy };
+    if (edgePanRafRef.current !== null) return;
+    edgePanLastTsRef.current = performance.now();
+    const tick = (now: number) => {
+      const dir = edgePanDirRef.current;
+      const sid = sessionIdRef.current;
+      if ((dir.vx === 0 && dir.vy === 0) || !sid || viewOnlyRef.current) {
+        edgePanRafRef.current = null;
+        return;
+      }
+      const dt = Math.min(0.05, Math.max(0.001, (now - edgePanLastTsRef.current) / 1000));
+      edgePanLastTsRef.current = now;
+      const len = Math.hypot(dir.vx, dir.vy) || 1;
+      const sz = desktopSizeRef.current;
+      // Steady ~620 desktop-px/sec glide toward the held screen edge (Windows App style)
+      const speedPx = Math.max(520, Math.min(820, Math.max(sz.width, sz.height) * 0.32));
+      const cur = virtualCursorRef.current;
+      const nx = Math.max(0, Math.min(sz.width - 1, Math.round(cur.x + (dir.vx / len) * speedPx * dt)));
+      const ny = Math.max(0, Math.min(sz.height - 1, Math.round(cur.y + (dir.vy / len) * speedPx * dt)));
+      if (nx !== cur.x || ny !== cur.y) {
+        syncVirtualCursorDom(nx, ny);
+        if (now - lastTouchMouseSentRef.current >= 8) {
+          lastTouchMouseSentRef.current = now;
+          rdpSendMouse(sid, 'move', nx, ny);
+        }
+      }
+      edgePanRafRef.current = window.requestAnimationFrame(tick);
+    };
+    edgePanRafRef.current = window.requestAnimationFrame(tick);
+  };
+
   const handleTouchStart = (e: React.TouchEvent<HTMLDivElement>) => {
     if (!sessionIdRef.current || status !== 'connected') return;
+    const sid = sessionIdRef.current;
+
+    // Direct Touch mode: use native Windows RDPEI multi-touch (Surface Pro behavior:
+    // scrolling pages never selects text, native pinch-zoom, native long-press & drag!)
+    if (touchControlMode === 'direct' && !viewOnlyRef.current && rdpeiSupportedRef.current !== false) {
+      const changed = Array.from(e.changedTouches);
+      if (rdpeiSupportedRef.current === true) {
+        for (const t of changed) {
+          const pos = clientToDesktop(t.clientX, t.clientY);
+          void rdpSendTouch(sid, 'begin', t.identifier, pos.x, pos.y, true);
+        }
+        return;
+      }
+      // First touch on this session: probe RDPEI support via invoke (fast ~1ms)
+      const first = changed[0];
+      if (first) {
+        const pos = clientToDesktop(first.clientX, first.clientY);
+        void rdpSendTouch(sid, 'begin', first.identifier, pos.x, pos.y, false).then((ok) => {
+          rdpeiSupportedRef.current = ok;
+          if (ok) {
+            for (let i = 1; i < changed.length; i++) {
+              const t = changed[i];
+              const p = clientToDesktop(t.clientX, t.clientY);
+              void rdpSendTouch(sid, 'begin', t.identifier, p.x, p.y, true);
+            }
+          }
+        });
+        return;
+      }
+    }
+
     const st = touchStateRef.current;
     clearLongPress();
+    stopEdgePan();
 
     if (e.touches.length === 3) {
       clearPendingTap();
@@ -1590,6 +1691,21 @@ export function RdpPane({
 
   const handleTouchMove = (e: React.TouchEvent<HTMLDivElement>) => {
     if (!sessionIdRef.current || status !== 'connected') return;
+    const sid = sessionIdRef.current;
+
+    // Direct Touch native RDPEI multi-touch updates (8ms throttled -> zero main-thread/IPC flood)
+    if (touchControlMode === 'direct' && !viewOnlyRef.current && rdpeiSupportedRef.current !== false) {
+      const now = performance.now();
+      if (now - lastTouchRdpeiSentRef.current >= 8) {
+        lastTouchRdpeiSentRef.current = now;
+        for (const t of Array.from(e.changedTouches)) {
+          const pos = clientToDesktop(t.clientX, t.clientY);
+          void rdpSendTouch(sid, 'update', t.identifier, pos.x, pos.y, true);
+        }
+      }
+      return;
+    }
+
     const st = touchStateRef.current;
 
     if (e.touches.length === 3 && st.count === 3) {
@@ -1668,9 +1784,23 @@ export function RdpPane({
             Math.round(virtualCursorRef.current.y + dy * scaleY * sens * velBoost)
           )
         );
-        virtualCursorRef.current = { x: nx, y: ny };
-        setVirtualCursor({ x: nx, y: ny });
-        rdpSendMouse(sessionIdRef.current, 'move', nx, ny);
+        // Direct DOM update (0 React re-renders!) + 8ms throttled RDP mouse move
+        syncVirtualCursorDom(nx, ny);
+        const now = performance.now();
+        if (now - lastTouchMouseSentRef.current >= 8) {
+          lastTouchMouseSentRef.current = now;
+          rdpSendMouse(sessionIdRef.current, 'move', nx, ny);
+        }
+
+        // Edge Auto-Pan (Windows App style): holding finger near screen edges glides cursor steadily!
+        const EDGE_ZONE = 26;
+        const evx = t.clientX <= EDGE_ZONE ? -1 : t.clientX >= window.innerWidth - EDGE_ZONE ? 1 : 0;
+        const evy = t.clientY <= EDGE_ZONE ? -1 : t.clientY >= window.innerHeight - EDGE_ZONE ? 1 : 0;
+        if (evx !== 0 || evy !== 0) {
+          startEdgePan(evx, evy);
+        } else {
+          stopEdgePan();
+        }
       } else {
         // Direct touch: check Windows native edge swipes first
         if (st.edgeTriggered) return;
@@ -1715,7 +1845,18 @@ export function RdpPane({
 
   const handleTouchEnd = (e: React.TouchEvent<HTMLDivElement>) => {
     clearLongPress();
+    stopEdgePan();
     if (!sessionIdRef.current || status !== 'connected') return;
+    const sid = sessionIdRef.current;
+
+    if (touchControlMode === 'direct' && !viewOnlyRef.current && rdpeiSupportedRef.current !== false) {
+      for (const t of Array.from(e.changedTouches)) {
+        const pos = clientToDesktop(t.clientX, t.clientY);
+        void rdpSendTouch(sid, 'end', t.identifier, pos.x, pos.y, true);
+      }
+      return;
+    }
+
     const st = touchStateRef.current;
 
     if (st.count === 3 && e.touches.length === 0) {
@@ -2688,6 +2829,24 @@ export function RdpPane({
         onTouchStart={touchModeEnv ? handleTouchStart : undefined}
         onTouchMove={touchModeEnv ? handleTouchMove : undefined}
         onTouchEnd={touchModeEnv ? handleTouchEnd : undefined}
+        onTouchCancel={
+          touchModeEnv
+            ? (e) => {
+                clearLongPress();
+                stopEdgePan();
+                if (
+                  touchControlMode === 'direct' &&
+                  sessionIdRef.current &&
+                  rdpeiSupportedRef.current === true
+                ) {
+                  for (const t of Array.from(e.changedTouches)) {
+                    const pos = clientToDesktop(t.clientX, t.clientY);
+                    void rdpSendTouch(sessionIdRef.current, 'cancel', t.identifier, pos.x, pos.y, true);
+                  }
+                }
+              }
+            : undefined
+        }
         className={`relative flex min-h-0 flex-1 items-center justify-center touch-none ${
           fitMode === 'actual' ? 'overflow-auto' : 'overflow-hidden'
         }`}
@@ -2706,6 +2865,7 @@ export function RdpPane({
                   };
                 })()
               : null;
+          fittedSizeRef.current = fitted;
 
           return (
             <div
@@ -2758,6 +2918,7 @@ export function RdpPane({
                   const hy = Math.round((remoteCursorImg.hotY ?? 0) * cScale);
                   return (
                     <div
+                      ref={virtualCursorElRef}
                       className="pointer-events-none absolute left-0 top-0 z-20 will-change-transform"
                       style={{
                         transform: fitted

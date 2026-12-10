@@ -29,10 +29,12 @@
 #include <freerdp/client/cmdline.h>
 #include <freerdp/client/cliprdr.h>
 #include <freerdp/client/disp.h>
+#include <freerdp/client/rdpei.h>
 #include <freerdp/client/rdpgfx.h>
 #include <freerdp/channels/channels.h>
 #include <freerdp/channels/cliprdr.h>
 #include <freerdp/channels/disp.h>
+#include <freerdp/channels/rdpei.h>
 #include <freerdp/channels/rdpgfx.h>
 
 #define ISSH_CLIP_FMT_FILEGROUP_W 0xC001
@@ -50,6 +52,7 @@ struct IsshFrdpSession {
     DispClientContext* disp;
     CliprdrClientContext* cliprdr;
     RdpgfxClientContext* gfx;
+    RdpeiClientContext* rdpei;
     uint32_t clip_file_group_fmt_id;
     int has_disp_caps;
     int pending_resize;
@@ -282,6 +285,11 @@ static void issh_on_channel_connected(void* context, const ChannelConnectedEvent
         EnterCriticalSection(&s->lock);
         s->disp = disp;
         LeaveCriticalSection(&s->lock);
+    } else if (strcmp(e->name, RDPEI_DVC_CHANNEL_NAME) == 0) {
+        RdpeiClientContext* rdpei = (RdpeiClientContext*)e->pInterface;
+        EnterCriticalSection(&s->lock);
+        s->rdpei = rdpei;
+        LeaveCriticalSection(&s->lock);
     } else if (strcmp(e->name, CLIPRDR_SVC_CHANNEL_NAME) == 0) {
         CliprdrClientContext* clip = (CliprdrClientContext*)e->pInterface;
         clip->custom = s;
@@ -313,6 +321,10 @@ static void issh_on_channel_disconnected(void* context, const ChannelDisconnecte
         EnterCriticalSection(&s->lock);
         s->disp = NULL;
         s->has_disp_caps = 0;
+        LeaveCriticalSection(&s->lock);
+    } else if (strcmp(e->name, RDPEI_DVC_CHANNEL_NAME) == 0) {
+        EnterCriticalSection(&s->lock);
+        s->rdpei = NULL;
         LeaveCriticalSection(&s->lock);
     } else if (strcmp(e->name, CLIPRDR_SVC_CHANNEL_NAME) == 0) {
         EnterCriticalSection(&s->lock);
@@ -727,8 +739,9 @@ IsshFrdpSession* issh_frdp_connect(
         freerdp_settings_set_bool(settings, FreeRDP_SupportMultitransport, FALSE);
     }
 
-    /* Extensions: DisplayControl (hot resize), CLIPRDR, RDPSND */
+    /* Extensions: DisplayControl (hot resize), RDPEI (native touch), CLIPRDR, RDPSND */
     freerdp_settings_set_bool(settings, FreeRDP_SupportDisplayControl, cfg->test_only ? FALSE : TRUE);
+    freerdp_settings_set_bool(settings, FreeRDP_MultiTouchInput, cfg->test_only ? FALSE : TRUE);
     freerdp_settings_set_bool(settings, FreeRDP_RedirectClipboard, (!cfg->test_only && cfg->clipboard) ? TRUE : FALSE);
     freerdp_settings_set_bool(settings, FreeRDP_AudioPlayback, (!cfg->test_only && cfg->audio_mode == 0) ? TRUE : FALSE);
     freerdp_settings_set_bool(settings, FreeRDP_RemoteConsoleAudio, (!cfg->test_only && cfg->audio_mode == 1) ? TRUE : FALSE);
@@ -858,6 +871,35 @@ void issh_frdp_send_unicode(IsshFrdpSession* s, uint16_t codepoint, int down) {
     if (!s || !s->instance || !s->instance->context || !s->instance->context->input) return;
     UINT16 flags = down ? KBD_FLAGS_DOWN : KBD_FLAGS_RELEASE;
     freerdp_input_send_unicode_keyboard_event(s->instance->context->input, flags, codepoint);
+}
+
+int issh_frdp_send_touch(IsshFrdpSession* s, int kind, int32_t contact_id, int32_t x, int32_t y) {
+    if (!s) return 0;
+    EnterCriticalSection(&s->lock);
+    RdpeiClientContext* rdpei = s->rdpei;
+    LeaveCriticalSection(&s->lock);
+    if (!rdpei) return 0;
+
+    int cid = 0;
+    if (kind == 0 && rdpei->TouchBegin) {
+        rdpei->TouchBegin(rdpei, (int)contact_id, (int)x, (int)y, &cid);
+        return 1;
+    } else if (kind == 1 && rdpei->TouchUpdate) {
+        rdpei->TouchUpdate(rdpei, (int)contact_id, (int)x, (int)y, &cid);
+        return 1;
+    } else if (kind == 2 && rdpei->TouchEnd) {
+        rdpei->TouchEnd(rdpei, (int)contact_id, (int)x, (int)y, &cid);
+        return 1;
+    } else if (kind == 3) {
+        if (rdpei->TouchCancel) {
+            rdpei->TouchCancel(rdpei, (int)contact_id, (int)x, (int)y);
+            return 1;
+        } else if (rdpei->TouchEnd) {
+            rdpei->TouchEnd(rdpei, (int)contact_id, (int)x, (int)y, &cid);
+            return 1;
+        }
+    }
+    return 0;
 }
 
 int issh_frdp_resize(IsshFrdpSession* s, uint32_t width, uint32_t height, uint32_t scale_factor) {

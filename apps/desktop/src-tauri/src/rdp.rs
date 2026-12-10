@@ -3033,6 +3033,18 @@ pub async fn rdp_send_mouse(
 }
 
 #[tauri::command]
+pub async fn rdp_send_touch(
+    _state: State<'_, RdpManager>,
+    _session_id: String,
+    _kind: String,
+    _contact_id: i32,
+    _x: i32,
+    _y: i32,
+) -> Result<bool, String> {
+    Ok(false)
+}
+
+#[tauri::command]
 pub async fn rdp_send_key(
     state: State<'_, RdpManager>,
     session_id: String,

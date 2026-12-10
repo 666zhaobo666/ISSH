@@ -410,6 +410,7 @@ pub fn run() {
             rdp::rdp_resize,
             rdp::rdp_disconnect,
             rdp::rdp_send_mouse,
+            rdp::rdp_send_touch,
             rdp::rdp_send_key,
             rdp::rdp_send_unicode,
             rdp::rdp_send_combo,

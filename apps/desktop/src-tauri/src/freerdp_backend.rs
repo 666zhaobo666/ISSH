@@ -10,9 +10,9 @@ use std::ffi::{c_char, c_int, c_void, CStr, CString};
 use std::fs::{File, OpenOptions};
 use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex as StdMutex};
-use std::time::{Duration, Instant};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use tauri::ipc::{Channel, InvokeResponseBody};
 use tauri::{AppHandle, Emitter, Manager, State};
 use tokio::sync::{mpsc, oneshot, Mutex, RwLock};
@@ -97,6 +97,7 @@ extern "C" {
     fn issh_frdp_send_mouse(s: *mut IsshFrdpSession, flags: u16, x: u16, y: u16);
     fn issh_frdp_send_key(s: *mut IsshFrdpSession, scancode: u16, extended: c_int, down: c_int);
     fn issh_frdp_send_unicode(s: *mut IsshFrdpSession, codepoint: u16, down: c_int);
+    fn issh_frdp_send_touch(s: *mut IsshFrdpSession, kind: c_int, contact_id: i32, x: i32, y: i32) -> c_int;
     fn issh_frdp_resize(s: *mut IsshFrdpSession, width: u32, height: u32, scale_factor: u32) -> c_int;
 
     fn issh_frdp_clip_announce_text(s: *mut IsshFrdpSession) -> c_int;
@@ -416,6 +417,8 @@ struct SessionShared {
     hwnd: isize,
     fb: StdMutex<ShadowFramebuffer>,
     frame_notify: tokio::sync::Notify,
+    frame_in_flight: AtomicBool,
+    last_frame_sent_ms: AtomicU64,
     ws_tx: StdMutex<Option<mpsc::Sender<Vec<u8>>>>,
     ws_connected: Arc<AtomicBool>,
     stopped: AtomicBool,
@@ -942,6 +945,7 @@ async fn spawn_freerdp_frame_ws(
         let Some(stream) = ws_stream else {
             return;
         };
+        let _ = stream.set_nodelay(true);
 
         let (mut reader, mut writer) = stream.into_split();
         let shared_mouse = shared.clone();
@@ -991,12 +995,28 @@ async fn spawn_freerdp_frame_ws(
                         payload[i] ^= mask[i & 3];
                     }
                 }
-                if opcode == 0x02 && len >= 6 && payload[0] == 0x01 {
-                    let x = u16::from_le_bytes([payload[2], payload[3]]);
-                    let y = u16::from_le_bytes([payload[4], payload[5]]);
-                    let ptr = shared_mouse.raw_ptr();
-                    if !ptr.is_null() {
-                        unsafe { issh_frdp_send_mouse(ptr, PTR_FLAGS_MOVE, x, y) };
+                if opcode == 0x02 && len >= 1 {
+                    if payload[0] == 0x01 && len >= 6 {
+                        let x = u16::from_le_bytes([payload[2], payload[3]]);
+                        let y = u16::from_le_bytes([payload[4], payload[5]]);
+                        let ptr = shared_mouse.raw_ptr();
+                        if !ptr.is_null() {
+                            unsafe { issh_frdp_send_mouse(ptr, PTR_FLAGS_MOVE, x, y) };
+                        }
+                    } else if payload[0] == 0x02 {
+                        // Frame ACK from WebView: unlock next coalesced frame immediately!
+                        shared_mouse.frame_in_flight.store(false, Ordering::Release);
+                        shared_mouse.frame_notify.notify_one();
+                    } else if payload[0] == 0x03 && len >= 10 {
+                        // Direct binary RDPEI multi-touch packet (<0.1ms)
+                        let kind = c_int::from(payload[1]);
+                        let contact_id = i32::from_le_bytes([payload[2], payload[3], payload[4], payload[5]]);
+                        let x = i32::from(u16::from_le_bytes([payload[6], payload[7]]));
+                        let y = i32::from(u16::from_le_bytes([payload[8], payload[9]]));
+                        let ptr = shared_mouse.raw_ptr();
+                        if !ptr.is_null() {
+                            unsafe { issh_frdp_send_touch(ptr, kind, contact_id, x, y) };
+                        }
                     }
                 }
             }
@@ -1664,28 +1684,27 @@ pub async fn rdp_test_connection(app: AppHandle, params: RdpConnectParams) -> Re
             on_clip_file_contents_response: None,
         };
         let mut err_buf = [0 as c_char; 512];
-        let mut ptr: *mut IsshFrdpSession = std::ptr::null_mut();
         #[cfg(target_os = "android")]
-        {
+        let ptr: *mut IsshFrdpSession = {
+            let mut p: *mut IsshFrdpSession = std::ptr::null_mut();
             if is_lan_host {
                 for h in crate::net_utils::get_android_lan_network_handles() {
                     let _ = crate::net_utils::set_android_process_network(h);
-                    ptr = unsafe { issh_frdp_connect(&cfg, &cbs, err_buf.as_mut_ptr(), err_buf.len()) };
-                    if !ptr.is_null() {
+                    p = unsafe { issh_frdp_connect(&cfg, &cbs, err_buf.as_mut_ptr(), err_buf.len()) };
+                    if !p.is_null() {
                         break;
                     }
                 }
             }
-            if ptr.is_null() {
+            if p.is_null() {
                 let _ = crate::net_utils::set_android_process_network(0);
-                ptr = unsafe { issh_frdp_connect(&cfg, &cbs, err_buf.as_mut_ptr(), err_buf.len()) };
+                p = unsafe { issh_frdp_connect(&cfg, &cbs, err_buf.as_mut_ptr(), err_buf.len()) };
             }
             let _ = crate::net_utils::set_android_process_network(0);
-        }
+            p
+        };
         #[cfg(not(target_os = "android"))]
-        {
-            ptr = unsafe { issh_frdp_connect(&cfg, &cbs, err_buf.as_mut_ptr(), err_buf.len()) };
-        }
+        let ptr = unsafe { issh_frdp_connect(&cfg, &cbs, err_buf.as_mut_ptr(), err_buf.len()) };
         if ptr.is_null() {
             let msg = unsafe { CStr::from_ptr(err_buf.as_ptr()).to_string_lossy().into_owned() };
             return Err(msg);
@@ -1733,6 +1752,8 @@ pub async fn rdp_connect(
         hwnd,
         fb: StdMutex::new(ShadowFramebuffer::default()),
         frame_notify: tokio::sync::Notify::new(),
+        frame_in_flight: AtomicBool::new(false),
+        last_frame_sent_ms: AtomicU64::new(0),
         ws_tx: StdMutex::new(None),
         ws_connected: ws_connected.clone(),
         stopped: AtomicBool::new(false),
@@ -1811,27 +1832,26 @@ pub async fn rdp_connect(
         };
 
         let mut err_buf = [0 as c_char; 512];
-        let mut ptr: *mut IsshFrdpSession = std::ptr::null_mut();
         #[cfg(target_os = "android")]
-        {
+        let ptr: *mut IsshFrdpSession = {
+            let mut p: *mut IsshFrdpSession = std::ptr::null_mut();
             if is_lan_host {
                 for h in crate::net_utils::get_android_lan_network_handles() {
                     let _ = crate::net_utils::set_android_process_network(h);
-                    ptr = unsafe { issh_frdp_connect(&cfg, &cbs, err_buf.as_mut_ptr(), err_buf.len()) };
-                    if !ptr.is_null() {
+                    p = unsafe { issh_frdp_connect(&cfg, &cbs, err_buf.as_mut_ptr(), err_buf.len()) };
+                    if !p.is_null() {
                         break;
                     }
                 }
             }
-            if ptr.is_null() {
+            if p.is_null() {
                 let _ = crate::net_utils::set_android_process_network(0);
-                ptr = unsafe { issh_frdp_connect(&cfg, &cbs, err_buf.as_mut_ptr(), err_buf.len()) };
+                p = unsafe { issh_frdp_connect(&cfg, &cbs, err_buf.as_mut_ptr(), err_buf.len()) };
             }
-        }
+            p
+        };
         #[cfg(not(target_os = "android"))]
-        {
-            ptr = unsafe { issh_frdp_connect(&cfg, &cbs, err_buf.as_mut_ptr(), err_buf.len()) };
-        }
+        let ptr = unsafe { issh_frdp_connect(&cfg, &cbs, err_buf.as_mut_ptr(), err_buf.len()) };
         if ptr.is_null() {
             let msg = unsafe { CStr::from_ptr(err_buf.as_ptr()).to_string_lossy().into_owned() };
             #[cfg(target_os = "android")]
@@ -1921,8 +1941,21 @@ pub async fn rdp_connect(
             if use_ws {
                 let tx_opt = shared_pacer.ws_tx.lock().ok().and_then(|g| g.clone());
                 if let Some(tx) = tx_opt {
+                    let now_ms = SystemTime::now()
+                        .duration_since(UNIX_EPOCH)
+                        .map(|d| d.as_millis() as u64)
+                        .unwrap_or(0);
+                    // Zero-bufferbloat Frame ACK flow control:
+                    // Wait for WebView to finish rendering the previous frame (max 150ms watchdog)
+                    // while all incoming FreeRDP dirty rects coalesce into the single latest frame!
+                    if shared_pacer.frame_in_flight.load(Ordering::Acquire) {
+                        let sent_ms = shared_pacer.last_frame_sent_ms.load(Ordering::Relaxed);
+                        if now_ms.saturating_sub(sent_ms) < 150 {
+                            continue;
+                        }
+                        shared_pacer.frame_in_flight.store(false, Ordering::Release);
+                    }
                     if tx.capacity() == 0 {
-                        // Backpressure: wait briefly and keep dirty_batch intact (zero dropped pixels!)
                         tokio::time::sleep(Duration::from_millis(8)).await;
                         shared_pacer.frame_notify.notify_one();
                         continue;
@@ -1993,7 +2026,14 @@ pub async fn rdp_connect(
                         }
                     };
                     if let Some(packet) = packet_opt {
+                        let now_ms = SystemTime::now()
+                            .duration_since(UNIX_EPOCH)
+                            .map(|d| d.as_millis() as u64)
+                            .unwrap_or(0);
+                        shared_pacer.last_frame_sent_ms.store(now_ms, Ordering::Relaxed);
+                        shared_pacer.frame_in_flight.store(true, Ordering::Release);
                         if tx.try_send(packet).is_err() {
+                            shared_pacer.frame_in_flight.store(false, Ordering::Release);
                             if let Ok(mut fb) = shared_pacer.fb.lock() {
                                 let w = fb.width;
                                 let h = fb.height;
@@ -2213,6 +2253,32 @@ pub async fn rdp_send_mouse(
         unsafe { issh_frdp_send_mouse(ptr, flags, x, y) };
     }
     Ok(())
+}
+
+#[tauri::command]
+pub async fn rdp_send_touch(
+    state: State<'_, RdpManager>,
+    session_id: String,
+    kind: String,
+    contact_id: i32,
+    x: i32,
+    y: i32,
+) -> Result<bool, String> {
+    if let Some(entry) = state.sessions.read().await.get(&session_id) {
+        let ptr = entry.shared.raw_ptr();
+        if !ptr.is_null() {
+            let k: c_int = match kind.as_str() {
+                "begin" => 0,
+                "update" => 1,
+                "end" => 2,
+                "cancel" => 3,
+                _ => return Ok(false),
+            };
+            let ok = unsafe { issh_frdp_send_touch(ptr, k, contact_id, x, y) };
+            return Ok(ok != 0);
+        }
+    }
+    Ok(false)
 }
 
 #[tauri::command]

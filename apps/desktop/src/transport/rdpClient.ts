@@ -206,11 +206,18 @@ export async function rdpConnect(
                 off += byteLen;
                 onFrame({ x, y, width: w, height: h, rgba, desktopWidth, desktopHeight });
               }
+              // Immediately send 1-byte Frame ACK (0x02) so Rust releases next coalesced frame with 0 bufferbloat
+              if (ws.readyState === WebSocket.OPEN) {
+                try { ws.send(FRAME_ACK_PKT); } catch { /* ignore */ }
+              }
               return;
             }
           }
           const parsed = decodeBinaryRdpFrame(buf);
           if (parsed) onFrame(parsed);
+          if (ws.readyState === WebSocket.OPEN) {
+            try { ws.send(FRAME_ACK_PKT); } catch { /* ignore */ }
+          }
         }
       };
       ws.onclose = () => {
@@ -274,6 +281,51 @@ const mouseMovePkt = new Uint8Array(6);
 const mouseMoveView = new DataView(mouseMovePkt.buffer);
 mouseMovePkt[0] = 0x01;
 mouseMovePkt[1] = 0x00;
+
+const FRAME_ACK_PKT = new Uint8Array([0x02]);
+
+const touchPkt = new Uint8Array(10);
+const touchView = new DataView(touchPkt.buffer);
+touchPkt[0] = 0x03;
+
+export async function rdpSendTouch(
+  sessionId: string,
+  kind: 'begin' | 'update' | 'end' | 'cancel',
+  contactId: number,
+  x: number,
+  y: number,
+  useFastWs = false
+): Promise<boolean> {
+  if (!isTauriRuntime()) return false;
+  const rx = Math.max(0, Math.min(65535, Math.round(x)));
+  const ry = Math.max(0, Math.min(65535, Math.round(y)));
+  if (useFastWs) {
+    const ws = activeFrameSockets.get(sessionId);
+    if (ws && ws.readyState === WebSocket.OPEN) {
+      touchPkt[1] = kind === 'begin' ? 0 : kind === 'update' ? 1 : kind === 'end' ? 2 : 3;
+      touchView.setInt32(2, contactId | 0, true);
+      touchView.setUint16(6, rx, true);
+      touchView.setUint16(8, ry, true);
+      try {
+        ws.send(touchPkt);
+        return true;
+      } catch {
+        // Fall through to invoke
+      }
+    }
+  }
+  try {
+    return await invoke<boolean>('rdp_send_touch', {
+      sessionId,
+      kind,
+      contactId: contactId | 0,
+      x: rx,
+      y: ry,
+    });
+  } catch {
+    return false;
+  }
+}
 
 export function rdpSendMouse(
   sessionId: string,

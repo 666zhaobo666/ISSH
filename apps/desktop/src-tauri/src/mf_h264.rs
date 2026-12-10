@@ -1,3 +1,4 @@
+#![allow(dead_code)]
 //! Windows Media Foundation H.264 (AVC420) Low-Latency Hardware/SIMD Decoder for MS-RDPEGFX.
 //!
 //! Uses Microsoft's built-in `CLSID_CMSH264DecoderMFT` (`msmpeg2vdec.dll`) with `MF_LOW_LATENCY`

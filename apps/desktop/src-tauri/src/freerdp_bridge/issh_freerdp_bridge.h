@@ -132,6 +132,8 @@ void issh_frdp_destroy(IsshFrdpSession* s);
 void issh_frdp_send_mouse(IsshFrdpSession* s, uint16_t flags, uint16_t x, uint16_t y);
 void issh_frdp_send_key(IsshFrdpSession* s, uint16_t scancode, int extended, int down);
 void issh_frdp_send_unicode(IsshFrdpSession* s, uint16_t codepoint, int down);
+/* Native Windows multi-touch via RDPEI DVC (kind: 0=begin, 1=update, 2=end, 3=cancel). Returns 1 if RDPEI handled it. */
+int  issh_frdp_send_touch(IsshFrdpSession* s, int kind, int32_t contact_id, int32_t x, int32_t y);
 int  issh_frdp_resize(IsshFrdpSession* s, uint32_t width, uint32_t height, uint32_t scale_factor);
 
 /* CLIPRDR operations */
