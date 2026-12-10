@@ -10,6 +10,7 @@
 //! LAN connections bind directly to the physical Wi-Fi/Ethernet interface while still
 //! falling back to the default system/VPN route if the target lives inside a VPN subnet.
 
+use serde::Serialize;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr, UdpSocket};
 use std::sync::{OnceLock, RwLock};
 use std::time::Duration;
@@ -238,4 +239,135 @@ pub async fn connect_tcp_smart(
 
     let route_info = probe_outbound_route(primary);
     Err(last_err.unwrap_or_else(|| format!("连接 {addr_display} 超时 ({route_info})")))
+}
+
+pub fn parse_host_port(raw: &str, fallback_port: u16) -> (String, u16) {
+    let trimmed = sanitize_host(raw);
+    if trimmed.is_empty() {
+        return (String::new(), fallback_port);
+    }
+    if trimmed.starts_with('[') {
+        if let Some(close_idx) = trimmed.find(']') {
+            let h = trimmed[1..close_idx].trim().to_string();
+            let rest = trimmed[close_idx + 1..].trim();
+            if let Some(p_str) = rest.strip_prefix(':') {
+                if let Ok(p) = p_str.parse::<u16>() {
+                    if p > 0 {
+                        return (h, p);
+                    }
+                }
+            }
+            return (h, fallback_port);
+        }
+    }
+    if let (Some(first), Some(last)) = (trimmed.find(':'), trimmed.rfind(':')) {
+        if first > 0 && first == last {
+            let h = trimmed[..last].trim();
+            let p_str = trimmed[last + 1..].trim();
+            if !h.is_empty() {
+                if let Ok(p) = p_str.parse::<u16>() {
+                    if p > 0 {
+                        return (h.to_string(), p);
+                    }
+                }
+            }
+        }
+    }
+    (trimmed, fallback_port)
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ResolvedEndpoint {
+    pub host: String,
+    pub port: u16,
+}
+
+/// Fast Happy-Eyeballs endpoint selector for hosts with a backup address.
+/// Prefers private LAN IPv4 with a 350ms head start, then races the backup in parallel.
+#[tauri::command]
+pub async fn resolve_best_endpoint(
+    primary_host: String,
+    primary_port: u16,
+    backup_host: Option<String>,
+    backup_port: Option<u16>,
+) -> Result<ResolvedEndpoint, String> {
+    let (p_host, p_port) = parse_host_port(&primary_host, primary_port);
+    let primary = ResolvedEndpoint {
+        host: p_host.clone(),
+        port: p_port,
+    };
+    let Some(raw_backup) = backup_host.as_deref().map(str::trim).filter(|s| !s.is_empty()) else {
+        return Ok(primary);
+    };
+    let (b_host, b_port) = parse_host_port(raw_backup, backup_port.unwrap_or(p_port));
+    if b_host.is_empty() || (b_host.eq_ignore_ascii_case(&p_host) && b_port == p_port) {
+        return Ok(primary);
+    }
+    let backup = ResolvedEndpoint {
+        host: b_host,
+        port: b_port,
+    };
+
+    // Prefer private LAN IP first so home LAN wins in ~2-10ms; otherwise keep primary first.
+    let p_lan = is_private_lan_host(&primary.host);
+    let b_lan = is_private_lan_host(&backup.host);
+    let (first, second) = if !p_lan && b_lan {
+        (backup, primary.clone())
+    } else {
+        (primary.clone(), backup)
+    };
+
+    let f_host = first.host.clone();
+    let f_port = first.port;
+    let mut first_handle = tokio::spawn(async move {
+        connect_tcp_smart(&f_host, f_port, 3).await.is_ok()
+    });
+
+    // Give first candidate a 350ms head start (LAN connects in <10ms; if unreachable fails immediately)
+    let first_early = tokio::select! {
+        res = &mut first_handle => Some(res.unwrap_or(false)),
+        _ = tokio::time::sleep(Duration::from_millis(350)) => None,
+    };
+
+    if first_early == Some(true) {
+        return Ok(first);
+    }
+
+    let s_host = second.host.clone();
+    let s_port = second.port;
+    let mut second_handle = tokio::spawn(async move {
+        connect_tcp_smart(&s_host, s_port, 4).await.is_ok()
+    });
+
+    if first_early == Some(false) {
+        if second_handle.await.unwrap_or(false) {
+            return Ok(second);
+        }
+        return Ok(primary);
+    }
+
+    // Both in flight: first one to connect wins!
+    tokio::select! {
+        res = &mut first_handle => {
+            if res.unwrap_or(false) {
+                second_handle.abort();
+                return Ok(first);
+            }
+            if second_handle.await.unwrap_or(false) {
+                return Ok(second);
+            }
+        }
+        res = &mut second_handle => {
+            if res.unwrap_or(false) {
+                first_handle.abort();
+                return Ok(second);
+            }
+            if first_handle.await.unwrap_or(false) {
+                return Ok(first);
+            }
+        }
+    }
+
+    Ok(primary)
 }

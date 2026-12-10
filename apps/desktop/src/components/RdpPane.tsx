@@ -4,6 +4,7 @@ import { getCurrentWindow } from '@tauri-apps/api/window';
 import {
   Check,
   ChevronDown,
+  ChevronLeft,
   ChevronUp,
   Command,
   Copy,
@@ -28,8 +29,9 @@ import {
   Upload,
   X,
 } from 'lucide-react';
-import type { ConnectionStatus, HostConfig } from '@issh/core';
+import { parseHostPort, type ConnectionStatus, type HostConfig } from '@issh/core';
 import { isTauriRuntime } from '../transport/runtime';
+import { resolveBestEndpoint } from '../transport/endpointResolver';
 import {
   codeToRdpScancode,
   listenRdpClipboard,
@@ -307,6 +309,9 @@ export function RdpPane({
   const [fsHoverTop, setFsHoverTop] = useState<boolean>(false);
   const [connInfoOpen, setConnInfoOpen] = useState<boolean>(false);
   const [transportProto, setTransportProto] = useState<string>('TCP');
+  const [resolvedEndpoint, setResolvedEndpoint] = useState<{ host: string; port: number }>(() =>
+    parseHostPort(host.host, host.port || 3389)
+  );
   const [remoteCursorCss, setRemoteCursorCss] = useState<string>('default');
   const [remoteCursorImg, setRemoteCursorImg] = useState<{
     kind: 'default' | 'hidden' | 'custom';
@@ -655,6 +660,7 @@ export function RdpPane({
   // Connect RDP session (strictly keyed on primitive connection fields so parent re-renders never trigger reconnect loops)
   const rdpHostAddr = host.host;
   const rdpPort = host.port || 3389;
+  const rdpBackupHost = host.backupHost;
   const rdpUsername = host.username || 'Administrator';
   const rdpPassword =
     host.auth.type === 'password'
@@ -756,64 +762,70 @@ export function RdpPane({
     // mount before any IPC rdp_connect is dispatched (prevents out-of-order preemption races).
     const startTimer = window.setTimeout(() => {
       if (cancelled) return;
-      void rdpConnect(
-        {
-          host: rdpHostAddr,
-          port: rdpPort,
-          username: rdpUsername,
-          password: rdpPassword,
-          domain: rdpDomain,
-          width,
-          height,
-          scaleFactor: touchModeEnv ? 100 : rdpScaleFactor,
-          audioPlayback: rdpAudioPlayback,
-          clipboard: rdpClipboard,
-          downloadDir: downloadDirRef.current || undefined,
-          active: activeRef.current,
-          targetFps: 60,
-          colorDepth: qualityPrefs.colorDepth,
-          wallpaper: qualityPrefs.wallpaper,
-          fontSmoothing: qualityPrefs.fontSmoothing,
-          composition: qualityPrefs.composition,
-          fullWindowDrag: qualityPrefs.fullWindowDrag,
-          menuAnimations: qualityPrefs.menuAnimations,
-          theming: qualityPrefs.theming,
-          cursorShadow: qualityPrefs.cursorShadow,
-          enableH264: rdpEnableH264,
-          tlsOnly: rdpTlsOnly,
-          standardSecurity: rdpStandardSecurity,
-        },
-        (frame) => {
-          if (cancelled) return;
-          const canvas = canvasRef.current;
-          if (!canvas) return;
-          let renderer = gpuRendererRef.current;
-          if (!renderer) {
-            const sz = desktopSizeRef.current;
-            renderer = new RdpGpuRenderer(canvas, sz.width, sz.height, () => {
-              fpsFrameCountRef.current += 1;
-            });
-            gpuRendererRef.current = renderer;
+      void (async () => {
+        const ep = await resolveBestEndpoint(rdpHostAddr, rdpPort, rdpBackupHost);
+        if (cancelled) return;
+        setResolvedEndpoint(ep);
+        return rdpConnect(
+          {
+            host: ep.host,
+            port: ep.port,
+            username: rdpUsername,
+            password: rdpPassword,
+            domain: rdpDomain,
+            width,
+            height,
+            scaleFactor: touchModeEnv ? 100 : rdpScaleFactor,
+            audioPlayback: rdpAudioPlayback,
+            clipboard: rdpClipboard,
+            downloadDir: downloadDirRef.current || undefined,
+            active: activeRef.current,
+            targetFps: 60,
+            colorDepth: qualityPrefs.colorDepth,
+            wallpaper: qualityPrefs.wallpaper,
+            fontSmoothing: qualityPrefs.fontSmoothing,
+            composition: qualityPrefs.composition,
+            fullWindowDrag: qualityPrefs.fullWindowDrag,
+            menuAnimations: qualityPrefs.menuAnimations,
+            theming: qualityPrefs.theming,
+            cursorShadow: qualityPrefs.cursorShadow,
+            enableH264: rdpEnableH264,
+            tlsOnly: rdpTlsOnly,
+            standardSecurity: rdpStandardSecurity,
+          },
+          (frame) => {
+            if (cancelled) return;
+            const canvas = canvasRef.current;
+            if (!canvas) return;
+            let renderer = gpuRendererRef.current;
+            if (!renderer) {
+              const sz = desktopSizeRef.current;
+              renderer = new RdpGpuRenderer(canvas, sz.width, sz.height, () => {
+                fpsFrameCountRef.current += 1;
+              });
+              gpuRendererRef.current = renderer;
+            }
+            // Synchronously resize WebGL texture on hot MS-RDPEDISP resolution change (zero race!)
+            if (
+              frame.desktopWidth &&
+              frame.desktopHeight &&
+              (frame.desktopWidth !== desktopSizeRef.current.width ||
+                frame.desktopHeight !== desktopSizeRef.current.height)
+            ) {
+              desktopSizeRef.current = { width: frame.desktopWidth, height: frame.desktopHeight };
+              setDesktopSize({ width: frame.desktopWidth, height: frame.desktopHeight });
+              renderer.resize(frame.desktopWidth, frame.desktopHeight);
+            }
+            renderer.uploadDirtyRect(frame.x, frame.y, frame.width, frame.height, frame.rgba);
+          },
+          (audioChunk) => {
+            if (cancelled) return;
+            audioPlayerRef.current?.feedBinaryChunk(audioChunk);
           }
-          // Synchronously resize WebGL texture on hot MS-RDPEDISP resolution change (zero race!)
-          if (
-            frame.desktopWidth &&
-            frame.desktopHeight &&
-            (frame.desktopWidth !== desktopSizeRef.current.width ||
-              frame.desktopHeight !== desktopSizeRef.current.height)
-          ) {
-            desktopSizeRef.current = { width: frame.desktopWidth, height: frame.desktopHeight };
-            setDesktopSize({ width: frame.desktopWidth, height: frame.desktopHeight });
-            renderer.resize(frame.desktopWidth, frame.desktopHeight);
-          }
-          renderer.uploadDirtyRect(frame.x, frame.y, frame.width, frame.height, frame.rgba);
-        },
-        (audioChunk) => {
-          if (cancelled) return;
-          audioPlayerRef.current?.feedBinaryChunk(audioChunk);
-        }
-      )
+        );
+      })()
         .then((res) => {
+          if (!res) return;
           if (cancelled) {
             void rdpDisconnect(res.sessionId);
             return;
@@ -872,6 +884,7 @@ export function RdpPane({
     host.id,
     rdpHostAddr,
     rdpPort,
+    rdpBackupHost,
     rdpUsername,
     rdpPassword,
     rdpDomain,
@@ -2110,7 +2123,7 @@ export function RdpPane({
                   <div className="flex justify-between">
                     <span className="text-slate-500">远程地址</span>
                     <span className="font-mono text-slate-800">
-                      {host.host}:{rdpPort}
+                      {resolvedEndpoint.host}:{resolvedEndpoint.port}
                     </span>
                   </div>
                   <div className="flex justify-between">
@@ -3015,168 +3028,146 @@ export function RdpPane({
               }
             }}
             style={{ left: `${pillPos.x}px`, top: `${pillPos.y}px` }}
-            className="fixed z-50 flex h-11 items-center gap-1 rounded-full border border-white/20 bg-[#101622]/90 px-2 text-xs text-slate-100 shadow-2xl backdrop-blur-xl touch-none select-none"
+            className="fixed z-50 flex h-11 items-center gap-1 rounded-full border border-white/20 bg-[#101622]/90 px-2 text-xs text-slate-100 shadow-2xl backdrop-blur-xl touch-none select-none transition-[max-width] duration-200"
           >
-            {mobileDockCollapsed ? (
-              <>
-                {/* Collapsed: Expand button + Keyboard button (easy to tap, draggable anywhere) */}
-                <button
-                  type="button"
-                  onClick={(e) => {
-                    e.stopPropagation();
-                    if (Date.now() - lastDockToggleAtRef.current < 260) return;
-                    lastDockToggleAtRef.current = Date.now();
-                    setMobileDockCollapsed(false);
-                  }}
-                  className="flex h-9 w-9 items-center justify-center rounded-full text-slate-100 active:bg-white/15"
-                  title="展开工具栏（拖动可移动）"
-                >
-                  <MoreHorizontal className="h-5 w-5" />
-                </button>
-                <div className="h-4 w-px bg-white/15" />
-                <button
-                  type="button"
-                  onPointerDown={(e) => e.preventDefault()}
-                  onClick={(e) => {
-                    e.stopPropagation();
-                    if (Date.now() - lastDockToggleAtRef.current < 260) return;
-                    toggleMobileKeyboard();
-                  }}
-                  className={`flex h-9 w-9 items-center justify-center rounded-full transition ${
-                    mobileKeyboardFocused || androidImeHeight > 0
-                      ? 'bg-sky-500/25 text-sky-300'
-                      : 'text-slate-100 active:bg-white/15'
-                  }`}
-                  title="键盘"
-                >
-                  <Keyboard className="h-5 w-5" />
-                </button>
-              </>
-            ) : (
-              <>
-                {/* 1. 触控板 / 直触切换 */}
-                <button
-                  type="button"
-                  onClick={(e) => {
-                    e.stopPropagation();
-                    if (Date.now() - lastDockToggleAtRef.current < 260) return;
-                    setTouchControlMode((m) => {
-                      const next = m === 'trackpad' ? 'direct' : 'trackpad';
-                      writeRdpTouchMode(next);
-                      return next;
-                    });
-                  }}
-                  className="flex h-9 items-center gap-1 rounded-full bg-emerald-500/20 px-3 text-xs font-medium text-emerald-300 active:scale-95"
-                  title="切换触控板/直触"
-                >
-                  {touchControlMode === 'trackpad' ? (
-                    <>
-                      <MousePointer2 className="h-4 w-4" />
-                      <span>触控</span>
-                    </>
-                  ) : (
-                    <>
-                      <Hand className="h-4 w-4" />
-                      <span>直触</span>
-                    </>
-                  )}
-                </button>
+            {/* Fixed Left Slot 1: Expand / Collapse toggle (stays in place like a drawer handle!) */}
+            <button
+              type="button"
+              onClick={(e) => {
+                e.stopPropagation();
+                if (Date.now() - lastDockToggleAtRef.current < 260) return;
+                lastDockToggleAtRef.current = Date.now();
+                setMobileDockCollapsed((c) => !c);
+              }}
+              className="flex h-9 w-9 shrink-0 items-center justify-center rounded-full text-slate-100 active:bg-white/15"
+              title={mobileDockCollapsed ? '展开工具栏（拖动可移动）' : '向左收起工具栏'}
+            >
+              {mobileDockCollapsed ? (
+                <MoreHorizontal className="h-5 w-5" />
+              ) : (
+                <ChevronLeft className="h-5 w-5" />
+              )}
+            </button>
 
-                {/* 2. 小眼睛（观看模式） */}
-                <button
-                  type="button"
-                  onClick={(e) => {
-                    e.stopPropagation();
-                    if (Date.now() - lastDockToggleAtRef.current < 260) return;
-                    toggleViewOnly();
-                  }}
-                  className={`flex h-9 w-9 items-center justify-center rounded-full transition ${
-                    viewOnly ? 'bg-amber-500/25 text-amber-300' : 'text-slate-200 active:bg-white/15'
-                  }`}
-                  title={viewOnly ? '退出观看模式' : '观看模式'}
-                >
-                  <Eye className="h-4.5 w-4.5" />
-                </button>
+            <div className="h-4 w-px shrink-0 bg-white/15" />
 
-                {/* 3. 键盘 */}
-                <button
-                  type="button"
-                  onPointerDown={(e) => e.preventDefault()}
-                  onClick={(e) => {
-                    e.stopPropagation();
-                    if (Date.now() - lastDockToggleAtRef.current < 260) return;
-                    toggleMobileKeyboard();
-                  }}
-                  className={`flex h-9 w-9 items-center justify-center rounded-full transition ${
-                    mobileKeyboardFocused || androidImeHeight > 0
-                      ? 'bg-sky-500/25 text-sky-300'
-                      : 'text-slate-200 active:bg-white/15'
-                  }`}
-                  title="键盘"
-                >
-                  <Keyboard className="h-4.5 w-4.5" />
-                </button>
+            {/* Fixed Left Slot 2: Keyboard (always accessible in both collapsed & expanded states!) */}
+            <button
+              type="button"
+              onPointerDown={(e) => e.preventDefault()}
+              onClick={(e) => {
+                e.stopPropagation();
+                if (Date.now() - lastDockToggleAtRef.current < 260) return;
+                toggleMobileKeyboard();
+              }}
+              className={`flex h-9 w-9 shrink-0 items-center justify-center rounded-full transition ${
+                mobileKeyboardFocused || androidImeHeight > 0
+                  ? 'bg-sky-500/25 text-sky-300'
+                  : 'text-slate-100 active:bg-white/15'
+              }`}
+              title="键盘"
+            >
+              <Keyboard className="h-5 w-5" />
+            </button>
 
-                {/* 4. 上传文件 */}
-                <button
-                  type="button"
-                  onClick={(e) => {
-                    e.stopPropagation();
-                    if (Date.now() - lastDockToggleAtRef.current < 260) return;
-                    fileInputRef.current?.click();
-                  }}
-                  className="flex h-9 w-9 items-center justify-center rounded-full text-emerald-400 active:bg-white/15"
-                  title="上传文件"
-                >
-                  <Upload className="h-4.5 w-4.5" />
-                </button>
+            {/* Rightward Drawer: expands smoothly to the right, retracts to the left */}
+            <div
+              className={`flex items-center gap-1 overflow-hidden transition-all duration-200 ease-out ${
+                mobileDockCollapsed
+                  ? 'pointer-events-none max-w-0 opacity-0'
+                  : 'max-w-[320px] pl-0.5 opacity-100'
+              }`}
+            >
+              <div className="h-4 w-px shrink-0 bg-white/15" />
 
-                {/* 5. 下载文件 */}
-                <button
-                  type="button"
-                  onClick={(e) => {
-                    e.stopPropagation();
-                    if (Date.now() - lastDockToggleAtRef.current < 260) return;
-                    void handleMobileDownload();
-                  }}
-                  className="flex h-9 w-9 items-center justify-center rounded-full text-sky-400 active:bg-white/15"
-                  title="下载远程选中文件"
-                >
-                  <Download className="h-4.5 w-4.5" />
-                </button>
-
-                {/* 6. 断开退出 */}
-                {onCloseTab && (
-                  <button
-                    type="button"
-                    onClick={(e) => {
-                      e.stopPropagation();
-                      if (Date.now() - lastDockToggleAtRef.current < 260) return;
-                      onCloseTab();
-                    }}
-                    className="flex h-9 w-9 items-center justify-center rounded-full text-rose-400 active:bg-rose-500/20"
-                    title="断开连接"
-                  >
-                    <X className="h-4.5 w-4.5" />
-                  </button>
+              {/* 1. 触控板 / 直触切换 */}
+              <button
+                type="button"
+                onClick={(e) => {
+                  e.stopPropagation();
+                  if (Date.now() - lastDockToggleAtRef.current < 260) return;
+                  setTouchControlMode((m) => {
+                    const next = m === 'trackpad' ? 'direct' : 'trackpad';
+                    writeRdpTouchMode(next);
+                    return next;
+                  });
+                }}
+                className="flex h-9 shrink-0 items-center gap-1 rounded-full bg-emerald-500/20 px-3 text-xs font-medium text-emerald-300 active:scale-95"
+                title="切换触控板/直触"
+              >
+                {touchControlMode === 'trackpad' ? (
+                  <>
+                    <MousePointer2 className="h-4 w-4" />
+                    <span>触控</span>
+                  </>
+                ) : (
+                  <>
+                    <Hand className="h-4 w-4" />
+                    <span>直触</span>
+                  </>
                 )}
+              </button>
 
-                {/* 7. 收起 */}
+              {/* 2. 小眼睛（观看模式） */}
+              <button
+                type="button"
+                onClick={(e) => {
+                  e.stopPropagation();
+                  if (Date.now() - lastDockToggleAtRef.current < 260) return;
+                  toggleViewOnly();
+                }}
+                className={`flex h-9 w-9 shrink-0 items-center justify-center rounded-full transition ${
+                  viewOnly ? 'bg-amber-500/25 text-amber-300' : 'text-slate-200 active:bg-white/15'
+                }`}
+                title={viewOnly ? '退出观看模式' : '观看模式'}
+              >
+                <Eye className="h-4.5 w-4.5" />
+              </button>
+
+              {/* 3. 上传文件 */}
+              <button
+                type="button"
+                onClick={(e) => {
+                  e.stopPropagation();
+                  if (Date.now() - lastDockToggleAtRef.current < 260) return;
+                  fileInputRef.current?.click();
+                }}
+                className="flex h-9 w-9 shrink-0 items-center justify-center rounded-full text-emerald-400 active:bg-white/15"
+                title="上传文件"
+              >
+                <Upload className="h-4.5 w-4.5" />
+              </button>
+
+              {/* 4. 下载文件 */}
+              <button
+                type="button"
+                onClick={(e) => {
+                  e.stopPropagation();
+                  if (Date.now() - lastDockToggleAtRef.current < 260) return;
+                  void handleMobileDownload();
+                }}
+                className="flex h-9 w-9 shrink-0 items-center justify-center rounded-full text-sky-400 active:bg-white/15"
+                title="下载远程选中文件"
+              >
+                <Download className="h-4.5 w-4.5" />
+              </button>
+
+              {/* 5. 断开退出 */}
+              {onCloseTab && (
                 <button
                   type="button"
                   onClick={(e) => {
                     e.stopPropagation();
                     if (Date.now() - lastDockToggleAtRef.current < 260) return;
-                    lastDockToggleAtRef.current = Date.now();
-                    setMobileDockCollapsed(true);
+                    onCloseTab();
                   }}
-                  className="flex h-9 w-9 items-center justify-center rounded-full text-slate-300 active:bg-white/15"
-                  title="收起"
+                  className="flex h-9 w-9 shrink-0 items-center justify-center rounded-full text-rose-400 active:bg-rose-500/20"
+                  title="断开连接"
                 >
-                  <ChevronUp className="h-5 w-5" />
+                  <X className="h-4.5 w-4.5" />
                 </button>
-              </>
-            )}
+              )}
+            </div>
           </div>
 
           {/* Floating Windows Function & Modifier Keybar Directly Above Android Virtual Keyboard */}

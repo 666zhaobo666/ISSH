@@ -17,7 +17,8 @@ import {
   Upload,
   X,
 } from 'lucide-react';
-import type { AuthMethod, HostConfig, HostProtocol, SshKey } from '@issh/core';
+import { parseHostPort, type AuthMethod, type HostConfig, type HostProtocol, type SshKey } from '@issh/core';
+import { resolveBestEndpoint } from '../transport/endpointResolver';
 import {
   getLocalDisplayCapabilities,
   type LocalDisplayCapabilities,
@@ -68,6 +69,7 @@ export function ConnectModal({
   const [rdpUploadDir, setRdpUploadDir] = useState('');
   const [rdpSwapMouseButtons, setRdpSwapMouseButtons] = useState(false);
   const [rdpHideToolbar, setRdpHideToolbar] = useState(false);
+  const [backupHost, setBackupHost] = useState('');
   const [rdpShowFps, setRdpShowFps] = useState(false);
   const [rdpEnableH264, setRdpEnableH264] = useState(true);
   const [rdpTlsOnly, setRdpTlsOnly] = useState(false);
@@ -213,6 +215,7 @@ export function ConnectModal({
       setJumpHostId(editingHost.jumpHostId ?? '');
       setHost(editingHost.host);
       setPort(String(editingHost.port));
+      setBackupHost(editingHost.backupHost ?? '');
       setUsername(editingHost.username);
       setRdpDomain(editingHost.rdp?.domain ?? '');
       setRdpResolution(editingHost.rdp?.resolution ?? 'auto');
@@ -296,6 +299,7 @@ export function ConnectModal({
       setCountryCode('');
       setHost('');
       setPort('22');
+      setBackupHost('');
       setUsername('root');
       setAuthType('password');
       setKeySource('manual');
@@ -380,20 +384,24 @@ export function ConnectModal({
       };
     }
 
+    const fallbackPort =
+      Number(port) ||
+      (protocol === 'telnet' ? 23 : protocol === 'rdp' ? 3389 : 22);
+    const parsedPrimary = parseHostPort(host.trim(), fallbackPort);
+
     return {
       id: editingHost?.id ?? crypto.randomUUID(),
       name:
         name.trim() ||
-        (protocol === 'telnet' ? `telnet://${host.trim()}` : `${username}@${host}`),
+        (protocol === 'telnet' ? `telnet://${parsedPrimary.host}` : `${username}@${parsedPrimary.host}`),
       protocol,
       group: group.trim() || undefined,
       tags: tags.length > 0 ? Array.from(new Set(tags)) : undefined,
       osType: osType || undefined,
       countryCode: countryCode || undefined,
-      host: host.trim(),
-      port:
-        Number(port) ||
-        (protocol === 'telnet' ? 23 : protocol === 'rdp' ? 3389 : 22),
+      host: parsedPrimary.host,
+      port: parsedPrimary.port,
+      backupHost: backupHost.trim() || undefined,
       username:
         protocol === 'telnet'
           ? username.trim() || 'telnet'
@@ -492,14 +500,17 @@ export function ConnectModal({
     const t0 = performance.now();
     try {
       const cfg = resolveHostForConnect(buildConfig());
+      let testedAddr = `${cfg.host}:${cfg.port}`;
       if (cfg.protocol === 'rdp') {
         if (!isTauriRuntime()) {
           throw new Error('RDP 需要在桌面端或安卓原生 App 中测试');
         }
+        const ep = await resolveBestEndpoint(cfg.host, cfg.port || 3389, cfg.backupHost);
+        testedAddr = `${ep.host}:${ep.port}`;
         await invoke('rdp_test_connection', {
           params: {
-            host: cfg.host,
-            port: cfg.port || 3389,
+            host: ep.host,
+            port: ep.port,
             username: cfg.username || 'Administrator',
             password:
               cfg.auth.type === 'password'
@@ -515,11 +526,19 @@ export function ConnectModal({
           },
         });
       } else {
-        const sid = await appTransport.connect(cfg, { cols: 80, rows: 24 });
+        const ep =
+          cfg.protocol === 'serial'
+            ? { host: cfg.host, port: cfg.port }
+            : await resolveBestEndpoint(cfg.host, cfg.port, cfg.backupHost);
+        testedAddr = cfg.protocol === 'serial' ? cfg.host : `${ep.host}:${ep.port}`;
+        const sid = await appTransport.connect(
+          cfg.protocol === 'serial' ? cfg : { ...cfg, host: ep.host, port: ep.port, backupHost: undefined },
+          { cols: 80, rows: 24 }
+        );
         void appTransport.disconnect(sid).catch(() => {});
       }
       const ms = Math.max(1, Math.round(performance.now() - t0));
-      setTestResult({ ok: true, message: `连接成功 (${ms} ms)` });
+      setTestResult({ ok: true, message: `连接成功 (${testedAddr}, ${ms} ms)` });
     } catch (err) {
       setTestResult({
         ok: false,
@@ -818,7 +837,7 @@ export function ConnectModal({
                     required
                     value={host}
                     onChange={(e) => setHost(e.target.value)}
-                    placeholder="192.168.1.100"
+                    placeholder="192.168.1.100 或 domain.com:3389"
                     className="w-full rounded-lg border border-white/10 bg-white/5 px-3 py-2 text-slate-200 outline-none focus:border-emerald-500/60"
                   />
                 </div>
@@ -831,6 +850,16 @@ export function ConnectModal({
                     className="w-full rounded-lg border border-white/10 bg-white/5 px-3 py-2 text-slate-200 outline-none focus:border-emerald-500/60"
                   />
                 </div>
+              </div>
+
+              <div>
+                <label className="mb-1 block text-slate-400">备用地址</label>
+                <input
+                  value={backupHost}
+                  onChange={(e) => setBackupHost(e.target.value)}
+                  placeholder={`可选，支持 IP / 域名 / 地址:端口（默认端口 ${port || (protocol === 'rdp' ? '3389' : protocol === 'telnet' ? '23' : '22')}）`}
+                  className="w-full rounded-lg border border-white/10 bg-white/5 px-3 py-2 text-slate-200 outline-none focus:border-emerald-500/60"
+                />
               </div>
 
               {protocol === 'rdp' && (

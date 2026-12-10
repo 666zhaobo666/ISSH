@@ -1,6 +1,7 @@
 import { invoke } from '@tauri-apps/api/core';
 import { listen, type UnlistenFn } from '@tauri-apps/api/event';
 import { resolveHostForConnect } from '../keys/sshKeyStore';
+import { resolveBestEndpoint } from './endpointResolver';
 import type {
   ConnectionStatus,
   ExecResult,
@@ -117,9 +118,10 @@ export class TauriSshTransport implements ISshTransport {
   async connect(config: HostConfig, initialSize: PtySize): Promise<string> {
     await this.ensureListeners();
     if (config.protocol === 'telnet') {
+      const ep = await resolveBestEndpoint(config.host, config.port || 23, config.backupHost);
       return await invoke<string>('telnet_connect', {
-        host: config.host,
-        port: config.port || 23,
+        host: ep.host,
+        port: ep.port,
         cols: initialSize.cols,
         rows: initialSize.rows,
       });
@@ -142,9 +144,14 @@ export class TauriSshTransport implements ISshTransport {
         const found = list.find((h) => h.id === config.jumpHostId);
         if (found) {
           const resolvedJump = resolveHostForConnect(found);
+          const jumpEp = await resolveBestEndpoint(
+            resolvedJump.host,
+            resolvedJump.port || 22,
+            resolvedJump.backupHost
+          );
           jumpHostPayload = {
-            host: resolvedJump.host,
-            port: resolvedJump.port,
+            host: jumpEp.host,
+            port: jumpEp.port,
             username: resolvedJump.username,
             auth: resolvedJump.auth,
           };
@@ -153,10 +160,11 @@ export class TauriSshTransport implements ISshTransport {
         // ignore
       }
     }
+    const ep = await resolveBestEndpoint(config.host, config.port || 22, config.backupHost);
     const sessionId = await invoke<string>('ssh_connect', {
       config: {
-        host: config.host,
-        port: config.port,
+        host: ep.host,
+        port: ep.port,
         username: config.username,
         auth: config.auth,
         jumpHost: jumpHostPayload,

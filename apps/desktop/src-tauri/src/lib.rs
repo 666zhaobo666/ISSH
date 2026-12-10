@@ -424,6 +424,7 @@ pub fn run() {
             local_utils::local_read_file_base64,
             local_utils::local_check_dir_exists,
             net_utils::set_android_lan_network_handles,
+            net_utils::resolve_best_endpoint,
             desktop_shell::app_set_close_to_tray,
             desktop_shell::app_get_autostart,
             desktop_shell::app_set_autostart,

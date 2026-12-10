@@ -70,6 +70,8 @@ export interface HostConfig {
   tags?: string[];
   host: string;
   port: number;
+  /** Optional backup address (supports IP, domain, IP:port, domain:port) */
+  backupHost?: string;
   username: string;
   auth: AuthMethod;
   /** Serial port parameters when protocol === 'serial' */
@@ -104,4 +106,43 @@ export interface ExecResult {
   stderr: string;
   exitCode: number | null;
   timedOut?: boolean;
+}
+
+/**
+ * Parses an address string that may include an inline port:
+ * - "192.168.1.10:3389" -> { host: "192.168.1.10", port: 3389 }
+ * - "example.com:2222" -> { host: "example.com", port: 2222 }
+ * - "[::1]:3389" -> { host: "::1", port: 3389 }
+ * - "192.168.1.10" -> { host: "192.168.1.10", port: fallbackPort }
+ */
+export function parseHostPort(
+  raw: string,
+  fallbackPort: number
+): { host: string; port: number } {
+  const trimmed = raw.trim();
+  if (!trimmed) return { host: '', port: fallbackPort };
+  if (trimmed.startsWith('[')) {
+    const closeIdx = trimmed.indexOf(']');
+    if (closeIdx > 1) {
+      const h = trimmed.slice(1, closeIdx).trim();
+      const rest = trimmed.slice(closeIdx + 1).trim();
+      if (rest.startsWith(':')) {
+        const p = Number(rest.slice(1));
+        if (Number.isInteger(p) && p >= 1 && p <= 65535) {
+          return { host: h, port: p };
+        }
+      }
+      return { host: h, port: fallbackPort };
+    }
+  }
+  const firstColon = trimmed.indexOf(':');
+  const lastColon = trimmed.lastIndexOf(':');
+  if (firstColon > 0 && firstColon === lastColon) {
+    const h = trimmed.slice(0, lastColon).trim();
+    const p = Number(trimmed.slice(lastColon + 1).trim());
+    if (h && Number.isInteger(p) && p >= 1 && p <= 65535) {
+      return { host: h, port: p };
+    }
+  }
+  return { host: trimmed, port: fallbackPort };
 }
