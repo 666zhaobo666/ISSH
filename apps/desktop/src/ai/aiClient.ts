@@ -1,4 +1,4 @@
-import type { AiMode, AiProviderConfig, AiSkill, SystemMetrics } from '@issh/core';
+import type { AiMode, AiProviderConfig, AiSkill, HostProtocol, SystemMetrics } from '@issh/core';
 import type { AppSshTransport } from '../transport';
 
 export interface OpenAiToolCall {
@@ -20,6 +20,7 @@ export interface OpenAiMessage {
 export interface TerminalSnapshotContext {
   sessionId: string;
   targetName: string;
+  protocol?: HostProtocol;
   hostLabel: string;
   host: string;
   port: number;
@@ -166,6 +167,10 @@ export const AGENT_TOOLS = [
   },
 ] as const;
 
+export const PLAN_TOOLS = AGENT_TOOLS.filter((t) =>
+  ['sftp_read', 'sftp_list', 'sftp_grep', 'sftp_write'].includes(t.function.name)
+);
+
 export function buildSystemPrompt(
   mode: AiMode,
   targets: TerminalSnapshotContext[],
@@ -178,6 +183,7 @@ export function buildSystemPrompt(
           .map((ctx, idx) =>
             [
               `[Target ${idx + 1}: ${ctx.targetName}]`,
+              `Protocol: ${(ctx.protocol ?? 'ssh').toUpperCase()}`,
               `Host: ${ctx.username}@${ctx.host}:${ctx.port}`,
               `OS: ${ctx.osName ?? 'Linux'}`,
               `CWD: ${ctx.cwd}`,
@@ -202,6 +208,21 @@ export function buildSystemPrompt(
           .join('\n\n')}`
       : '';
 
+  if (mode === 'plan') {
+    return `You are ISSH Planner, an expert Linux/DevOps & software architecture planning assistant.
+You are in PLAN mode:
+1. You MAY inspect files and directories on attached SSH hosts using read-only tools (sftp_list, sftp_read, sftp_grep) to understand the current codebase or server state.
+2. You MAY write or update a Markdown plan file (e.g. \`plan.md\` or \`*.md\`) using sftp_write when an SSH host is attached and writing a plan file is helpful.
+3. You MUST NOT execute shell commands (ssh_exec) or modify any non-Markdown code/config files.
+4. Output a clear, structured, actionable step-by-step plan in Chinese (unless the user writes in English):
+   - Problem & environment summary (citing inspected files or attached SSH/Telnet/Serial outputs)
+   - Numbered implementation / troubleshooting steps with exact commands or config changes in \`\`\`bash blocks
+   - Risks, rollback notes, and verification checks.${skillsBlock}
+
+Current Environment Context:
+${envBlock}`;
+  }
+
   if (mode === 'ask') {
     return `You are ISSH Copilot, a concise, expert Linux/DevOps & full-stack engineering assistant.
 You are in ASK mode (read-only): you CANNOT execute commands or edit files directly.
@@ -217,7 +238,7 @@ Follow best practices:
 1. Inspect before modifying: use sftp_list, sftp_read, or sftp_grep to understand existing code/configs first.
 2. Prefer sftp_edit for modifying existing files and sftp_write for creating new files.
 3. For ssh_exec, ALWAYS use non-interactive flags (e.g., -y, --no-pager, DEBIAN_FRONTEND=noninteractive) and never run interactive TUI tools like vim, nano, or top.
-4. Multi-host collaboration: when multiple targets are attached (e.g., backend on Host A, frontend on Host B), ALWAYS specify the \`target\` argument in every tool call so commands and file edits run on the exact right machine, and test cross-host connectivity (e.g. curl/health checks).
+4. Multi-host collaboration: when multiple targets are attached (e.g., backend on Host A, frontend on Host B), ALWAYS specify the \`target\` argument in every tool call so commands and file edits run on the exact right machine, and test cross-host connectivity (e.g. curl/health checks). Note: ssh_exec and sftp_* tools only work on SSH targets; Telnet/Serial targets provide live terminal output in context for cross-device workflows (e.g. reading serial logs and executing fixes over SSH). If an action requires SSH on a Telnet/Serial target, inform the user clearly.
 5. After writing code or changing configs, verify with tests, syntax checks (e.g. nginx -t), or builds via ssh_exec.
 6. Reply concisely in Chinese with a clear summary of what was changed and verified.${skillsBlock}
 

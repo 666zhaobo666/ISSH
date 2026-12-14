@@ -35,6 +35,7 @@ import { BadgePickerModal, type BadgePickerOption } from './BadgePickerModal';
 import { addSshKey, readSshKeys, resolveHostForConnect, useSshKeys } from '../keys/sshKeyStore';
 import { appTransport } from '../transport';
 import { KeyPickerModal } from './KeyPickerModal';
+import { Rdp60HzGuideTooltip } from './Rdp60HzGuideTooltip';
 
 interface ConnectModalProps {
   open: boolean;
@@ -955,15 +956,18 @@ export function ConnectModal({
                       />
                       <span>只显示画面（隐藏 RDP 顶栏）</span>
                     </label>
-                    <label className="flex cursor-pointer items-center gap-2 text-slate-300">
-                      <input
-                        type="checkbox"
-                        checked={rdpShowFps}
-                        onChange={(e) => setRdpShowFps(e.target.checked)}
-                        className="h-3.5 w-3.5 accent-emerald-500"
-                      />
-                      <span>显示实时帧率（左上角绿色数字）</span>
-                    </label>
+                    <div className="flex flex-wrap items-center justify-between gap-2">
+                      <label className="flex cursor-pointer items-center gap-2 text-slate-300">
+                        <input
+                          type="checkbox"
+                          checked={rdpShowFps}
+                          onChange={(e) => setRdpShowFps(e.target.checked)}
+                          className="h-3.5 w-3.5 accent-emerald-500"
+                        />
+                        <span>显示实时帧率（左上角绿色数字）</span>
+                      </label>
+                      <Rdp60HzGuideTooltip />
+                    </div>
                     <label className="flex cursor-pointer items-center gap-2 text-xs text-slate-200">
                       <input
                         type="checkbox"

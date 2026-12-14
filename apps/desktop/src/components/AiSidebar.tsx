@@ -10,7 +10,9 @@ import {
   Copy,
   Edit2,
   ExternalLink,
+  FileQuestion,
   History,
+  List,
   MessageSquarePlus,
   PanelRight,
   Plus,
@@ -34,6 +36,7 @@ import type {
 import type { AppSshTransport } from '../transport';
 import {
   AGENT_TOOLS,
+  PLAN_TOOLS,
   buildSystemPrompt,
   executeAgentTool,
   streamChatCompletion,
@@ -285,6 +288,7 @@ export function AiSidebar({
 
   // Composer popovers
   const [attachOpen, setAttachOpen] = useState(false);
+  const [connectingHostIds, setConnectingHostIds] = useState<string[]>([]);
   const [modeMenuOpen, setModeMenuOpen] = useState(false);
   const [permMenuOpen, setPermMenuOpen] = useState(false);
   const [modelMenuOpen, setModelMenuOpen] = useState(false);
@@ -342,28 +346,33 @@ export function AiSidebar({
     [settings]
   );
 
+  // RDP never appears in AI; SSH, Telnet, and Serial are available across Ask / Agent / Plan
+  const eligibleConnectedContexts = useMemo(() => {
+    return connectedContexts.filter((c) => (c.protocol ?? 'ssh') !== 'rdp');
+  }, [connectedContexts]);
+
   const targetContexts = useMemo(() => {
     if (followActive) {
       const cur =
-        connectedContexts.find((c) => c.sessionId === activeSessionId) ??
-        connectedContexts[0];
+        eligibleConnectedContexts.find((c) => c.sessionId === activeSessionId) ??
+        eligibleConnectedContexts[0];
       return cur ? [cur] : [];
     }
-    return connectedContexts.filter((c) => selectedSessionIds.includes(c.sessionId));
-  }, [followActive, connectedContexts, activeSessionId, selectedSessionIds]);
+    return eligibleConnectedContexts.filter((c) => selectedSessionIds.includes(c.sessionId));
+  }, [followActive, eligibleConnectedContexts, activeSessionId, selectedSessionIds]);
 
   const disconnectedSavedHosts = useMemo(() => {
-    return savedHosts.filter(
-      (h) =>
-        !connectedContexts.some(
-          (c) =>
-            c.host === h.host &&
-            c.port === h.port &&
-            c.username === h.username &&
-            c.targetName === h.name
-        )
-    );
-  }, [savedHosts, connectedContexts]);
+    return savedHosts.filter((h) => {
+      if ((h.protocol ?? 'ssh') === 'rdp') return false;
+      return !eligibleConnectedContexts.some(
+        (c) =>
+          c.host === h.host &&
+          c.port === h.port &&
+          c.username === h.username &&
+          c.targetName === h.name
+      );
+    });
+  }, [savedHosts, eligibleConnectedContexts]);
 
   const mountedSkills = useMemo(() => {
     return settings.skills.filter((s) => extraSkillIds.includes(s.id));
@@ -581,7 +590,7 @@ export function AiSidebar({
   };
 
   const toggleHostSelection = (sid: string) => {
-    const curActive = activeSessionId ?? connectedContexts[0]?.sessionId ?? null;
+    const curActive = activeSessionId ?? eligibleConnectedContexts[0]?.sessionId ?? null;
     const wasFollowing = followActive;
     setFollowActive(false);
     setSelectedSessionIds((prev) => {
@@ -704,14 +713,19 @@ export function AiSidebar({
     ];
 
     try {
-      const maxLoops = aiMode === 'agent' ? 25 : 1;
+      const maxLoops = aiMode === 'ask' ? 1 : 25;
       for (let stepIdx = 0; stepIdx < maxLoops; stepIdx++) {
         let streamedText = '';
         const { content, toolCalls } = await streamChatCompletion(
           activeProvider,
           apiMessages,
           {
-            tools: aiMode === 'agent' ? AGENT_TOOLS : undefined,
+            tools:
+              aiMode === 'agent'
+                ? AGENT_TOOLS
+                : aiMode === 'plan' && targetContexts.length > 0
+                  ? PLAN_TOOLS
+                  : undefined,
             signal: abort.signal,
             onDeltaText: (delta) => {
               streamedText += delta;
@@ -750,6 +764,27 @@ export function AiSidebar({
               content: 'Error: No connected target host available.',
             });
             continue;
+          }
+
+          if (aiMode === 'plan') {
+            const tn = tc.function.name;
+            const writePath = String(parsedArgs.path ?? '').trim().toLowerCase();
+            if (tn === 'ssh_exec' || tn === 'sftp_edit') {
+              apiMessages.push({
+                role: 'tool',
+                tool_call_id: tc.id,
+                content: 'Error: PLAN mode only allows read-only inspection and writing .md plan files.',
+              });
+              continue;
+            }
+            if (tn === 'sftp_write' && !writePath.endsWith('.md')) {
+              apiMessages.push({
+                role: 'tool',
+                tool_call_id: tc.id,
+                content: 'Error: PLAN mode only allows writing Markdown (.md) files via sftp_write.',
+              });
+              continue;
+            }
           }
 
           const stepLogId = tc.id;
@@ -1320,7 +1355,9 @@ export function AiSidebar({
             placeholder={
               aiMode === 'ask'
                 ? '提问、分析报错或生成跨机命令 (Enter 发送)...'
-                : '下达任务：写项目、改配置或跨主机联调...'
+                : aiMode === 'plan'
+                  ? '描述目标，生成分步实施与排查规划 (Enter 发送)...'
+                  : '下达任务：写项目、改配置或跨主机联调...'
             }
             className="w-full resize-none bg-transparent px-1 py-0.5 text-xs text-slate-200 outline-none placeholder:text-slate-500"
           />
@@ -1371,17 +1408,13 @@ export function AiSidebar({
                       </button>
                     </div>
                     <div className="mb-3 max-h-36 space-y-1 overflow-y-auto">
-                      {connectedContexts.length === 0 &&
-                      disconnectedSavedHosts.length === 0 ? (
-                        <div className="text-[11px] text-slate-500">
-                          暂无主机，请先在主界面添加主机
-                        </div>
-                      ) : (
+                      {eligibleConnectedContexts.length === 0 &&
+                      disconnectedSavedHosts.length === 0 ? null : (
                         <>
-                          {connectedContexts.map((c) => {
+                          {eligibleConnectedContexts.map((c) => {
                             const checked = followActive
                               ? c.sessionId ===
-                                (activeSessionId ?? connectedContexts[0]?.sessionId)
+                                (activeSessionId ?? eligibleConnectedContexts[0]?.sessionId)
                               : selectedSessionIds.includes(c.sessionId);
                             return (
                               <label
@@ -1401,7 +1434,9 @@ export function AiSidebar({
                               </label>
                             );
                           })}
-                          {disconnectedSavedHosts.map((h) => (
+                          {disconnectedSavedHosts.map((h) => {
+                            const isConnecting = connectingHostIds.includes(h.id);
+                            return (
                             <div
                               key={h.id}
                               className="flex items-center justify-between gap-2 rounded-md px-2 py-1 hover:bg-white/5"
@@ -1410,16 +1445,31 @@ export function AiSidebar({
                                 className="flex min-w-0 items-center gap-1.5 truncate text-slate-400"
                                 title={`${h.username}@${h.host}:${h.port}`}
                               >
-                                <span className="h-1.5 w-1.5 shrink-0 rounded-full bg-slate-500" />
+                                <span
+                                  className={`h-1.5 w-1.5 shrink-0 rounded-full ${
+                                    isConnecting ? 'animate-pulse bg-amber-400' : 'bg-slate-500'
+                                  }`}
+                                />
                                 <span className="truncate">{h.name}</span>
                               </span>
                               {onConnectHost ? (
                                 <button
                                   type="button"
-                                  onClick={() => onConnectHost(h)}
-                                  className="shrink-0 rounded bg-sky-500/20 px-1.5 py-0.5 text-[10px] text-sky-300 hover:bg-sky-500/30"
+                                  disabled={isConnecting}
+                                  onClick={() => {
+                                    setConnectingHostIds((prev) =>
+                                      prev.includes(h.id) ? prev : [...prev, h.id]
+                                    );
+                                    onConnectHost(h);
+                                    window.setTimeout(() => {
+                                      setConnectingHostIds((prev) =>
+                                        prev.filter((id) => id !== h.id)
+                                      );
+                                    }, 15000);
+                                  }}
+                                  className="shrink-0 rounded bg-sky-500/20 px-1.5 py-0.5 text-[10px] text-sky-300 hover:bg-sky-500/30 disabled:opacity-60"
                                 >
-                                  连接
+                                  {isConnecting ? '连接中...' : '连接'}
                                 </button>
                               ) : (
                                 <span className="shrink-0 text-[10px] text-slate-500">
@@ -1427,7 +1477,8 @@ export function AiSidebar({
                                 </span>
                               )}
                             </div>
-                          ))}
+                            );
+                          })}
                         </>
                       )}
                     </div>
@@ -1474,7 +1525,7 @@ export function AiSidebar({
                 )}
               </div>
 
-              {/* Mode Selector Pill (Agent / Ask) */}
+              {/* Mode Selector Pill (Agent / Ask / Plan) */}
               <div className="relative" data-ai-popover>
                 <button
                   type="button"
@@ -1486,28 +1537,35 @@ export function AiSidebar({
                   }}
                   className="flex items-center gap-1 rounded-md px-2 py-1 text-[11px] text-slate-300 transition hover:bg-white/10"
                 >
-                  <span
-                    className={`h-1.5 w-1.5 rounded-full ${
-                      aiMode === 'agent' ? 'bg-violet-400' : 'bg-sky-400'
-                    }`}
-                  />
-                  <span>{aiMode === 'agent' ? 'Agent' : 'Ask'}</span>
+                  {aiMode === 'agent' ? (
+                    <Bot className="h-3.5 w-3.5 text-violet-400" />
+                  ) : aiMode === 'plan' ? (
+                    <List className="h-3.5 w-3.5 text-emerald-400" />
+                  ) : (
+                    <FileQuestion className="h-3.5 w-3.5 text-sky-400" />
+                  )}
+                  <span>
+                    {aiMode === 'agent' ? 'Agent' : aiMode === 'plan' ? 'Plan' : 'Ask'}
+                  </span>
                   <ChevronDown className="h-3 w-3 text-slate-500" />
                 </button>
                 {modeMenuOpen && (
-                  <div className="absolute bottom-8 left-0 z-40 w-44 rounded-xl border border-white/15 bg-[#111827] p-1 shadow-2xl">
+                  <div className="absolute bottom-8 left-0 z-40 w-32 rounded-xl border border-white/15 bg-[#111827] p-1 shadow-2xl">
                     <button
                       type="button"
                       onClick={() => {
                         setAiMode('agent');
                         setModeMenuOpen(false);
                       }}
-                      className="flex w-full flex-col rounded-lg px-2.5 py-1.5 text-left hover:bg-white/10"
+                      className={`flex w-full items-center justify-between rounded-lg px-2.5 py-1.5 text-left hover:bg-white/10 ${
+                        aiMode === 'agent' ? 'bg-white/10' : ''
+                      }`}
                     >
-                      <span className="font-medium text-violet-300">Agent 模式</span>
-                      <span className="text-[10px] text-slate-400">
-                        自主读写文件、执行命令与跨机联调
+                      <span className="flex items-center gap-2 font-medium text-violet-300">
+                        <Bot className="h-3.5 w-3.5" />
+                        <span>Agent</span>
                       </span>
+                      {aiMode === 'agent' && <Check className="h-3 w-3 text-violet-400" />}
                     </button>
                     <button
                       type="button"
@@ -1515,12 +1573,31 @@ export function AiSidebar({
                         setAiMode('ask');
                         setModeMenuOpen(false);
                       }}
-                      className="flex w-full flex-col rounded-lg px-2.5 py-1.5 text-left hover:bg-white/10"
+                      className={`flex w-full items-center justify-between rounded-lg px-2.5 py-1.5 text-left hover:bg-white/10 ${
+                        aiMode === 'ask' ? 'bg-white/10' : ''
+                      }`}
                     >
-                      <span className="font-medium text-sky-300">Ask 模式</span>
-                      <span className="text-[10px] text-slate-400">
-                        只读问答与命令建议，绝不自动执行
+                      <span className="flex items-center gap-2 font-medium text-sky-300">
+                        <FileQuestion className="h-3.5 w-3.5" />
+                        <span>Ask</span>
                       </span>
+                      {aiMode === 'ask' && <Check className="h-3 w-3 text-sky-400" />}
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setAiMode('plan');
+                        setModeMenuOpen(false);
+                      }}
+                      className={`flex w-full items-center justify-between rounded-lg px-2.5 py-1.5 text-left hover:bg-white/10 ${
+                        aiMode === 'plan' ? 'bg-white/10' : ''
+                      }`}
+                    >
+                      <span className="flex items-center gap-2 font-medium text-emerald-300">
+                        <List className="h-3.5 w-3.5" />
+                        <span>Plan</span>
+                      </span>
+                      {aiMode === 'plan' && <Check className="h-3 w-3 text-emerald-400" />}
                     </button>
                   </div>
                 )}
@@ -1546,7 +1623,7 @@ export function AiSidebar({
                   </button>
 
                   {permMenuOpen && (
-                    <div className="absolute bottom-8 left-0 z-40 w-48 rounded-xl border border-white/15 bg-[#111827] p-1 shadow-2xl">
+                    <div className="absolute bottom-8 left-0 z-40 w-36 rounded-xl border border-white/15 bg-[#111827] p-1 shadow-2xl">
                       {(['manual', 'custom', 'auto'] as ApprovalPolicy[]).map((p) => (
                         <button
                           key={p}
@@ -1561,13 +1638,7 @@ export function AiSidebar({
                               : 'text-slate-300'
                           }`}
                         >
-                          <span>
-                            {p === 'manual'
-                              ? 'Manual (手动审批)'
-                              : p === 'custom'
-                                ? 'Custom (自定义分级)'
-                                : 'Auto (高权限自动)'}
-                          </span>
+                          <span>{policyLabel[p]}</span>
                           {settings.approvalPolicy === p && (
                             <Check className="h-3 w-3 text-sky-400" />
                           )}

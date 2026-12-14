@@ -1,4 +1,4 @@
-export type AiMode = 'ask' | 'agent';
+export type AiMode = 'ask' | 'agent' | 'plan';
 
 export type ApprovalPolicy = 'manual' | 'custom' | 'auto';
 

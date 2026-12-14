@@ -123,7 +123,7 @@ interface MobileShellProps {
   connectedContexts: TerminalSnapshotContext[];
   aiSettings: AiSettingsState;
   onChangeAiSettings: (next: AiSettingsState) => void;
-  onConnectHost: (host: HostConfig) => void;
+  onConnectHost: (host: HostConfig, options?: { silent?: boolean }) => void;
   onReconnectTab: (tab: MobileSessionTab) => void;
   onDisconnectTab: (tab: MobileSessionTab) => void;
   onNewHost: () => void;
@@ -978,7 +978,7 @@ export function MobileShell({
                   activeSessionId={currentSessionTab?.sessionId ?? null}
                   connectedContexts={connectedContexts}
                   savedHosts={hosts}
-                  onConnectHost={onConnectHost}
+                  onConnectHost={(h) => onConnectHost(h, { silent: true })}
                   settings={aiSettings}
                   transport={transport}
                   onChangeSettings={onChangeAiSettings}

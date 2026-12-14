@@ -87,11 +87,18 @@ function buildOpenSshEnvelope(publicBlob: Uint8Array, privateSection: Uint8Array
   return wrapPem(bytesToBase64(outer), 'OPENSSH PRIVATE KEY');
 }
 
+function normalizePubComment(comment?: string): string {
+  return (comment ?? '').replace(/[\r\n]+/g, ' ').trim();
+}
+
 /**
  * Generate an Ed25519 SSH keypair in the browser/WebView (via WebCrypto),
  * encoded in the standard OpenSSH format (public line + "OPENSSH PRIVATE KEY" PEM).
  */
-export async function generateEd25519Key(name: string): Promise<SshKey> {
+export async function generateEd25519Key(
+  name: string,
+  comment?: string
+): Promise<SshKey> {
   let keyPair: CryptoKeyPair;
   try {
     keyPair = (await crypto.subtle.generateKey(
@@ -112,6 +119,7 @@ export async function generateEd25519Key(name: string): Promise<SshKey> {
   const keyType = new TextEncoder().encode('ssh-ed25519');
   const publicBlob = concatBytes(encodeString(keyType), encodeString(pubRaw));
 
+  const cleanComment = normalizePubComment(comment);
   const checkInt = crypto.getRandomValues(new Uint8Array(4));
   const privKeyBytes = concatBytes(seed, pubRaw); // 64 bytes: seed || public
   const section = concatBytes(
@@ -120,16 +128,17 @@ export async function generateEd25519Key(name: string): Promise<SshKey> {
     encodeString(keyType),
     encodeString(pubRaw),
     encodeString(privKeyBytes),
-    encodeString(new TextEncoder().encode(''))
+    encodeString(new TextEncoder().encode(cleanComment))
   );
 
   const privateKey = buildOpenSshEnvelope(publicBlob, section);
-  const publicKey = `ssh-ed25519 ${bytesToBase64(publicBlob)}`;
+  const pubBase = `ssh-ed25519 ${bytesToBase64(publicBlob)}`;
+  const publicKey = cleanComment ? `${pubBase} ${cleanComment}` : pubBase;
 
   const now = Date.now();
   return {
     id: crypto.randomUUID(),
-    name: name.trim() || 'Ed25519 密钥',
+    name: name.trim() || cleanComment || 'Ed25519 密钥',
     privateKey,
     publicKey,
     passphrase: undefined,
@@ -142,7 +151,10 @@ export async function generateEd25519Key(name: string): Promise<SshKey> {
  * Generate an RSA-4096 SSH keypair in the browser/WebView (via WebCrypto),
  * encoded in the standard OpenSSH format (compatible with legacy servers/switches & older WebViews).
  */
-export async function generateRsa4096Key(name: string): Promise<SshKey> {
+export async function generateRsa4096Key(
+  name: string,
+  comment?: string
+): Promise<SshKey> {
   const keyPair = await crypto.subtle.generateKey(
     {
       name: 'RSASSA-PKCS1-v1_5',
@@ -173,6 +185,7 @@ export async function generateRsa4096Key(name: string): Promise<SshKey> {
     encodeMpint(n)
   );
 
+  const cleanComment = normalizePubComment(comment);
   const checkInt = crypto.getRandomValues(new Uint8Array(4));
   const section = concatBytes(
     checkInt,
@@ -184,16 +197,17 @@ export async function generateRsa4096Key(name: string): Promise<SshKey> {
     encodeMpint(iqmp),
     encodeMpint(p),
     encodeMpint(q),
-    encodeString(new TextEncoder().encode(''))
+    encodeString(new TextEncoder().encode(cleanComment))
   );
 
   const privateKey = buildOpenSshEnvelope(publicBlob, section);
-  const publicKey = `ssh-rsa ${bytesToBase64(publicBlob)}`;
+  const pubBase = `ssh-rsa ${bytesToBase64(publicBlob)}`;
+  const publicKey = cleanComment ? `${pubBase} ${cleanComment}` : pubBase;
 
   const now = Date.now();
   return {
     id: crypto.randomUUID(),
-    name: name.trim() || 'RSA-4096 密钥',
+    name: name.trim() || cleanComment || 'RSA-4096 密钥',
     privateKey,
     publicKey,
     passphrase: undefined,
@@ -204,9 +218,10 @@ export async function generateRsa4096Key(name: string): Promise<SshKey> {
 
 export async function generateSshKey(
   name: string,
-  algorithm: SshKeyAlgorithm = 'ed25519'
+  algorithm: SshKeyAlgorithm = 'ed25519',
+  comment?: string
 ): Promise<SshKey> {
   return algorithm === 'rsa-4096'
-    ? generateRsa4096Key(name)
-    : generateEd25519Key(name);
+    ? generateRsa4096Key(name, comment)
+    : generateEd25519Key(name, comment);
 }

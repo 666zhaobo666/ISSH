@@ -922,6 +922,7 @@ export function App() {
         return {
           sessionId: t.sessionId!,
           targetName: t.host.name,
+          protocol: t.host.protocol ?? 'ssh',
           hostLabel: `${t.host.username}@${t.host.host}:${t.host.port}`,
           host: t.host.host,
           port: t.host.port,
@@ -1178,7 +1179,10 @@ export function App() {
     };
   }, []);
 
-  const handleConnect = async (host: HostConfig): Promise<string> => {
+  const handleConnect = async (
+    host: HostConfig,
+    options?: { silent?: boolean }
+  ): Promise<string> => {
     // Desktop Tauri: launch RDP in a dedicated standalone OS window (Windows App style)
     if (host.protocol === 'rdp' && !isMobileOrTablet && isTauriRuntime()) {
       try {
@@ -1207,8 +1211,10 @@ export function App() {
       return [...prev, newTab];
     });
     setActiveTabId(tabId);
-    setActiveView('terminal');
-    setMobileTab('terminal');
+    if (!options?.silent) {
+      setActiveView('terminal');
+      setMobileTab('terminal');
+    }
     setMetrics(null);
 
     if (host.protocol !== 'rdp') {
@@ -1217,7 +1223,7 @@ export function App() {
     return tabId;
   };
   connectRef.current = async (host: HostConfig) => {
-    await handleConnect(host);
+    await handleConnect(host, { silent: true });
   };
 
   const connectLocalShellToTab = async (tabId: string, shell: LocalShellInfo) => {
@@ -1639,7 +1645,7 @@ export function App() {
           connectedContexts={buildConnectedContexts()}
           aiSettings={aiSettings}
           onChangeAiSettings={handleUpdateAiSettings}
-          onConnectHost={(h) => void handleConnect(h)}
+          onConnectHost={(h, opts) => void handleConnect(h, opts)}
           onReconnectTab={handleReconnect}
           onDisconnectTab={handleDisconnectTab}
           onNewHost={() => {
@@ -2604,7 +2610,7 @@ export function App() {
             <JumpRoutesPane
               hosts={hosts}
               onSetJumpHost={handleSetJumpHost}
-              onConnectHost={(h) => void handleConnect(h)}
+              onConnectHost={(h, opts) => void handleConnect(h, opts)}
               onNewHost={() => {
                 setEditingHost(null);
                 setConnectModalOpen(true);
@@ -2617,7 +2623,7 @@ export function App() {
             <PortForwardPane
               hosts={hosts}
               connectedSessionByHostId={connectedSessionByHostId}
-              onConnectHost={(h) => void handleConnect(h)}
+              onConnectHost={(h, opts) => void handleConnect(h, opts)}
             />
           </main>
         )}
@@ -3189,7 +3195,7 @@ export function App() {
             activeSessionId={activeTab?.sessionId ?? null}
             connectedContexts={buildConnectedContexts()}
             savedHosts={hosts}
-            onConnectHost={(h) => void handleConnect(h)}
+            onConnectHost={(h) => void handleConnect(h, { silent: true })}
             settings={aiSettings}
             transport={appTransport}
             onChangeSettings={handleUpdateAiSettings}

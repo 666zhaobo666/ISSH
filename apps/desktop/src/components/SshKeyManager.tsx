@@ -76,6 +76,7 @@ export function SshKeyManager() {
   const keys = useSshKeys();
   const [genOpen, setGenOpen] = useState(false);
   const [genName, setGenName] = useState('');
+  const [genComment, setGenComment] = useState('');
   const [genAlgo, setGenAlgo] = useState<SshKeyAlgorithm>('ed25519');
   const [genBusy, setGenBusy] = useState(false);
   const [genError, setGenError] = useState<string | null>(null);
@@ -239,10 +240,11 @@ export function SshKeyManager() {
     setGenBusy(true);
     setGenError(null);
     try {
-      const key = await generateSshKey(genName, genAlgo);
+      const key = await generateSshKey(genName, genAlgo, genComment);
       addSshKey(key);
       setGenOpen(false);
       setGenName('');
+      setGenComment('');
       setViewKey(key);
     } catch (err) {
       setGenError(err instanceof Error ? err.message : String(err));
@@ -470,6 +472,13 @@ export function SshKeyManager() {
               onChange={(e) => setGenName(e.target.value)}
               placeholder="例如：香港生产机"
               className="mb-3 w-full rounded-lg border border-white/10 bg-white/5 px-3 py-2 text-slate-200 outline-none focus:border-sky-500"
+            />
+            <label className="mb-1 block text-slate-400">用户名 / 邮箱</label>
+            <input
+              value={genComment}
+              onChange={(e) => setGenComment(e.target.value)}
+              placeholder="例如：ubuntu 或 user@example.com"
+              className="mb-3 w-full rounded-lg border border-white/10 bg-white/5 px-3 py-2 font-mono text-xs text-slate-200 outline-none focus:border-sky-500"
             />
             {genError && (
               <div className="mb-3 rounded bg-rose-500/15 px-2.5 py-1.5 text-[11px] text-rose-300">
