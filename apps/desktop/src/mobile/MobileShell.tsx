@@ -868,7 +868,9 @@ export function MobileShell({
                 <TerminalCommandInput
                   disabled={currentSessionTab?.status !== 'connected'}
                   isMobile={true}
-                  terminalBg={terminalTheme.background ?? '#090d14'}
+                  terminalBg={
+                    tabs.length > 0 ? (terminalTheme.background ?? '#090d14') : undefined
+                  }
                   onExecute={(payload) => {
                     if (currentSessionTab?.sessionId) {
                       void transport.writePty(currentSessionTab.sessionId, payload);

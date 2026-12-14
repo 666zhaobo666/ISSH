@@ -56,6 +56,8 @@ function CommandCodeBox({ command }: CommandBoxProps) {
 
 const CMD_UNLOCK_60HZ =
   'reg add "HKLM\\SYSTEM\\CurrentControlSet\\Control\\Terminal Server\\WinStations" /v DWMFRAMEINTERVAL /t REG_DWORD /d 15 /f';
+const CMD_ENABLE_GPU_ENCODE =
+  'reg add "HKLM\\SOFTWARE\\Policies\\Microsoft\\Windows NT\\Terminal Services" /v bEnumerateHWCapableAdapter /t REG_DWORD /d 1 /f && reg add "HKLM\\SOFTWARE\\Policies\\Microsoft\\Windows NT\\Terminal Services" /v AVCHardwareEncodePreferred /t REG_DWORD /d 1 /f && reg add "HKLM\\SOFTWARE\\Policies\\Microsoft\\Windows NT\\Terminal Services" /v AVC444ModePreferred /t REG_DWORD /d 1 /f';
 const CMD_REBOOT_NOW = 'shutdown /r /t 0';
 const CMD_RESTORE_30HZ =
   'reg delete "HKLM\\SYSTEM\\CurrentControlSet\\Control\\Terminal Server\\WinStations" /v DWMFRAMEINTERVAL /f';
@@ -71,11 +73,6 @@ export function Rdp60HzGuideTooltip() {
   const closeTimerRef = useRef<number | null>(null);
   const [open, setOpen] = useState(false);
   const [pinned, setPinned] = useState(false);
-  const [pos, setPos] = useState<{ top: number; left: number; width: number }>({
-    top: 0,
-    left: 0,
-    width: 380,
-  });
 
   const clearCloseTimer = () => {
     if (closeTimerRef.current !== null) {
@@ -84,31 +81,8 @@ export function Rdp60HzGuideTooltip() {
     }
   };
 
-  const updatePosition = () => {
-    const el = triggerRef.current;
-    if (!el) return;
-    const rect = el.getBoundingClientRect();
-    const vw = window.innerWidth;
-    const vh = window.innerHeight;
-    const width = Math.min(400, Math.max(290, vw - 24));
-    const estHeight = Math.min(460, vh - 32);
-
-    let left = rect.left - width / 2 + rect.width / 2;
-    left = Math.max(12, Math.min(vw - width - 12, left));
-
-    // Prefer opening above if there is enough room, otherwise below
-    let top = rect.top - estHeight - 10;
-    if (top < 12) {
-      top = Math.min(vh - estHeight - 12, rect.bottom + 10);
-    }
-    top = Math.max(12, top);
-
-    setPos({ top, left, width });
-  };
-
   const openHover = () => {
     clearCloseTimer();
-    updatePosition();
     setOpen(true);
   };
 
@@ -164,7 +138,6 @@ export function Rdp60HzGuideTooltip() {
             setPinned(false);
             setOpen(false);
           } else {
-            updatePosition();
             setPinned(true);
             setOpen(true);
           }
@@ -179,48 +152,52 @@ export function Rdp60HzGuideTooltip() {
       {open &&
         createPortal(
           <div
-            ref={popoverRef}
-            onMouseEnter={clearCloseTimer}
-            onMouseLeave={scheduleClose}
-            style={{
-              top: `${pos.top}px`,
-              left: `${pos.left}px`,
-              width: `${pos.width}px`,
-              maxHeight: 'calc(100vh - 24px)',
+            onClick={() => {
+              setPinned(false);
+              setOpen(false);
             }}
-            className="jelly-modal-enter fixed z-[120] flex flex-col overflow-hidden rounded-2xl border border-[var(--issh-line)] bg-[var(--issh-surface)] text-xs text-[var(--issh-text)] shadow-2xl"
+            className="fixed inset-0 z-[120] flex items-center justify-center bg-black/50 p-4 backdrop-blur-sm"
           >
-            {/* Header */}
-            <div className="flex shrink-0 items-center justify-between border-b border-[var(--issh-line)] bg-[var(--issh-surface-soft)] px-3.5 py-2.5">
-              <div className="flex items-center gap-1.5 font-semibold">
-                <Terminal className="h-3.5 w-3.5 text-emerald-400" />
-                <span>Windows RDP 解锁 60Hz 教程</span>
+            <div
+              ref={popoverRef}
+              onClick={(e) => e.stopPropagation()}
+              onMouseEnter={clearCloseTimer}
+              onMouseLeave={scheduleClose}
+              className="jelly-modal-enter flex max-h-[82dvh] w-full max-w-md flex-col overflow-hidden rounded-2xl border border-[var(--issh-line)] bg-[var(--issh-surface)] text-xs text-[var(--issh-text)] shadow-2xl"
+            >
+              {/* Header */}
+              <div className="flex shrink-0 items-center justify-between border-b border-[var(--issh-line)] bg-[var(--issh-surface-soft)] px-4 py-2.5">
+                <div className="flex items-center gap-1.5 font-semibold">
+                  <Terminal className="h-3.5 w-3.5 text-emerald-400" />
+                  <span>Windows RDP 解锁 60Hz 教程</span>
+                </div>
+                <button
+                  type="button"
+                  onClick={() => {
+                    setPinned(false);
+                    setOpen(false);
+                  }}
+                  className="rounded p-1 text-[var(--issh-muted)] hover:bg-white/10 hover:text-[var(--issh-text)]"
+                  aria-label="关闭提示"
+                >
+                  <X className="h-3.5 w-3.5" />
+                </button>
               </div>
-              <button
-                type="button"
-                onClick={() => {
-                  setPinned(false);
-                  setOpen(false);
-                }}
-                className="rounded p-0.5 text-[var(--issh-muted)] hover:bg-white/10 hover:text-[var(--issh-text)]"
-                aria-label="关闭提示"
-              >
-                <X className="h-3.5 w-3.5" />
-              </button>
-            </div>
 
-            {/* Scrollable Body */}
-            <div className="min-h-0 flex-1 space-y-3 overflow-y-auto p-3.5 text-[11.5px] leading-relaxed">
-              {/* Explanation */}
-              <div className="rounded-xl border border-amber-500/25 bg-amber-500/10 px-3 py-2 text-[11px] text-amber-200">
-                <span className="font-semibold">为什么默认只有 30Hz？</span>
-                <br />
-                Windows 自带的远程桌面（RDP）为了节省带宽，出厂默认将帧率限制在{' '}
-                <span className="font-mono font-semibold">30 FPS (30Hz)</span>。
-                只需在<strong>被控制的 Windows 电脑</strong>上改一次系统设置并重启，即可解锁{' '}
-                <span className="font-mono font-semibold text-emerald-300">60 FPS (60Hz)</span>{' '}
-                流畅画面。
-              </div>
+              {/* Scrollable Body */}
+              <div className="min-h-0 flex-1 space-y-3 overflow-y-auto p-4 pb-5 text-[11.5px] leading-relaxed">
+                {/* Explanation (high-contrast in both dark & light themes) */}
+                <div className="rounded-xl border border-amber-500/30 bg-amber-500/10 px-3 py-2.5 text-[11px] text-[var(--issh-text)]">
+                  <span className="font-semibold text-amber-400">
+                    为什么默认只有 30Hz？
+                  </span>
+                  <br />
+                  Windows 自带的远程桌面（RDP）为了节省带宽，出厂默认将帧率限制在{' '}
+                  <span className="font-mono font-semibold text-amber-400">30 FPS (30Hz)</span>。
+                  只需在<strong>被控制的 Windows 电脑</strong>上改一次系统设置并重启，即可解锁{' '}
+                  <span className="font-mono font-semibold text-emerald-400">60 FPS (60Hz)</span>{' '}
+                  流畅画面。
+                </div>
 
               {/* Step 1 */}
               <div>
@@ -248,10 +225,21 @@ export function Rdp60HzGuideTooltip() {
                 <CommandCodeBox command={CMD_UNLOCK_60HZ} />
               </div>
 
-              {/* Step 3 */}
+              {/* Step 3 (Optional GPU Hardware Encode) */}
               <div>
                 <div className="font-semibold text-[var(--issh-text)]">
-                  第 3 步：重启目标电脑使其生效
+                  第 3 步（可选）：开启被控端 GPU 硬件编码
+                </div>
+                <p className="mt-0.5 text-[11px] text-[var(--issh-muted)]">
+                  若被控电脑有核显或独显（Win 10/11 专业版及以上），可执行此命令开启 H.264/AVC 硬件编码，进一步降低画面延迟与 CPU 占用：
+                </p>
+                <CommandCodeBox command={CMD_ENABLE_GPU_ENCODE} />
+              </div>
+
+              {/* Step 4 */}
+              <div>
+                <div className="font-semibold text-[var(--issh-text)]">
+                  第 4 步：重启目标电脑使其生效
                 </div>
                 <p className="mt-0.5 text-[11px] text-[var(--issh-muted)]">
                   修改后<strong>必须重启一次</strong>被控电脑才会生效。你也可以直接执行下面命令立即重启：
@@ -269,6 +257,7 @@ export function Rdp60HzGuideTooltip() {
                 </p>
                 <CommandCodeBox command={CMD_RESTORE_30HZ} />
               </div>
+            </div>
             </div>
           </div>,
           document.body

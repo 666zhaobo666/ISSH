@@ -3052,7 +3052,9 @@ export function App() {
               <TerminalCommandInput
                 disabled={activeTab?.status !== 'connected'}
                 isMobile={false}
-                terminalBg={currentTheme.theme.background ?? '#090d14'}
+                terminalBg={
+                  tabs.length > 0 ? (currentTheme.theme.background ?? '#090d14') : undefined
+                }
                 connectionStatus={activeTab?.status}
                 onToggleConnection={() => {
                   if (!activeTab) return;
