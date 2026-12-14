@@ -2610,7 +2610,7 @@ export function App() {
             <JumpRoutesPane
               hosts={hosts}
               onSetJumpHost={handleSetJumpHost}
-              onConnectHost={(h, opts) => void handleConnect(h, opts)}
+              onConnectHost={(h) => void handleConnect(h)}
               onNewHost={() => {
                 setEditingHost(null);
                 setConnectModalOpen(true);
@@ -2623,7 +2623,7 @@ export function App() {
             <PortForwardPane
               hosts={hosts}
               connectedSessionByHostId={connectedSessionByHostId}
-              onConnectHost={(h, opts) => void handleConnect(h, opts)}
+              onConnectHost={(h) => void handleConnect(h)}
             />
           </main>
         )}
