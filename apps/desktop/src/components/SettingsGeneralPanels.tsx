@@ -503,12 +503,12 @@ export function SettingsGeneralPanels({
                 className="flex items-center justify-between gap-3 px-4 py-3"
               >
                 <div className="min-w-0 flex-1">
-                  <div className="flex items-center gap-2">
+                  <div className="flex flex-wrap items-center gap-2">
                     <ShieldCheck className="h-3.5 w-3.5 shrink-0 text-emerald-400" />
-                    <span className="font-mono text-xs font-medium text-[var(--issh-text)]">
+                    <span className="min-w-0 break-all font-mono text-xs font-medium text-[var(--issh-text)]">
                       {kh.hostKey}
                     </span>
-                    <span className="rounded bg-[var(--issh-workspace)] px-1.5 py-0.5 font-mono text-[10px] text-[var(--issh-muted)]">
+                    <span className="shrink-0 rounded bg-[var(--issh-workspace)] px-1.5 py-0.5 font-mono text-[10px] text-[var(--issh-muted)]">
                       {kh.keyType}
                     </span>
                   </div>
@@ -619,8 +619,8 @@ export function SettingsGeneralPanels({
             key={item.keys}
             className="flex items-center justify-between gap-4 px-4 py-3"
           >
-            <span className="text-[13px] text-[var(--issh-text)]">{item.label}</span>
-            <kbd className="rounded-[var(--issh-radius-ctrl)] border border-[var(--issh-line)] bg-[var(--issh-workspace)] px-2.5 py-1 font-mono text-[11.5px] font-medium text-[var(--issh-text)] shadow-xs">
+            <span className="min-w-0 flex-1 break-words text-[13px] text-[var(--issh-text)]">{item.label}</span>
+            <kbd className="shrink-0 rounded-[var(--issh-radius-ctrl)] border border-[var(--issh-line)] bg-[var(--issh-workspace)] px-2.5 py-1 font-mono text-[11.5px] font-medium text-[var(--issh-text)] shadow-xs">
               {item.keys}
             </kbd>
           </div>

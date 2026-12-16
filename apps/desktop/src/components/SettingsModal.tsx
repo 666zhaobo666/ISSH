@@ -618,12 +618,12 @@ export function SettingsModal({
                     }}
                     className="jelly-press flex w-full items-center justify-between gap-3 rounded-[var(--issh-radius-card)] border border-[var(--issh-line)] bg-[var(--issh-surface)] px-4 py-3.5 text-left transition active:bg-white/5"
                   >
-                    <div className="flex min-w-0 items-center gap-3">
+                    <div className="flex min-w-0 flex-1 items-center gap-3">
                       <div className="flex h-10 w-10 shrink-0 items-center justify-center rounded-[var(--issh-radius-ctrl)] bg-[var(--issh-surface-soft)] text-[var(--issh-text)]">
                         <Icon className="h-5 w-5" />
                       </div>
-                      <div className="min-w-0">
-                        <div className="text-sm font-medium text-[var(--issh-text)]">{item.label}</div>
+                      <div className="min-w-0 flex-1">
+                        <div className="truncate text-sm font-medium text-[var(--issh-text)]">{item.label}</div>
                         <div className="mt-0.5 truncate text-[11px] text-[var(--issh-muted)]">
                           {item.desc}
                         </div>
@@ -702,7 +702,7 @@ export function SettingsModal({
             )}
 
             {/* Right / Level-2 Content */}
-            <div className="flex min-w-0 flex-1 flex-col">
+            <div className="flex min-h-0 min-w-0 flex-1 flex-col overflow-hidden">
               <header className="flex shrink-0 items-center justify-between gap-2 border-b border-white/10 px-4 py-3 md:px-5">
                 <div className="flex min-w-0 items-center gap-2">
                   {isPhone && (

@@ -12,6 +12,7 @@ import (
 	"os"
 	"path"
 	"strconv"
+	"strings"
 	"sync"
 	"time"
 
@@ -528,7 +529,8 @@ func (g *Gateway) dispatch(
 			HostKeyCallback: hostKeyCb,
 			Timeout:         12 * time.Second,
 		}
-		addr := fmt.Sprintf("%s:%d", p.Host, p.Port)
+		cleanHost := strings.Trim(strings.TrimSpace(p.Host), "[]")
+		addr := net.JoinHostPort(cleanHost, strconv.Itoa(p.Port))
 		var client *ssh.Client
 		if p.KnownHostsVerify {
 			// Dial TCP with 12s timeout so unreachable hosts fail fast,

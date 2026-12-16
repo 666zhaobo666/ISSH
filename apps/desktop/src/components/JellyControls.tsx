@@ -89,7 +89,7 @@ export function JellySegmented<T extends string>({
   return (
     <div
       ref={containerRef}
-      className="relative inline-flex items-center rounded-[var(--issh-radius-ctrl)] border border-[var(--issh-line)] bg-[var(--issh-workspace)] p-0.5 select-none"
+      className="relative inline-flex max-w-full items-center overflow-x-auto rounded-[var(--issh-radius-ctrl)] border border-[var(--issh-line)] bg-[var(--issh-workspace)] p-0.5 select-none"
     >
       {pill.ready && pill.width > 0 && (
         <span
@@ -164,14 +164,14 @@ export function SettingRow({
   return (
     <div className="flex flex-col gap-2.5 px-4 py-3.5 sm:flex-row sm:items-center sm:justify-between sm:gap-4">
       <div className="min-w-0 flex-1">
-        <div className="text-[13px] font-medium text-[var(--issh-text)]">{title}</div>
+        <div className="break-words text-[13px] font-medium text-[var(--issh-text)]">{title}</div>
         {description && (
-          <div className="mt-0.5 text-[11.5px] leading-relaxed text-[var(--issh-muted)]">
+          <div className="mt-0.5 break-words text-[11.5px] leading-relaxed text-[var(--issh-muted)]">
             {description}
           </div>
         )}
       </div>
-      <div className="flex shrink-0 items-center gap-2">{children}</div>
+      <div className="flex max-w-full flex-wrap items-center gap-2 sm:shrink-0">{children}</div>
     </div>
   );
 }
