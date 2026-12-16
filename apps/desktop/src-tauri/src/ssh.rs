@@ -173,7 +173,7 @@ impl KnownHostStore {
         fingerprint: String,
     ) -> bool {
         self.ensure_loaded(app).await;
-        let host_key = format!("{host}:{port}");
+        let host_key = crate::net_utils::format_host_port(host, port);
         let previous = {
             let guard = self.entries.read().await;
             guard.as_ref().and_then(|m| m.get(&host_key).cloned())
@@ -737,7 +737,7 @@ pub async fn ssh_connect(
 
         let tunnel_channel = jump_handle
             .channel_open_direct_tcpip(
-                config.host.clone(),
+                crate::net_utils::sanitize_host(&config.host),
                 config.port as u32,
                 "127.0.0.1",
                 0,
@@ -1023,7 +1023,7 @@ pub async fn ssh_start_reverse_forward(
     local_port: u16,
 ) -> Result<(), String> {
     let session = state.get_session(&session_id).await?;
-    let target = format!("{local_host}:{local_port}");
+    let target = crate::net_utils::format_host_port(&local_host, local_port);
     session
         .reverse_targets
         .write()
@@ -1068,13 +1068,14 @@ pub async fn ssh_start_local_forward(
         .map_err(|e| format!("Failed to bind local port 127.0.0.1:{local_port}: {e}"))?;
 
     let handle_arc = session.handle.clone();
+    let clean_remote_host = crate::net_utils::sanitize_host(&remote_host);
     let task = tokio::spawn(async move {
         loop {
             let Ok((mut tcp, peer)) = listener.accept().await else {
                 break;
             };
             let h = handle_arc.clone();
-            let r_host = remote_host.clone();
+            let r_host = clean_remote_host.clone();
             tokio::spawn(async move {
                 let channel_res = {
                     let guard = h.lock().await;

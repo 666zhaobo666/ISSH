@@ -1725,7 +1725,7 @@ pub async fn rdp_connect(
     let height = params.height.clamp(480, 3840) & !1;
     let session_id = format!("rdp-{}", Uuid::new_v4());
 
-    let flight_key = format!("{}:{}", sanitize_host(&params.host), port);
+    let flight_key = crate::net_utils::format_host_port(&params.host, port);
     let (_flight_guard, mut cancel_rx) = state.preempt_and_acquire(flight_key.clone()).await?;
 
     let (tcp_stream, clean_host) = tokio::select! {

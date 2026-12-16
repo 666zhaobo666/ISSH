@@ -11,7 +11,7 @@
 //! falling back to the default system/VPN route if the target lives inside a VPN subnet.
 
 use serde::Serialize;
-use std::net::{IpAddr, Ipv4Addr, SocketAddr, UdpSocket};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, UdpSocket};
 use std::sync::{OnceLock, RwLock};
 use std::time::Duration;
 use tokio::net::{lookup_host, TcpSocket, TcpStream};
@@ -44,10 +44,25 @@ pub fn get_android_lan_network_handles() -> Vec<u64> {
 }
 
 pub fn sanitize_host(raw: &str) -> String {
-    raw.trim()
+    let cleaned: String = raw
+        .trim()
         .chars()
         .filter(|c| !c.is_whitespace() && !c.is_control() && !matches!(*c, '\u{200B}' | '\u{FEFF}'))
-        .collect()
+        .collect();
+    if cleaned.starts_with('[') && cleaned.ends_with(']') && cleaned.len() > 2 {
+        cleaned[1..cleaned.len() - 1].to_string()
+    } else {
+        cleaned
+    }
+}
+
+pub fn format_host_port(host: &str, port: u16) -> String {
+    let clean = sanitize_host(host);
+    if clean.contains(':') {
+        format!("[{clean}]:{port}")
+    } else {
+        format!("{clean}:{port}")
+    }
 }
 
 pub fn is_private_lan_v4(ip: Ipv4Addr) -> bool {
@@ -58,11 +73,23 @@ pub fn is_private_lan_v4(ip: Ipv4Addr) -> bool {
         || (o[0] == 169 && o[1] == 254)
 }
 
+pub fn is_private_lan_v6(ip: Ipv6Addr) -> bool {
+    let seg0 = ip.segments()[0];
+    // ULA (fc00::/7) or link-local (fe80::/10)
+    (seg0 & 0xfe00) == 0xfc00 || (seg0 & 0xffc0) == 0xfe80
+}
+
 #[allow(dead_code)]
 pub fn is_private_lan_host(raw_host: &str) -> bool {
     let clean = sanitize_host(raw_host);
+    if let Some(ip_part) = clean.split('%').next() {
+        if let Ok(IpAddr::V6(v6)) = ip_part.parse::<IpAddr>() {
+            return is_private_lan_v6(v6);
+        }
+    }
     match clean.parse::<IpAddr>() {
         Ok(IpAddr::V4(v4)) => is_private_lan_v4(v4),
+        Ok(IpAddr::V6(v6)) => is_private_lan_v6(v6),
         _ => false,
     }
 }
@@ -147,11 +174,28 @@ pub async fn connect_tcp_smart(
     if clean_host.is_empty() {
         return Err("主机地址为空".to_string());
     }
-    let addr_display = format!("{clean_host}:{port}");
+    let addr_display = format_host_port(&clean_host, port);
 
-    // Parse IP literals directly so we never invoke Android/OS getaddrinfo() DNS for LAN IPs.
+    // Parse IP literals (including scoped IPv6 like fe80::1%12) directly so we never invoke Android/OS getaddrinfo() DNS for LAN IPs.
     let mut addrs: Vec<SocketAddr> = if let Ok(ip) = clean_host.parse::<IpAddr>() {
         vec![SocketAddr::new(ip, port)]
+    } else if clean_host.contains(':') && clean_host.contains('%') {
+        if let Ok(sa) = format!("[{clean_host}]:{port}").parse::<SocketAddr>() {
+            vec![sa]
+        } else {
+            let resolved = tokio::time::timeout(
+                Duration::from_secs(6),
+                lookup_host((clean_host.as_str(), port)),
+            )
+            .await
+            .map_err(|_| format!("DNS 解析 {clean_host} 超时"))?
+            .map_err(|e| format!("DNS 解析 {clean_host} 失败: {e}"))?;
+            let v: Vec<SocketAddr> = resolved.collect();
+            if v.is_empty() {
+                return Err(format!("无法解析主机地址 {clean_host}"));
+            }
+            v
+        }
     } else {
         let resolved = tokio::time::timeout(
             Duration::from_secs(6),
@@ -174,7 +218,7 @@ pub async fn connect_tcp_smart(
     let per_try = Duration::from_secs(timeout_secs);
     let mut last_err: Option<String> = None;
 
-    // On Android, for RFC1918 private LAN IPv4 addresses, try binding directly to
+    // On Android, for RFC1918 private LAN IPv4 or ULA/link-local IPv6 addresses, try binding directly to
     // physical Wi-Fi / Ethernet networks first (bypasses VPN tun0 / cellular routing).
     #[cfg(target_os = "android")]
     {
@@ -182,19 +226,26 @@ pub async fn connect_tcp_smart(
         if !lan_handles.is_empty() {
             let lan_try = Duration::from_secs(timeout_secs.min(4));
             for &target in &addrs {
-                if let IpAddr::V4(v4) = target.ip() {
-                    if !is_private_lan_v4(v4) {
-                        continue;
-                    }
-                    for &handle in &lan_handles {
-                        if let Ok(sock) = TcpSocket::new_v4() {
-                            if android_net::bind_socket_to_network(&sock, handle).is_ok() {
-                                if let Ok(Ok(stream)) =
-                                    tokio::time::timeout(lan_try, sock.connect(target)).await
-                                {
-                                    let _ = stream.set_nodelay(true);
-                                    return Ok((stream, clean_host));
-                                }
+                let is_lan = match target.ip() {
+                    IpAddr::V4(v4) => is_private_lan_v4(v4),
+                    IpAddr::V6(v6) => is_private_lan_v6(v6),
+                };
+                if !is_lan {
+                    continue;
+                }
+                for &handle in &lan_handles {
+                    let sock_res = if target.is_ipv4() {
+                        TcpSocket::new_v4()
+                    } else {
+                        TcpSocket::new_v6()
+                    };
+                    if let Ok(sock) = sock_res {
+                        if android_net::bind_socket_to_network(&sock, handle).is_ok() {
+                            if let Ok(Ok(stream)) =
+                                tokio::time::timeout(lan_try, sock.connect(target)).await
+                            {
+                                let _ = stream.set_nodelay(true);
+                                return Ok((stream, clean_host));
                             }
                         }
                     }
