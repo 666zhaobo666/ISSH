@@ -1139,10 +1139,20 @@ export function RdpPane({
       ) {
         return;
       }
-      // Atomic clipboard sync on Ctrl+V (scancode 0x2f) just like PC desktop
+      // Sync Android clipboard text before Ctrl+V (scancode 0x2f) without breaking held Ctrl state
       if (pressed && (ctrl || meta) && scancode === 0x2f && (hostRef.current.rdp?.clipboard ?? true)) {
-        if (isTauriRuntime()) {
-          rdpSyncLocalClipboard(sessionIdRef.current, true);
+        const androidClip = (window as unknown as {
+          ISSHAndroidSystemUI?: { getClipboardText?: () => string };
+        }).ISSHAndroidSystemUI?.getClipboardText?.();
+        if (androidClip && androidClip !== lastSyncedClipRef.current) {
+          lastSyncedClipRef.current = androidClip;
+          rdpSetClipboardText(sessionIdRef.current, androidClip);
+          const sid = sessionIdRef.current;
+          window.setTimeout(() => {
+            if (sessionIdRef.current === sid) {
+              rdpSendKey(sid, scancode, extended, pressed);
+            }
+          }, 40);
           return;
         }
       }
@@ -1441,6 +1451,12 @@ export function RdpPane({
   const setHwMouseActive = (next: boolean, initPt?: { x: number; y: number }) => {
     if (hwMouseHoveringRef.current !== next) {
       hwMouseHoveringRef.current = next;
+      if (touchModeEnv) {
+        const bridge = (window as unknown as {
+          ISSHAndroidSystemUI?: { setHidePointerCursor?: (hidden: boolean) => void };
+        }).ISSHAndroidSystemUI;
+        bridge?.setHidePointerCursor?.(next && active && status === 'connected');
+      }
       if (next && initPt) {
         virtualCursorRef.current = initPt;
         setVirtualCursor(initPt);
@@ -1588,20 +1604,29 @@ export function RdpPane({
 
     // Sync local OS clipboard (files CF_HDROP + text) right before Ctrl+V so pasting into Windows is atomic
     if ((e.ctrlKey || e.metaKey) && (e.code === 'KeyV' || e.key.toLowerCase() === 'v') && (host.rdp?.clipboard ?? true)) {
-      if (isTauriRuntime()) {
+      if (touchModeEnv) {
+        const androidClip = (window as unknown as {
+          ISSHAndroidSystemUI?: { getClipboardText?: () => string };
+        }).ISSHAndroidSystemUI?.getClipboardText?.();
+        if (androidClip && androidClip !== lastSyncedClipRef.current) {
+          lastSyncedClipRef.current = androidClip;
+          rdpSetClipboardText(sessionIdRef.current, androidClip);
+        }
+      } else if (isTauriRuntime()) {
         e.preventDefault();
         e.stopPropagation();
         rdpSyncLocalClipboard(sessionIdRef.current, true);
         return;
+      } else {
+        void navigator.clipboard
+          ?.readText()
+          .then((txt) => {
+            if (txt && sessionIdRef.current) {
+              rdpSetClipboardText(sessionIdRef.current, txt);
+            }
+          })
+          .catch(() => {});
       }
-      void navigator.clipboard
-        ?.readText()
-        .then((txt) => {
-          if (txt && sessionIdRef.current) {
-            rdpSetClipboardText(sessionIdRef.current, txt);
-          }
-        })
-        .catch(() => {});
     }
 
     if ((e.nativeEvent.isComposing || e.keyCode === 229) && !e.ctrlKey && !e.altKey && !e.metaKey) {
@@ -2998,6 +3023,12 @@ export function RdpPane({
       {/* Canvas Viewport */}
       <div
         ref={viewportRef}
+        onPointerLeave={handlePointerLeave}
+        style={
+          touchModeEnv && active && status === 'connected' && hwMouseHovering
+            ? { cursor: 'none' }
+            : undefined
+        }
         onTouchStart={touchModeEnv ? handleTouchStart : undefined}
         onTouchMove={touchModeEnv ? handleTouchMove : undefined}
         onTouchEnd={touchModeEnv ? handleTouchEnd : undefined}
@@ -3057,7 +3088,6 @@ export function RdpPane({
                 width={desktopSize.width}
                 height={desktopSize.height}
                 onPointerEnter={handlePointerEnter}
-                onPointerLeave={handlePointerLeave}
                 onPointerMove={handlePointerMove}
                 onPointerDown={handlePointerDown}
                 onPointerUp={handlePointerUp}

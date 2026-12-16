@@ -318,6 +318,7 @@ jobs:
           import android.app.NotificationManager
           import android.app.PendingIntent
           import android.app.Service
+          import android.content.ClipboardManager
           import android.content.Intent
           import android.content.pm.ServiceInfo
           import android.os.Build
@@ -397,6 +398,7 @@ jobs:
           import android.app.Notification
           import android.app.NotificationChannel
           import android.app.NotificationManager
+          import android.content.ClipboardManager
           import android.content.Intent
           import android.content.pm.PackageManager
           import android.graphics.Color
@@ -410,6 +412,7 @@ jobs:
           import android.os.Environment
           import android.view.InputDevice
           import android.view.KeyEvent
+          import android.view.MotionEvent
           import android.view.PointerIcon
           import android.view.View
           import android.view.WindowManager
@@ -436,6 +439,7 @@ jobs:
             private var lastBackPressedAt: Long = 0L
             private var immersiveFullscreen: Boolean = false
             @Volatile private var rdpHardwareCapture: Boolean = false
+            @Volatile private var hidePointerCursor: Boolean = false
             private val capturedDownKeys = HashSet<Int>()
             private val activeEthNetworks = java.util.concurrent.ConcurrentHashMap<Long, Network>()
             private val activeWifiNetworks = java.util.concurrent.ConcurrentHashMap<Long, Network>()
@@ -613,6 +617,7 @@ jobs:
             }
 
             fun applyHidePointerCursor(hidden: Boolean) {
+              hidePointerCursor = hidden
               runOnUiThread {
                 if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.N) {
                   try {
@@ -622,11 +627,39 @@ jobs:
                       null
                     }
                     appWebView?.pointerIcon = icon
+                    window?.decorView?.pointerIcon = icon
                   } catch (_: Exception) {
                     // ignore
                   }
                 }
               }
+            }
+
+            private fun enforceHiddenPointerIfMouse(ev: MotionEvent) {
+              if (!hidePointerCursor || Build.VERSION.SDK_INT < Build.VERSION_CODES.N) return
+              if ((ev.source and InputDevice.SOURCE_MOUSE) != 0) {
+                try {
+                  val nullIcon = PointerIcon.getSystemIcon(this, PointerIcon.TYPE_NULL)
+                  appWebView?.pointerIcon = nullIcon
+                  window?.decorView?.pointerIcon = nullIcon
+                } catch (_: Exception) {
+                  // ignore
+                }
+              }
+            }
+
+            override fun dispatchGenericMotionEvent(ev: MotionEvent): Boolean {
+              enforceHiddenPointerIfMouse(ev)
+              val handled = super.dispatchGenericMotionEvent(ev)
+              enforceHiddenPointerIfMouse(ev)
+              return handled
+            }
+
+            override fun dispatchTouchEvent(ev: MotionEvent): Boolean {
+              enforceHiddenPointerIfMouse(ev)
+              val handled = super.dispatchTouchEvent(ev)
+              enforceHiddenPointerIfMouse(ev)
+              return handled
             }
 
             fun applyRdpHardwareCapture(enabled: Boolean) {
@@ -807,45 +840,72 @@ jobs:
               }
             }
 
-            override fun dispatchKeyEvent(event: KeyEvent): Boolean {
-              if (rdpHardwareCapture && event.deviceId > 0) {
-                val kc = event.keyCode
-                // Prevent Bluetooth/USB mouse secondary button (right-click) from triggering Android Back
-                if (kc == KeyEvent.KEYCODE_BACK && (event.source and InputDevice.SOURCE_MOUSE) != 0) {
-                  return true
-                }
-                // Never hijack system volume / power / brightness hardware keys
-                if (
-                  kc == KeyEvent.KEYCODE_VOLUME_UP ||
-                  kc == KeyEvent.KEYCODE_VOLUME_DOWN ||
-                  kc == KeyEvent.KEYCODE_VOLUME_MUTE ||
-                  kc == KeyEvent.KEYCODE_POWER ||
-                  kc == KeyEvent.KEYCODE_BRIGHTNESS_UP ||
-                  kc == KeyEvent.KEYCODE_BRIGHTNESS_DOWN
-                ) {
-                  return super.dispatchKeyEvent(event)
-                }
-                if (event.action == KeyEvent.ACTION_DOWN || event.action == KeyEvent.ACTION_UP) {
-                  val hasMod = event.isCtrlPressed || event.isAltPressed || event.isMetaPressed
-                  val wasCaptured = event.action == KeyEvent.ACTION_UP && capturedDownKeys.remove(kc)
-                  val shouldCapture = wasCaptured || isRdpAlwaysInterceptKey(kc) || hasMod
-                  if (shouldCapture) {
-                    val mapped = androidKeyCodeToRdpScancode(kc)
-                    if (mapped != null) {
-                      val pressed = event.action == KeyEvent.ACTION_DOWN
-                      if (pressed) {
-                        capturedDownKeys.add(kc)
-                      }
-                      appWebView?.evaluateJavascript(
-                        "window.__isshOnAndroidRdpKey && window.__isshOnAndroidRdpKey(${mapped.first}, ${mapped.second}, $pressed, ${event.isCtrlPressed}, ${event.isAltPressed}, ${event.isMetaPressed});",
-                        null
-                      )
-                      return true
+            private fun isAndroidSystemHardwareKey(kc: Int): Boolean {
+              return when (kc) {
+                KeyEvent.KEYCODE_VOLUME_UP,
+                KeyEvent.KEYCODE_VOLUME_DOWN,
+                KeyEvent.KEYCODE_VOLUME_MUTE,
+                KeyEvent.KEYCODE_MUTE,
+                KeyEvent.KEYCODE_POWER,
+                KeyEvent.KEYCODE_BRIGHTNESS_UP,
+                KeyEvent.KEYCODE_BRIGHTNESS_DOWN,
+                KeyEvent.KEYCODE_MEDIA_PLAY_PAUSE,
+                KeyEvent.KEYCODE_MEDIA_PLAY,
+                KeyEvent.KEYCODE_MEDIA_PAUSE,
+                KeyEvent.KEYCODE_MEDIA_NEXT,
+                KeyEvent.KEYCODE_MEDIA_PREVIOUS,
+                KeyEvent.KEYCODE_MEDIA_STOP,
+                KeyEvent.KEYCODE_MEDIA_FAST_FORWARD,
+                KeyEvent.KEYCODE_MEDIA_REWIND -> true
+                else -> false
+              }
+            }
+
+            private fun handleRdpHardwareKeyEvent(event: KeyEvent): Boolean {
+              if (!rdpHardwareCapture || event.deviceId <= 0) return false
+              val kc = event.keyCode
+              // Prevent Bluetooth/USB mouse secondary button (right-click) from triggering Android Back
+              if (kc == KeyEvent.KEYCODE_BACK && (event.source and InputDevice.SOURCE_MOUSE) != 0) {
+                return true
+              }
+              // Never hijack system volume / media / power / brightness hardware keys
+              if (isAndroidSystemHardwareKey(kc)) {
+                return false
+              }
+              if (event.action == KeyEvent.ACTION_DOWN || event.action == KeyEvent.ACTION_UP) {
+                val hasMod = event.isCtrlPressed || event.isAltPressed || event.isMetaPressed
+                val wasCaptured = event.action == KeyEvent.ACTION_UP && capturedDownKeys.remove(kc)
+                val shouldCapture = wasCaptured || isRdpAlwaysInterceptKey(kc) || hasMod
+                if (shouldCapture) {
+                  val mapped = androidKeyCodeToRdpScancode(kc)
+                  if (mapped != null) {
+                    val pressed = event.action == KeyEvent.ACTION_DOWN
+                    if (pressed) {
+                      capturedDownKeys.add(kc)
                     }
+                    appWebView?.evaluateJavascript(
+                      "window.__isshOnAndroidRdpKey && window.__isshOnAndroidRdpKey(${mapped.first}, ${mapped.second}, $pressed, ${event.isCtrlPressed}, ${event.isAltPressed}, ${event.isMetaPressed});",
+                      null
+                    )
+                    return true
                   }
                 }
               }
+              return false
+            }
+
+            override fun dispatchKeyEvent(event: KeyEvent): Boolean {
+              if (handleRdpHardwareKeyEvent(event)) {
+                return true
+              }
               return super.dispatchKeyEvent(event)
+            }
+
+            override fun dispatchKeyShortcutEvent(event: KeyEvent): Boolean {
+              if (handleRdpHardwareKeyEvent(event)) {
+                return true
+              }
+              return super.dispatchKeyShortcutEvent(event)
             }
 
             override fun onCreate(savedInstanceState: Bundle?) {
@@ -972,6 +1032,34 @@ jobs:
               @JavascriptInterface
               fun setRdpHardwareCapture(enabled: Boolean) {
                 activity.applyRdpHardwareCapture(enabled)
+              }
+
+              @JavascriptInterface
+              fun getClipboardText(): String {
+                var result = ""
+                val latch = java.util.concurrent.CountDownLatch(1)
+                activity.runOnUiThread {
+                  try {
+                    val cm = activity.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
+                    val clip = cm?.primaryClip
+                    if (clip != null && clip.itemCount > 0) {
+                      val text = clip.getItemAt(0)?.coerceToText(activity)?.toString()
+                      if (!text.isNullOrEmpty()) {
+                        result = text
+                      }
+                    }
+                  } catch (_: Exception) {
+                    // ignore
+                  } finally {
+                    latch.countDown()
+                  }
+                }
+                try {
+                  latch.await(250, java.util.concurrent.TimeUnit.MILLISECONDS)
+                } catch (_: Exception) {
+                  // ignore
+                }
+                return result
               }
 
               @JavascriptInterface
