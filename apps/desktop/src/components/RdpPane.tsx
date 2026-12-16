@@ -1476,7 +1476,7 @@ export function RdpPane({
     }
   };
 
-  const handlePointerLeave = (e: React.PointerEvent<HTMLCanvasElement>) => {
+  const handlePointerLeave = (e: React.PointerEvent<HTMLDivElement>) => {
     if (e.pointerType === 'touch') return;
     if (touchModeEnv && e.buttons === 0) {
       setHwMouseActive(false);
