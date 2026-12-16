@@ -33,7 +33,7 @@ import { parseHostPort, type ConnectionStatus, type HostConfig } from '@issh/cor
 import { isTauriRuntime } from '../transport/runtime';
 import { resolveBestEndpoint } from '../transport/endpointResolver';
 import {
-  codeToRdpScancode,
+  keyboardEventToRdpScancode,
   listenRdpClipboard,
   listenRdpCursor,
   listenRdpDownloadDone,
@@ -410,6 +410,8 @@ export function RdpPane({
   const [virtualCursor, setVirtualCursor] = useState<{ x: number; y: number }>({ x: 640, y: 360 });
   const virtualCursorRef = useRef<{ x: number; y: number }>({ x: 640, y: 360 });
   const virtualCursorElRef = useRef<HTMLDivElement>(null);
+  const [hwMouseHovering, setHwMouseHovering] = useState(false);
+  const hwMouseHoveringRef = useRef(false);
   const fittedSizeRef = useRef<{ w: number; h: number } | null>(null);
   const lastTouchMouseSentRef = useRef<number>(0);
   const lastTouchRdpeiSentRef = useRef<number>(0);
@@ -1062,17 +1064,111 @@ export function RdpPane({
   }, [active]);
 
   // Auto-focus RDP keyboard target on connect and whenever the window regains focus
+  // (containerRef is a <div tabIndex={0}>, so focusing it enables hardware keyboards on
+  // Android tablets/phones without popping up the on-screen soft keyboard!)
   useEffect(() => {
-    if (!active || status !== 'connected' || touchModeEnv) return;
+    if (!active || status !== 'connected') return;
     const focusCanvas = () => {
       const ae = document.activeElement as HTMLElement | null;
-      if (ae && (ae.tagName === 'INPUT' || ae.tagName === 'TEXTAREA')) return;
+      if (ae && (ae.tagName === 'INPUT' || ae.tagName === 'TEXTAREA' || ae.tagName === 'SELECT')) return;
       containerRef.current?.focus({ preventScroll: true });
     };
     focusCanvas();
     window.addEventListener('focus', focusCanvas);
     return () => window.removeEventListener('focus', focusCanvas);
-  }, [active, status, touchModeEnv]);
+  }, [active, status]);
+
+  // Android Native Hardware Mouse Cursor Hiding:
+  // When a Bluetooth/USB mouse hovers inside the RDP canvas on Android phone/tablet,
+  // hide Android's local system pointer (PointerIcon.TYPE_NULL) so ONLY the remote Windows
+  // cursor style is shown. Restore Android's pointer as soon as the mouse leaves or RDP deactivates.
+  useEffect(() => {
+    if (!touchModeEnv) return;
+    const bridge = (window as unknown as {
+      ISSHAndroidSystemUI?: {
+        setHidePointerCursor?: (hidden: boolean) => void;
+      };
+    }).ISSHAndroidSystemUI;
+    const shouldHide = active && status === 'connected' && hwMouseHovering;
+    bridge?.setHidePointerCursor?.(shouldHide);
+    return () => {
+      bridge?.setHidePointerCursor?.(false);
+    };
+  }, [touchModeEnv, active, status, hwMouseHovering]);
+
+  // Reset hardware mouse hover state when RDP tab is inactive or disconnected
+  useEffect(() => {
+    if (!active || status !== 'connected') {
+      hwMouseHoveringRef.current = false;
+      setHwMouseHovering(false);
+    }
+  }, [active, status]);
+
+  // Android Native Hardware Keyboard Shortcut Capture:
+  // Intercepts physical keyboard shortcuts (Alt+Tab, Win, Esc, F1-F12, Ctrl+...) in MainActivity.dispatchKeyEvent
+  // before Android OS / WebView consumes them locally, and forwards raw PS/2 Set 1 scancodes to Windows RDP.
+  useEffect(() => {
+    if (!touchModeEnv || !active || status !== 'connected') return;
+    const w = window as unknown as {
+      ISSHAndroidSystemUI?: {
+        setRdpHardwareCapture?: (enabled: boolean) => void;
+      };
+      __isshOnAndroidRdpKey?: (
+        scancode: number,
+        extended: boolean,
+        pressed: boolean,
+        ctrl: boolean,
+        alt: boolean,
+        meta: boolean
+      ) => void;
+    };
+    const onNativeKey = (
+      scancode: number,
+      extended: boolean,
+      pressed: boolean,
+      ctrl: boolean,
+      _alt: boolean,
+      meta: boolean
+    ) => {
+      if (viewOnlyRef.current || !sessionIdRef.current) return;
+      const ae = document.activeElement as HTMLElement | null;
+      if (
+        ae &&
+        ae !== imeInputRef.current &&
+        (ae.tagName === 'INPUT' || ae.tagName === 'TEXTAREA' || ae.tagName === 'SELECT')
+      ) {
+        return;
+      }
+      // Atomic clipboard sync on Ctrl+V (scancode 0x2f) just like PC desktop
+      if (pressed && (ctrl || meta) && scancode === 0x2f && (hostRef.current.rdp?.clipboard ?? true)) {
+        if (isTauriRuntime()) {
+          rdpSyncLocalClipboard(sessionIdRef.current, true);
+          return;
+        }
+      }
+      rdpSendKey(sessionIdRef.current, scancode, extended, pressed);
+    };
+    const syncCaptureForFocus = () => {
+      const ae = document.activeElement as HTMLElement | null;
+      const inLocalField =
+        !!ae &&
+        ae !== imeInputRef.current &&
+        (ae.tagName === 'INPUT' || ae.tagName === 'TEXTAREA' || ae.tagName === 'SELECT');
+      w.ISSHAndroidSystemUI?.setRdpHardwareCapture?.(!inLocalField);
+    };
+    w.__isshOnAndroidRdpKey = onNativeKey;
+    syncCaptureForFocus();
+    document.addEventListener('focusin', syncCaptureForFocus, true);
+    document.addEventListener('focusout', syncCaptureForFocus, true);
+    return () => {
+      document.removeEventListener('focusin', syncCaptureForFocus, true);
+      document.removeEventListener('focusout', syncCaptureForFocus, true);
+      w.ISSHAndroidSystemUI?.setRdpHardwareCapture?.(false);
+      if (w.__isshOnAndroidRdpKey === onNativeKey) {
+        delete w.__isshOnAndroidRdpKey;
+      }
+    };
+  }, [touchModeEnv, active, status]);
 
   // Auto-sync local clipboard (Windows CF_HDROP files + text) whenever the window regains focus
   const lastSyncedClipRef = useRef<string>('');
@@ -1342,9 +1438,43 @@ export function RdpPane({
     }
   };
 
-  const handleMouseMove = (e: React.MouseEvent<HTMLCanvasElement>) => {
-    if (touchModeEnv || viewOnlyRef.current || !sessionIdRef.current || status !== 'connected') return;
+  const setHwMouseActive = (next: boolean, initPt?: { x: number; y: number }) => {
+    if (hwMouseHoveringRef.current !== next) {
+      hwMouseHoveringRef.current = next;
+      if (next && initPt) {
+        virtualCursorRef.current = initPt;
+        setVirtualCursor(initPt);
+      }
+      setHwMouseHovering(next);
+    }
+  };
+
+  const handlePointerEnter = (e: React.PointerEvent<HTMLCanvasElement>) => {
+    if (e.pointerType === 'touch') return;
+    if (viewOnlyRef.current || !sessionIdRef.current || status !== 'connected') return;
+    if (touchModeEnv) {
+      const pt = clientToDesktop(e.clientX, e.clientY);
+      setHwMouseActive(true, pt);
+      syncVirtualCursorDom(pt.x, pt.y);
+      rdpSendMouse(sessionIdRef.current, 'move', pt.x, pt.y);
+    }
+  };
+
+  const handlePointerLeave = (e: React.PointerEvent<HTMLCanvasElement>) => {
+    if (e.pointerType === 'touch') return;
+    if (touchModeEnv && e.buttons === 0) {
+      setHwMouseActive(false);
+    }
+  };
+
+  const handlePointerMove = (e: React.PointerEvent<HTMLCanvasElement>) => {
+    if (e.pointerType === 'touch') return;
+    if (viewOnlyRef.current || !sessionIdRef.current || status !== 'connected') return;
     const pt = clientToDesktop(e.clientX, e.clientY);
+    if (touchModeEnv) {
+      setHwMouseActive(true, pt);
+      syncVirtualCursorDom(pt.x, pt.y);
+    }
     const now = performance.now();
     if (now - lastMouseMoveSentRef.current >= 8) {
       lastMouseMoveSentRef.current = now;
@@ -1370,28 +1500,49 @@ export function RdpPane({
     return 'left';
   };
 
-  const handleMouseDown = (e: React.MouseEvent<HTMLCanvasElement>) => {
-    if (touchModeEnv || viewOnlyRef.current || !sessionIdRef.current || status !== 'connected') return;
+  const handlePointerDown = (e: React.PointerEvent<HTMLCanvasElement>) => {
+    if (e.pointerType === 'touch') return;
+    if (viewOnlyRef.current || !sessionIdRef.current || status !== 'connected') return;
     e.preventDefault();
-    containerRef.current?.focus();
+    containerRef.current?.focus({ preventScroll: true });
+    try {
+      e.currentTarget.setPointerCapture(e.pointerId);
+    } catch {
+      // ignore if capture not supported
+    }
     if (mouseMoveRafRef.current !== null) {
       window.cancelAnimationFrame(mouseMoveRafRef.current);
       mouseMoveRafRef.current = null;
     }
     pendingMouseMoveRef.current = null;
     const { x, y } = clientToDesktop(e.clientX, e.clientY);
+    if (touchModeEnv) {
+      setHwMouseActive(true, { x, y });
+      syncVirtualCursorDom(x, y);
+    }
     rdpSendMouse(sessionIdRef.current, 'down', x, y, domButtonToRdp(e.button));
   };
 
-  const handleMouseUp = (e: React.MouseEvent<HTMLCanvasElement>) => {
-    if (touchModeEnv || viewOnlyRef.current || !sessionIdRef.current || status !== 'connected') return;
+  const handlePointerUp = (e: React.PointerEvent<HTMLCanvasElement>) => {
+    if (e.pointerType === 'touch') return;
+    if (viewOnlyRef.current || !sessionIdRef.current || status !== 'connected') return;
     e.preventDefault();
+    try {
+      if (e.currentTarget.hasPointerCapture(e.pointerId)) {
+        e.currentTarget.releasePointerCapture(e.pointerId);
+      }
+    } catch {
+      // ignore
+    }
     if (mouseMoveRafRef.current !== null) {
       window.cancelAnimationFrame(mouseMoveRafRef.current);
       mouseMoveRafRef.current = null;
     }
     pendingMouseMoveRef.current = null;
     const { x, y } = clientToDesktop(e.clientX, e.clientY);
+    if (touchModeEnv) {
+      syncVirtualCursorDom(x, y);
+    }
     rdpSendMouse(sessionIdRef.current, 'up', x, y, domButtonToRdp(e.button));
   };
 
@@ -1399,14 +1550,19 @@ export function RdpPane({
     if (viewOnlyRef.current || !sessionIdRef.current || status !== 'connected') return;
     e.preventDefault();
     const { x, y } = clientToDesktop(e.clientX, e.clientY);
+    if (touchModeEnv) {
+      setHwMouseActive(true);
+      syncVirtualCursorDom(x, y);
+    }
     const delta = e.deltaY < 0 ? 120 : -120;
     rdpSendMouse(sessionIdRef.current, 'wheel', x, y, undefined, delta);
   };
 
-  // PC Keyboard handlers (Scancode + Clipboard Ctrl+V sync)
+  // PC & Hardware Keyboard handlers (Scancode + Clipboard Ctrl+V sync)
   const handleKeyDown = (e: React.KeyboardEvent<HTMLDivElement>) => {
     if (!active || viewOnlyRef.current || !sessionIdRef.current || status !== 'connected') return;
-    if ((e.target as HTMLElement)?.tagName === 'INPUT') return;
+    const targetTag = (e.target as HTMLElement)?.tagName;
+    if (targetTag === 'INPUT' || targetTag === 'TEXTAREA' || targetTag === 'SELECT') return;
 
     // F11 toggles true OS fullscreen on standalone desktop RDP window
     if (standalone && !touchModeEnv && e.code === 'F11') {
@@ -1431,9 +1587,10 @@ export function RdpPane({
     }
 
     // Sync local OS clipboard (files CF_HDROP + text) right before Ctrl+V so pasting into Windows is atomic
-    if ((e.ctrlKey || e.metaKey) && e.code === 'KeyV' && (host.rdp?.clipboard ?? true)) {
+    if ((e.ctrlKey || e.metaKey) && (e.code === 'KeyV' || e.key.toLowerCase() === 'v') && (host.rdp?.clipboard ?? true)) {
       if (isTauriRuntime()) {
         e.preventDefault();
+        e.stopPropagation();
         rdpSyncLocalClipboard(sessionIdRef.current, true);
         return;
       }
@@ -1447,19 +1604,29 @@ export function RdpPane({
         .catch(() => {});
     }
 
-    const mapped = codeToRdpScancode(e.code);
+    if ((e.nativeEvent.isComposing || e.keyCode === 229) && !e.ctrlKey && !e.altKey && !e.metaKey) {
+      return;
+    }
+
+    const mapped = keyboardEventToRdpScancode(e.code, e.key, e.location);
     if (mapped) {
       e.preventDefault();
+      e.stopPropagation();
       rdpSendKey(sessionIdRef.current, mapped.scancode, mapped.extended, true);
     }
   };
 
   const handleKeyUp = (e: React.KeyboardEvent<HTMLDivElement>) => {
     if (!active || !sessionIdRef.current || status !== 'connected') return;
-    if ((e.target as HTMLElement)?.tagName === 'INPUT') return;
-    const mapped = codeToRdpScancode(e.code);
+    const targetTag = (e.target as HTMLElement)?.tagName;
+    if (targetTag === 'INPUT' || targetTag === 'TEXTAREA' || targetTag === 'SELECT') return;
+    if ((e.nativeEvent.isComposing || e.keyCode === 229) && !e.ctrlKey && !e.altKey && !e.metaKey) {
+      return;
+    }
+    const mapped = keyboardEventToRdpScancode(e.code, e.key, e.location);
     if (mapped) {
       e.preventDefault();
+      e.stopPropagation();
       rdpSendKey(sessionIdRef.current, mapped.scancode, mapped.extended, false);
     }
   };
@@ -1569,6 +1736,9 @@ export function RdpPane({
   };
 
   const handleTouchStart = (e: React.TouchEvent<HTMLDivElement>) => {
+    if (hwMouseHoveringRef.current) {
+      setHwMouseActive(false);
+    }
     if (!sessionIdRef.current || status !== 'connected') return;
     const sid = sessionIdRef.current;
 
@@ -2140,7 +2310,7 @@ export function RdpPane({
       onPointerDown={(e) => {
         audioPlayerRef.current?.resume();
         const tag = (e.target as HTMLElement)?.tagName;
-        if (!touchModeEnv && tag !== 'INPUT' && tag !== 'TEXTAREA' && tag !== 'SELECT') {
+        if ((!touchModeEnv || e.pointerType !== 'touch') && tag !== 'INPUT' && tag !== 'TEXTAREA' && tag !== 'SELECT') {
           containerRef.current?.focus({ preventScroll: true });
         }
       }}
@@ -2886,30 +3056,37 @@ export function RdpPane({
                 ref={canvasRef}
                 width={desktopSize.width}
                 height={desktopSize.height}
-                onMouseMove={handleMouseMove}
-                onMouseDown={handleMouseDown}
-                onMouseUp={handleMouseUp}
+                onPointerEnter={handlePointerEnter}
+                onPointerLeave={handlePointerLeave}
+                onPointerMove={handlePointerMove}
+                onPointerDown={handlePointerDown}
+                onPointerUp={handlePointerUp}
+                onPointerCancel={handlePointerUp}
                 onWheel={handleWheel}
                 onContextMenu={(e) => e.preventDefault()}
                 className="block bg-black shadow-2xl"
                 style={
                   fitted
-                    ? { width: `${fitted.w}px`, height: `${fitted.h}px`, cursor: remoteCursorCss }
+                    ? {
+                        width: `${fitted.w}px`,
+                        height: `${fitted.h}px`,
+                        cursor: touchModeEnv && hwMouseHovering ? 'none' : remoteCursorCss,
+                      }
                     : fitMode === 'fit'
                       ? {
                           maxWidth: '100%',
                           maxHeight: '100%',
                           width: 'auto',
                           height: 'auto',
-                          cursor: remoteCursorCss,
+                          cursor: touchModeEnv && hwMouseHovering ? 'none' : remoteCursorCss,
                         }
-                      : { cursor: remoteCursorCss }
+                      : { cursor: touchModeEnv && hwMouseHovering ? 'none' : remoteCursorCss }
                 }
               />
 
-              {/* Mobile Virtual Precision Cursor (mirrors remote Windows cursor shape & hotspot!) */}
+              {/* Mobile Virtual / Hardware-Passthrough Remote Cursor (mirrors exact remote Windows cursor shape & hotspot!) */}
               {touchModeEnv &&
-                touchControlMode === 'trackpad' &&
+                (touchControlMode === 'trackpad' || hwMouseHovering) &&
                 status === 'connected' &&
                 remoteCursorImg.kind !== 'hidden' && (() => {
                   const ratio = fitted ? fitted.w / Math.max(1, desktopSize.width) : 0.7;

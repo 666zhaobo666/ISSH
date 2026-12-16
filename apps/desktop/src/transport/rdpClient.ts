@@ -596,7 +596,79 @@ const SCANCODE_MAP: Record<string, [number, boolean]> = {
   Delete: [0x53, true],
   MetaLeft: [0x5b, true],
   MetaRight: [0x5c, true],
+  OSLeft: [0x5b, true],
+  OSRight: [0x5c, true],
   ContextMenu: [0x5d, true],
+};
+
+const KEY_FALLBACK_MAP: Record<string, [number, boolean]> = {
+  Escape: [0x01, false],
+  Backspace: [0x0e, false],
+  Tab: [0x0f, false],
+  Enter: [0x1c, false],
+  ' ': [0x39, false],
+  CapsLock: [0x3a, false],
+  NumLock: [0x45, false],
+  ScrollLock: [0x46, false],
+  F1: [0x3b, false],
+  F2: [0x3c, false],
+  F3: [0x3d, false],
+  F4: [0x3e, false],
+  F5: [0x3f, false],
+  F6: [0x40, false],
+  F7: [0x41, false],
+  F8: [0x42, false],
+  F9: [0x43, false],
+  F10: [0x44, false],
+  F11: [0x57, false],
+  F12: [0x58, false],
+  PrintScreen: [0x37, true],
+  Home: [0x47, true],
+  ArrowUp: [0x48, true],
+  PageUp: [0x49, true],
+  ArrowLeft: [0x4b, true],
+  ArrowRight: [0x4d, true],
+  End: [0x4f, true],
+  ArrowDown: [0x50, true],
+  PageDown: [0x51, true],
+  Insert: [0x52, true],
+  Delete: [0x53, true],
+  ContextMenu: [0x5d, true],
+  '-': [0x0c, false],
+  _: [0x0c, false],
+  '=': [0x0d, false],
+  '+': [0x0d, false],
+  '[': [0x1a, false],
+  '{': [0x1a, false],
+  ']': [0x1b, false],
+  '}': [0x1b, false],
+  ';': [0x27, false],
+  ':': [0x27, false],
+  "'": [0x28, false],
+  '"': [0x28, false],
+  '`': [0x29, false],
+  '~': [0x29, false],
+  '\\': [0x2b, false],
+  '|': [0x2b, false],
+  ',': [0x33, false],
+  '<': [0x33, false],
+  '.': [0x34, false],
+  '>': [0x34, false],
+  '/': [0x35, false],
+  '?': [0x35, false],
+};
+
+const DIGIT_SHIFT_MAP: Record<string, string> = {
+  '!': '1',
+  '@': '2',
+  '#': '3',
+  $: '4',
+  '%': '5',
+  '^': '6',
+  '&': '7',
+  '*': '8',
+  '(': '9',
+  ')': '0',
 };
 
 export function codeToRdpScancode(
@@ -605,4 +677,52 @@ export function codeToRdpScancode(
   const entry = SCANCODE_MAP[code];
   if (!entry) return null;
   return { scancode: entry[0], extended: entry[1] };
+}
+
+/**
+ * Resolves a DOM KeyboardEvent to an RDP PS/2 Set 1 scancode, with fallbacks
+ * for Android WebView hardware keyboards where `event.code` may be empty or `Unidentified`.
+ */
+export function keyboardEventToRdpScancode(
+  code: string,
+  key?: string,
+  location?: number
+): { scancode: number; extended: boolean } | null {
+  const byCode = codeToRdpScancode(code);
+  if (byCode) return byCode;
+  if (!key) return null;
+
+  if (key === 'Control') {
+    return location === 2 ? { scancode: 0x1d, extended: true } : { scancode: 0x1d, extended: false };
+  }
+  if (key === 'Shift') {
+    return location === 2 ? { scancode: 0x36, extended: false } : { scancode: 0x2a, extended: false };
+  }
+  if (key === 'Alt' || key === 'AltGraph') {
+    return location === 2 || key === 'AltGraph'
+      ? { scancode: 0x38, extended: true }
+      : { scancode: 0x38, extended: false };
+  }
+  if (key === 'Meta' || key === 'OS') {
+    return location === 2 ? { scancode: 0x5c, extended: true } : { scancode: 0x5b, extended: true };
+  }
+  if (key === 'Enter' && location === 3) {
+    return { scancode: 0x1c, extended: true };
+  }
+
+  const direct = KEY_FALLBACK_MAP[key];
+  if (direct) return { scancode: direct[0], extended: direct[1] };
+
+  if (key.length === 1) {
+    const upper = key.toUpperCase();
+    if (upper >= 'A' && upper <= 'Z') {
+      return codeToRdpScancode(`Key${upper}`);
+    }
+    const digit = DIGIT_SHIFT_MAP[key] ?? key;
+    if (digit >= '0' && digit <= '9') {
+      return codeToRdpScancode(`Digit${digit}`);
+    }
+  }
+
+  return null;
 }

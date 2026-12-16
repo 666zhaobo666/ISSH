@@ -408,6 +408,9 @@ jobs:
           import android.os.Build
           import android.os.Bundle
           import android.os.Environment
+          import android.view.InputDevice
+          import android.view.KeyEvent
+          import android.view.PointerIcon
           import android.view.View
           import android.view.WindowManager
           import android.webkit.JavascriptInterface
@@ -432,6 +435,8 @@ jobs:
             private var appWebView: WebView? = null
             private var lastBackPressedAt: Long = 0L
             private var immersiveFullscreen: Boolean = false
+            @Volatile private var rdpHardwareCapture: Boolean = false
+            private val capturedDownKeys = HashSet<Int>()
             private val activeEthNetworks = java.util.concurrent.ConcurrentHashMap<Long, Network>()
             private val activeWifiNetworks = java.util.concurrent.ConcurrentHashMap<Long, Network>()
             private var wifiNetworkCallback: ConnectivityManager.NetworkCallback? = null
@@ -607,6 +612,242 @@ jobs:
               }
             }
 
+            fun applyHidePointerCursor(hidden: Boolean) {
+              runOnUiThread {
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.N) {
+                  try {
+                    val icon = if (hidden) {
+                      PointerIcon.getSystemIcon(this, PointerIcon.TYPE_NULL)
+                    } else {
+                      null
+                    }
+                    appWebView?.pointerIcon = icon
+                  } catch (_: Exception) {
+                    // ignore
+                  }
+                }
+              }
+            }
+
+            fun applyRdpHardwareCapture(enabled: Boolean) {
+              runOnUiThread {
+                if (!enabled) {
+                  releaseCapturedRdpKeys()
+                }
+                rdpHardwareCapture = enabled
+              }
+            }
+
+            private fun releaseCapturedRdpKeys() {
+              if (capturedDownKeys.isEmpty()) return
+              val toRelease = capturedDownKeys.toList()
+              capturedDownKeys.clear()
+              val wv = appWebView ?: return
+              for (kc in toRelease) {
+                val mapped = androidKeyCodeToRdpScancode(kc) ?: continue
+                wv.evaluateJavascript(
+                  "window.__isshOnAndroidRdpKey && window.__isshOnAndroidRdpKey(${mapped.first}, ${mapped.second}, false, false, false, false);",
+                  null
+                )
+              }
+            }
+
+            private fun isRdpAlwaysInterceptKey(keyCode: Int): Boolean {
+              return when (keyCode) {
+                KeyEvent.KEYCODE_CTRL_LEFT,
+                KeyEvent.KEYCODE_CTRL_RIGHT,
+                KeyEvent.KEYCODE_ALT_LEFT,
+                KeyEvent.KEYCODE_ALT_RIGHT,
+                KeyEvent.KEYCODE_META_LEFT,
+                KeyEvent.KEYCODE_META_RIGHT,
+                KeyEvent.KEYCODE_ESCAPE,
+                KeyEvent.KEYCODE_TAB,
+                KeyEvent.KEYCODE_CAPS_LOCK,
+                KeyEvent.KEYCODE_NUM_LOCK,
+                KeyEvent.KEYCODE_SCROLL_LOCK,
+                KeyEvent.KEYCODE_SYSRQ,
+                KeyEvent.KEYCODE_INSERT,
+                KeyEvent.KEYCODE_FORWARD_DEL,
+                KeyEvent.KEYCODE_MOVE_HOME,
+                KeyEvent.KEYCODE_MOVE_END,
+                KeyEvent.KEYCODE_PAGE_UP,
+                KeyEvent.KEYCODE_PAGE_DOWN,
+                KeyEvent.KEYCODE_MENU,
+                KeyEvent.KEYCODE_F1,
+                KeyEvent.KEYCODE_F2,
+                KeyEvent.KEYCODE_F3,
+                KeyEvent.KEYCODE_F4,
+                KeyEvent.KEYCODE_F5,
+                KeyEvent.KEYCODE_F6,
+                KeyEvent.KEYCODE_F7,
+                KeyEvent.KEYCODE_F8,
+                KeyEvent.KEYCODE_F9,
+                KeyEvent.KEYCODE_F10,
+                KeyEvent.KEYCODE_F11,
+                KeyEvent.KEYCODE_F12 -> true
+                else -> false
+              }
+            }
+
+            private fun androidKeyCodeToRdpScancode(keyCode: Int): Pair<Int, Boolean>? {
+              return when (keyCode) {
+                KeyEvent.KEYCODE_ESCAPE -> 0x01 to false
+                KeyEvent.KEYCODE_1 -> 0x02 to false
+                KeyEvent.KEYCODE_2 -> 0x03 to false
+                KeyEvent.KEYCODE_3 -> 0x04 to false
+                KeyEvent.KEYCODE_4 -> 0x05 to false
+                KeyEvent.KEYCODE_5 -> 0x06 to false
+                KeyEvent.KEYCODE_6 -> 0x07 to false
+                KeyEvent.KEYCODE_7 -> 0x08 to false
+                KeyEvent.KEYCODE_8 -> 0x09 to false
+                KeyEvent.KEYCODE_9 -> 0x0a to false
+                KeyEvent.KEYCODE_0 -> 0x0b to false
+                KeyEvent.KEYCODE_MINUS -> 0x0c to false
+                KeyEvent.KEYCODE_EQUALS -> 0x0d to false
+                KeyEvent.KEYCODE_DEL -> 0x0e to false
+                KeyEvent.KEYCODE_TAB -> 0x0f to false
+                KeyEvent.KEYCODE_Q -> 0x10 to false
+                KeyEvent.KEYCODE_W -> 0x11 to false
+                KeyEvent.KEYCODE_E -> 0x12 to false
+                KeyEvent.KEYCODE_R -> 0x13 to false
+                KeyEvent.KEYCODE_T -> 0x14 to false
+                KeyEvent.KEYCODE_Y -> 0x15 to false
+                KeyEvent.KEYCODE_U -> 0x16 to false
+                KeyEvent.KEYCODE_I -> 0x17 to false
+                KeyEvent.KEYCODE_O -> 0x18 to false
+                KeyEvent.KEYCODE_P -> 0x19 to false
+                KeyEvent.KEYCODE_LEFT_BRACKET -> 0x1a to false
+                KeyEvent.KEYCODE_RIGHT_BRACKET -> 0x1b to false
+                KeyEvent.KEYCODE_ENTER -> 0x1c to false
+                KeyEvent.KEYCODE_CTRL_LEFT -> 0x1d to false
+                KeyEvent.KEYCODE_A -> 0x1e to false
+                KeyEvent.KEYCODE_S -> 0x1f to false
+                KeyEvent.KEYCODE_D -> 0x20 to false
+                KeyEvent.KEYCODE_F -> 0x21 to false
+                KeyEvent.KEYCODE_G -> 0x22 to false
+                KeyEvent.KEYCODE_H -> 0x23 to false
+                KeyEvent.KEYCODE_J -> 0x24 to false
+                KeyEvent.KEYCODE_K -> 0x25 to false
+                KeyEvent.KEYCODE_L -> 0x26 to false
+                KeyEvent.KEYCODE_SEMICOLON -> 0x27 to false
+                KeyEvent.KEYCODE_APOSTROPHE -> 0x28 to false
+                KeyEvent.KEYCODE_GRAVE -> 0x29 to false
+                KeyEvent.KEYCODE_SHIFT_LEFT -> 0x2a to false
+                KeyEvent.KEYCODE_BACKSLASH -> 0x2b to false
+                KeyEvent.KEYCODE_Z -> 0x2c to false
+                KeyEvent.KEYCODE_X -> 0x2d to false
+                KeyEvent.KEYCODE_C -> 0x2e to false
+                KeyEvent.KEYCODE_V -> 0x2f to false
+                KeyEvent.KEYCODE_B -> 0x30 to false
+                KeyEvent.KEYCODE_N -> 0x31 to false
+                KeyEvent.KEYCODE_M -> 0x32 to false
+                KeyEvent.KEYCODE_COMMA -> 0x33 to false
+                KeyEvent.KEYCODE_PERIOD -> 0x34 to false
+                KeyEvent.KEYCODE_SLASH -> 0x35 to false
+                KeyEvent.KEYCODE_SHIFT_RIGHT -> 0x36 to false
+                KeyEvent.KEYCODE_NUMPAD_MULTIPLY -> 0x37 to false
+                KeyEvent.KEYCODE_ALT_LEFT -> 0x38 to false
+                KeyEvent.KEYCODE_SPACE -> 0x39 to false
+                KeyEvent.KEYCODE_CAPS_LOCK -> 0x3a to false
+                KeyEvent.KEYCODE_F1 -> 0x3b to false
+                KeyEvent.KEYCODE_F2 -> 0x3c to false
+                KeyEvent.KEYCODE_F3 -> 0x3d to false
+                KeyEvent.KEYCODE_F4 -> 0x3e to false
+                KeyEvent.KEYCODE_F5 -> 0x3f to false
+                KeyEvent.KEYCODE_F6 -> 0x40 to false
+                KeyEvent.KEYCODE_F7 -> 0x41 to false
+                KeyEvent.KEYCODE_F8 -> 0x42 to false
+                KeyEvent.KEYCODE_F9 -> 0x43 to false
+                KeyEvent.KEYCODE_F10 -> 0x44 to false
+                KeyEvent.KEYCODE_NUM_LOCK -> 0x45 to false
+                KeyEvent.KEYCODE_SCROLL_LOCK -> 0x46 to false
+                KeyEvent.KEYCODE_NUMPAD_7 -> 0x47 to false
+                KeyEvent.KEYCODE_NUMPAD_8 -> 0x48 to false
+                KeyEvent.KEYCODE_NUMPAD_9 -> 0x49 to false
+                KeyEvent.KEYCODE_NUMPAD_SUBTRACT -> 0x4a to false
+                KeyEvent.KEYCODE_NUMPAD_4 -> 0x4b to false
+                KeyEvent.KEYCODE_NUMPAD_5 -> 0x4c to false
+                KeyEvent.KEYCODE_NUMPAD_6 -> 0x4d to false
+                KeyEvent.KEYCODE_NUMPAD_ADD -> 0x4e to false
+                KeyEvent.KEYCODE_NUMPAD_1 -> 0x4f to false
+                KeyEvent.KEYCODE_NUMPAD_2 -> 0x50 to false
+                KeyEvent.KEYCODE_NUMPAD_3 -> 0x51 to false
+                KeyEvent.KEYCODE_NUMPAD_0 -> 0x52 to false
+                KeyEvent.KEYCODE_NUMPAD_DOT -> 0x53 to false
+                KeyEvent.KEYCODE_F11 -> 0x57 to false
+                KeyEvent.KEYCODE_F12 -> 0x58 to false
+                // Extended PS/2 Set 1 keys (E0 prefix)
+                KeyEvent.KEYCODE_NUMPAD_ENTER -> 0x1c to true
+                KeyEvent.KEYCODE_CTRL_RIGHT -> 0x1d to true
+                KeyEvent.KEYCODE_NUMPAD_DIVIDE -> 0x35 to true
+                KeyEvent.KEYCODE_SYSRQ -> 0x37 to true
+                KeyEvent.KEYCODE_ALT_RIGHT -> 0x38 to true
+                KeyEvent.KEYCODE_MOVE_HOME -> 0x47 to true
+                KeyEvent.KEYCODE_DPAD_UP -> 0x48 to true
+                KeyEvent.KEYCODE_PAGE_UP -> 0x49 to true
+                KeyEvent.KEYCODE_DPAD_LEFT -> 0x4b to true
+                KeyEvent.KEYCODE_DPAD_RIGHT -> 0x4d to true
+                KeyEvent.KEYCODE_MOVE_END -> 0x4f to true
+                KeyEvent.KEYCODE_DPAD_DOWN -> 0x50 to true
+                KeyEvent.KEYCODE_PAGE_DOWN -> 0x51 to true
+                KeyEvent.KEYCODE_INSERT -> 0x52 to true
+                KeyEvent.KEYCODE_FORWARD_DEL -> 0x53 to true
+                KeyEvent.KEYCODE_META_LEFT -> 0x5b to true
+                KeyEvent.KEYCODE_META_RIGHT -> 0x5c to true
+                KeyEvent.KEYCODE_MENU -> 0x5d to true
+                else -> null
+              }
+            }
+
+            override fun onWindowFocusChanged(hasFocus: Boolean) {
+              super.onWindowFocusChanged(hasFocus)
+              if (!hasFocus && rdpHardwareCapture) {
+                releaseCapturedRdpKeys()
+                applyHidePointerCursor(false)
+              }
+            }
+
+            override fun dispatchKeyEvent(event: KeyEvent): Boolean {
+              if (rdpHardwareCapture && event.deviceId > 0) {
+                val kc = event.keyCode
+                // Prevent Bluetooth/USB mouse secondary button (right-click) from triggering Android Back
+                if (kc == KeyEvent.KEYCODE_BACK && (event.source and InputDevice.SOURCE_MOUSE) != 0) {
+                  return true
+                }
+                // Never hijack system volume / power / brightness hardware keys
+                if (
+                  kc == KeyEvent.KEYCODE_VOLUME_UP ||
+                  kc == KeyEvent.KEYCODE_VOLUME_DOWN ||
+                  kc == KeyEvent.KEYCODE_VOLUME_MUTE ||
+                  kc == KeyEvent.KEYCODE_POWER ||
+                  kc == KeyEvent.KEYCODE_BRIGHTNESS_UP ||
+                  kc == KeyEvent.KEYCODE_BRIGHTNESS_DOWN
+                ) {
+                  return super.dispatchKeyEvent(event)
+                }
+                if (event.action == KeyEvent.ACTION_DOWN || event.action == KeyEvent.ACTION_UP) {
+                  val hasMod = event.isCtrlPressed || event.isAltPressed || event.isMetaPressed
+                  val wasCaptured = event.action == KeyEvent.ACTION_UP && capturedDownKeys.remove(kc)
+                  val shouldCapture = wasCaptured || isRdpAlwaysInterceptKey(kc) || hasMod
+                  if (shouldCapture) {
+                    val mapped = androidKeyCodeToRdpScancode(kc)
+                    if (mapped != null) {
+                      val pressed = event.action == KeyEvent.ACTION_DOWN
+                      if (pressed) {
+                        capturedDownKeys.add(kc)
+                      }
+                      appWebView?.evaluateJavascript(
+                        "window.__isshOnAndroidRdpKey && window.__isshOnAndroidRdpKey(${mapped.first}, ${mapped.second}, $pressed, ${event.isCtrlPressed}, ${event.isAltPressed}, ${event.isMetaPressed});",
+                        null
+                      )
+                      return true
+                    }
+                  }
+                }
+              }
+              return super.dispatchKeyEvent(event)
+            }
+
             override fun onCreate(savedInstanceState: Bundle?) {
               super.onCreate(savedInstanceState)
               WindowCompat.setDecorFitsSystemWindows(window, true)
@@ -721,6 +962,16 @@ jobs:
               @JavascriptInterface
               fun setFullscreen(enabled: Boolean) {
                 activity.applyImmersiveFullscreen(enabled)
+              }
+
+              @JavascriptInterface
+              fun setHidePointerCursor(hidden: Boolean) {
+                activity.applyHidePointerCursor(hidden)
+              }
+
+              @JavascriptInterface
+              fun setRdpHardwareCapture(enabled: Boolean) {
+                activity.applyRdpHardwareCapture(enabled)
               }
 
               @JavascriptInterface
