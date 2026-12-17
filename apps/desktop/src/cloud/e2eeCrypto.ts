@@ -126,6 +126,29 @@ function deriveAccountSalt(userId: string): Uint8Array {
   return sha256(textEncoder.encode(`issh-e2ee-v1:account-salt:${userId}`)).subarray(0, 16);
 }
 
+/**
+ * Derives a domain-separated client authentication verifier ("v1:<64 hex>") from (email, password)
+ * using Argon2id, so the raw login password is never transmitted over the network.
+ * Length is 67 bytes (safely under bcrypt's 72-byte limit) and cryptographically independent
+ * from the E2EE KEK (which uses a separate domain & per-userId salt).
+ */
+export async function deriveAuthVerifier(
+  email: string,
+  password: string
+): Promise<string> {
+  const normalizedEmail = email.trim().toLowerCase();
+  const salt = sha256(
+    textEncoder.encode(`issh-auth-v1:salt:${normalizedEmail}`)
+  ).subarray(0, 16);
+  const digest = await argon2idAsync(textEncoder.encode(password), salt, {
+    t: DEFAULT_KDF_PARAMS.t,
+    m: DEFAULT_KDF_PARAMS.m,
+    p: DEFAULT_KDF_PARAMS.p,
+    dkLen: 32,
+  });
+  return `v1:${bytesToHex(digest)}`;
+}
+
 async function deriveKek(
   password: string,
   salt: Uint8Array,

@@ -4,11 +4,11 @@ use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 pub const METRICS_PROBE_CMD: &str = r#"
 echo "===HOST==="; hostname 2>/dev/null; ( . /etc/os-release 2>/dev/null; echo "${PRETTY_NAME:-${NAME:-Linux}}" ); tz=$(readlink /etc/localtime 2>/dev/null | sed 's|.*/zoneinfo/||'); echo "${tz:-UTC}"; cat /proc/uptime 2>/dev/null || echo "0 0"
-echo "===CPU==="; head -n 1 /proc/stat 2>/dev/null; nproc 2>/dev/null || echo 1; cat /proc/loadavg 2>/dev/null || echo "0 0 0"
+echo "===CPU==="; head -n 1 /proc/stat 2>/dev/null; nproc 2>/dev/null || grep -c ^processor /proc/cpuinfo 2>/dev/null || echo 1; cat /proc/loadavg 2>/dev/null || echo "0 0 0"
 echo "===MEM==="; grep -E '^(MemTotal|MemFree|MemAvailable|Buffers|Cached|SwapTotal|SwapFree):' /proc/meminfo 2>/dev/null
 echo "===NET==="; cat /proc/net/dev 2>/dev/null
-echo "===DISK==="; df -P -B1 2>/dev/null | tail -n +2
-echo "===PROC==="; ps -eo pid,user,%cpu,rss,comm --sort=-%cpu 2>/dev/null | head -n 11
+echo "===DISK==="; df -P -k 2>/dev/null | tail -n +2
+echo "===PROC==="; p_out=$(ps -eo pid=,user=,%cpu=,rss=,comm= --sort=-%cpu 2>/dev/null) && [ -n "$p_out" ] && printf '%s\n' "$p_out" | head -n 12 || awk 'BEGIN{while((getline<"/etc/passwd")>0){split($0,a,":");u[a[3]]=a[1]}} FNR==1{if(pid){st="";tk=0;if((getline st<("/proc/"pid"/stat"))>0){close("/proc/"pid"/stat");sub(/^.*\) /,"",st);split(st,sf," ");tk=sf[12]+sf[13]};print pid,usr,"T:"tk,rss+0,cmd};pid="";usr="root";rss=0;cmd=""} /^Pid:/{pid=$2} /^Uid:/{usr=($2 in u)?u[$2]:$2} /^VmRSS:/{rss=$2} /^Name:/{cmd=$2} END{if(pid){st="";tk=0;if((getline st<("/proc/"pid"/stat"))>0){close("/proc/"pid"/stat");sub(/^.*\) /,"",st);split(st,sf," ");tk=sf[12]+sf[13]};print pid,usr,"T:"tk,rss+0,cmd}}' /proc/[0-9]*/status 2>/dev/null | sort -k4,4nr | head -n 48
 "#;
 
 #[derive(Debug, Clone, Serialize)]
@@ -77,6 +77,7 @@ pub struct SystemMetrics {
 pub struct MetricsTracker {
     prev_cpu: Option<(u64, u64)>,
     prev_net: HashMap<String, (u64, u64, Instant)>,
+    prev_proc_ticks: HashMap<u32, u64>,
 }
 
 impl MetricsTracker {
@@ -108,6 +109,7 @@ impl MetricsTracker {
         // CPU
         let cpu_lines = sections.get("CPU").map(|v| v.as_slice()).unwrap_or(&[]);
         let mut usage_percent = 0.0;
+        let mut delta_total_cpu_ticks: u64 = 0;
         if let Some(stat_line) = cpu_lines.first().filter(|l| l.starts_with("cpu ")) {
             let nums: Vec<u64> = stat_line
                 .split_whitespace()
@@ -120,6 +122,7 @@ impl MetricsTracker {
                 if let Some((prev_total, prev_idle)) = self.prev_cpu {
                     let dt = total.saturating_sub(prev_total);
                     let di = idle.saturating_sub(prev_idle);
+                    delta_total_cpu_ticks = dt;
                     if dt > 0 {
                         usage_percent = ((dt.saturating_sub(di)) as f64 / dt as f64) * 100.0;
                     }
@@ -213,9 +216,9 @@ impl MetricsTracker {
                 if fs == "tmpfs" || fs == "devtmpfs" || fs == "overlay" {
                     continue;
                 }
-                let total = cols[1].parse::<u64>().unwrap_or(0);
-                let used = cols[2].parse::<u64>().unwrap_or(0);
-                let avail = cols[3].parse::<u64>().unwrap_or(0);
+                let total = cols[1].parse::<u64>().unwrap_or(0).saturating_mul(1024);
+                let used = cols[2].parse::<u64>().unwrap_or(0).saturating_mul(1024);
+                let avail = cols[3].parse::<u64>().unwrap_or(0).saturating_mul(1024);
                 let pct = cols[4].trim_end_matches('%').parse::<f64>().unwrap_or(0.0);
                 let mount = cols[5..].join(" ");
                 disks.push(DiskMetrics {
@@ -229,18 +232,41 @@ impl MetricsTracker {
             }
         }
 
-        // PROC
+        // PROC (GNU ps %cpu or universal /proc ticks delta for Alpine/BusyBox)
         let proc_lines = sections.get("PROC").map(|v| v.as_slice()).unwrap_or(&[]);
         let mut top_processes = Vec::new();
-        for l in proc_lines.iter().skip(1) {
+        let mut next_proc_ticks: HashMap<u32, u64> = HashMap::new();
+        let mut used_tick_mode = false;
+        for l in proc_lines.iter() {
             let cols: Vec<&str> = l.split_whitespace().collect();
             if cols.len() >= 5 {
-                let pid = cols[0].parse::<u32>().unwrap_or(0);
+                let pid = match cols[0].parse::<u32>() {
+                    Ok(p) if p > 0 => p,
+                    _ => continue,
+                };
                 let user = cols[1].to_string();
-                let cpu_percent = cols[2].parse::<f64>().unwrap_or(0.0);
+                let cpu_percent = if let Some(tick_str) = cols[2].strip_prefix("T:") {
+                    used_tick_mode = true;
+                    let ticks = tick_str.parse::<u64>().unwrap_or(0);
+                    next_proc_ticks.insert(pid, ticks);
+                    if let Some(prev_ticks) = self.prev_proc_ticks.get(&pid) {
+                        if delta_total_cpu_ticks > 0 && ticks >= *prev_ticks {
+                            let pct = ((ticks - *prev_ticks) as f64 / delta_total_cpu_ticks as f64)
+                                * 100.0
+                                * (cores.max(1) as f64);
+                            (pct * 10.0).round() / 10.0
+                        } else {
+                            0.0
+                        }
+                    } else {
+                        0.0
+                    }
+                } else {
+                    cols[2].parse::<f64>().unwrap_or(0.0)
+                };
                 let rss_kb = cols[3].parse::<u64>().unwrap_or(0);
                 let command = cols[4..].join(" ");
-                if command == "ps" {
+                if command == "ps" || command == "awk" {
                     continue;
                 }
                 top_processes.push(ProcessMetrics {
@@ -252,6 +278,16 @@ impl MetricsTracker {
                 });
             }
         }
+        if used_tick_mode {
+            self.prev_proc_ticks = next_proc_ticks;
+            top_processes.sort_by(|a, b| {
+                b.cpu_percent
+                    .partial_cmp(&a.cpu_percent)
+                    .unwrap_or(std::cmp::Ordering::Equal)
+                    .then_with(|| b.mem_bytes.cmp(&a.mem_bytes))
+            });
+        }
+        top_processes.truncate(10);
 
         let timestamp = SystemTime::now()
             .duration_since(UNIX_EPOCH)

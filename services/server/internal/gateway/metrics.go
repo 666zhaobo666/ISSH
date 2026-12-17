@@ -1,22 +1,28 @@
 package gateway
 
 import (
+	"math"
+	"sort"
 	"strconv"
 	"strings"
 	"time"
 )
 
-const metricsProbeCmd = `echo "===HOST==="; hostname; echo "===OS==="; grep -m1 '^PRETTY_NAME=' /etc/os-release 2>/dev/null | cut -d= -f2- | tr -d '"' || uname -sr; echo "===UPTIME==="; cat /proc/uptime; echo "===CPU==="; head -n 1 /proc/stat; nproc; cat /proc/loadavg; echo "===MEM==="; cat /proc/meminfo; echo "===NET==="; cat /proc/net/dev; echo "===DISK==="; df -P -B1 2>/dev/null || df -P -k; echo "===PROC==="; ps -eo pid,user:20,%cpu,rss,args --sort=-%cpu 2>/dev/null | head -n 15`
+const metricsProbeCmd = `echo "===HOST==="; hostname 2>/dev/null; echo "===OS==="; sed -n 's/^PRETTY_NAME=//p' /etc/os-release 2>/dev/null | head -n 1 | tr -d '"' || uname -sr; echo "===TZ==="; tz=$(readlink /etc/localtime 2>/dev/null | sed 's|.*/zoneinfo/||'); echo "${tz:-UTC}"; echo "===UPTIME==="; cat /proc/uptime 2>/dev/null || echo "0 0"; echo "===CPU==="; head -n 1 /proc/stat 2>/dev/null; nproc 2>/dev/null || grep -c ^processor /proc/cpuinfo 2>/dev/null || echo 1; cat /proc/loadavg 2>/dev/null || echo "0 0 0"; echo "===MEM==="; cat /proc/meminfo 2>/dev/null; echo "===NET==="; cat /proc/net/dev 2>/dev/null; echo "===DISK==="; df -P -k 2>/dev/null; echo "===PROC==="; p_out=$(ps -eo pid=,user=,%cpu=,rss=,args= --sort=-%cpu 2>/dev/null) && [ -n "$p_out" ] && printf '%s\n' "$p_out" | head -n 15 || awk 'BEGIN{while((getline<"/etc/passwd")>0){split($0,a,":");u[a[3]]=a[1]}} FNR==1{if(pid){c="";if((getline c<("/proc/"pid"/cmdline"))>0){gsub(/\0/," ",c);close("/proc/"pid"/cmdline")};if(c=="")c=nm;st="";tk=0;if((getline st<("/proc/"pid"/stat"))>0){close("/proc/"pid"/stat");sub(/^.*\) /,"",st);split(st,sf," ");tk=sf[12]+sf[13]};print pid,usr,"T:"tk,rss+0,c};pid="";usr="root";rss=0;nm=""} /^Pid:/{pid=$2} /^Uid:/{usr=($2 in u)?u[$2]:$2} /^VmRSS:/{rss=$2} /^Name:/{nm=$2} END{if(pid){c="";if((getline c<("/proc/"pid"/cmdline"))>0){gsub(/\0/," ",c);close("/proc/"pid"/cmdline")};if(c=="")c=nm;st="";tk=0;if((getline st<("/proc/"pid"/stat"))>0){close("/proc/"pid"/stat");sub(/^.*\) /,"",st);split(st,sf," ");tk=sf[12]+sf[13]};print pid,usr,"T:"tk,rss+0,c}}' /proc/[0-9]*/status 2>/dev/null | sort -k4,4nr | head -n 48`
 
 type metricsTracker struct {
-	prevCPUTotal uint64
-	prevCPUIdle  uint64
-	prevNet      map[string][2]uint64
-	prevTime     time.Time
+	prevCPUTotal  uint64
+	prevCPUIdle   uint64
+	prevNet       map[string][2]uint64
+	prevProcTicks map[int]uint64
+	prevTime      time.Time
 }
 
 func newMetricsTracker() *metricsTracker {
-	return &metricsTracker{prevNet: map[string][2]uint64{}}
+	return &metricsTracker{
+		prevNet:       map[string][2]uint64{},
+		prevProcTicks: map[int]uint64{},
+	}
 }
 
 func (mt *metricsTracker) parse(raw string) map[string]any {
@@ -47,6 +53,10 @@ func (mt *metricsTracker) parse(raw string) map[string]any {
 	if l := sections["OS"]; len(l) > 0 {
 		osName = strings.TrimSpace(l[0])
 	}
+	timezone := "UTC"
+	if l := sections["TZ"]; len(l) > 0 && strings.TrimSpace(l[0]) != "" {
+		timezone = strings.TrimSpace(l[0])
+	}
 	var uptimeSec uint64
 	if l := sections["UPTIME"]; len(l) > 0 {
 		fields := strings.Fields(l[0])
@@ -59,6 +69,7 @@ func (mt *metricsTracker) parse(raw string) map[string]any {
 
 	// CPU
 	var usagePercent float64
+	var deltaTotalCPUTicks uint64
 	cores := 1
 	loadAvg := [3]float64{0, 0, 0}
 	if cpuLines := sections["CPU"]; len(cpuLines) > 0 {
@@ -75,6 +86,7 @@ func (mt *metricsTracker) parse(raw string) map[string]any {
 				}
 				if mt.prevCPUTotal > 0 && total > mt.prevCPUTotal {
 					dTotal := total - mt.prevCPUTotal
+					deltaTotalCPUTicks = dTotal
 					dIdle := uint64(0)
 					if idle > mt.prevCPUIdle {
 						dIdle = idle - mt.prevCPUIdle
@@ -179,9 +191,12 @@ func (mt *metricsTracker) parse(raw string) map[string]any {
 		if !strings.HasPrefix(fs, "/") {
 			continue
 		}
-		totalB, _ := strconv.ParseUint(f[1], 10, 64)
-		usedB, _ := strconv.ParseUint(f[2], 10, 64)
-		availB, _ := strconv.ParseUint(f[3], 10, 64)
+		totalKB, _ := strconv.ParseUint(f[1], 10, 64)
+		usedKB, _ := strconv.ParseUint(f[2], 10, 64)
+		availKB, _ := strconv.ParseUint(f[3], 10, 64)
+		totalB := totalKB * 1024
+		usedB := usedKB * 1024
+		availB := availKB * 1024
 		pctStr := strings.TrimSuffix(f[4], "%")
 		pct, _ := strconv.ParseFloat(pctStr, 64)
 		disks = append(disks, map[string]any{
@@ -194,39 +209,79 @@ func (mt *metricsTracker) parse(raw string) map[string]any {
 		})
 	}
 
-	// Top Processes (skip our own transient ps probe)
-	procs := []map[string]any{}
-	for i, line := range sections["PROC"] {
-		if i == 0 {
-			continue
-		}
+	// Top Processes (GNU ps %cpu or universal /proc ticks delta for Alpine/BusyBox)
+	type procRow struct {
+		pid      int
+		user     string
+		cpuP     float64
+		memBytes uint64
+		cmd      string
+	}
+	var rows []procRow
+	nextProcTicks := map[int]uint64{}
+	usedTickMode := false
+	for _, line := range sections["PROC"] {
 		f := strings.Fields(line)
 		if len(f) < 5 {
 			continue
 		}
-		cmd := strings.Join(f[4:], " ")
-		if strings.Contains(cmd, "ps -eo pid,user") {
+		pid, err := strconv.Atoi(f[0])
+		if err != nil || pid <= 0 {
 			continue
 		}
-		pid, _ := strconv.Atoi(f[0])
-		cpuP, _ := strconv.ParseFloat(f[2], 64)
-		rssKB, _ := strconv.ParseUint(f[3], 10, 64)
-		procs = append(procs, map[string]any{
-			"pid":        pid,
-			"user":       f[1],
-			"cpuPercent": cpuP,
-			"memBytes":   rssKB * 1024,
-			"command":    cmd,
-		})
-		if len(procs) >= 10 {
-			break
+		cmd := strings.Join(f[4:], " ")
+		if strings.Contains(cmd, "ps -eo pid=") || strings.Contains(cmd, "/proc/[0-9]*/status") || cmd == "ps" || cmd == "awk" {
+			continue
 		}
+		var cpuP float64
+		if strings.HasPrefix(f[2], "T:") {
+			usedTickMode = true
+			ticks, _ := strconv.ParseUint(f[2][2:], 10, 64)
+			nextProcTicks[pid] = ticks
+			if prevTicks, ok := mt.prevProcTicks[pid]; ok && deltaTotalCPUTicks > 0 && ticks >= prevTicks {
+				pct := float64(ticks-prevTicks) / float64(deltaTotalCPUTicks) * 100.0 * float64(cores)
+				cpuP = math.Round(pct*10) / 10
+			}
+		} else {
+			cpuP, _ = strconv.ParseFloat(f[2], 64)
+		}
+		rssKB, _ := strconv.ParseUint(f[3], 10, 64)
+		rows = append(rows, procRow{
+			pid:      pid,
+			user:     f[1],
+			cpuP:     cpuP,
+			memBytes: rssKB * 1024,
+			cmd:      cmd,
+		})
+	}
+	if usedTickMode {
+		mt.prevProcTicks = nextProcTicks
+		sort.Slice(rows, func(i, j int) bool {
+			if rows[i].cpuP != rows[j].cpuP {
+				return rows[i].cpuP > rows[j].cpuP
+			}
+			return rows[i].memBytes > rows[j].memBytes
+		})
+	}
+	if len(rows) > 10 {
+		rows = rows[:10]
+	}
+	procs := make([]map[string]any, 0, len(rows))
+	for _, r := range rows {
+		procs = append(procs, map[string]any{
+			"pid":        r.pid,
+			"user":       r.user,
+			"cpuPercent": r.cpuP,
+			"memBytes":   r.memBytes,
+			"command":    r.cmd,
+		})
 	}
 
 	return map[string]any{
 		"timestamp":     now.UnixMilli(),
 		"hostname":      hostname,
 		"osName":        osName,
+		"timezone":      timezone,
 		"uptimeSeconds": uptimeSec,
 		"cpu": map[string]any{
 			"usagePercent": usagePercent,

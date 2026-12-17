@@ -1,4 +1,6 @@
 import { useEffect, useRef, useState } from 'react';
+import { argon2idAsync } from '@noble/hashes/argon2.js';
+import { sha256 } from '@noble/hashes/sha2.js';
 import {
   Activity,
   Ban,
@@ -45,6 +47,22 @@ function formatTime(ms: number): string {
   const d = new Date(ms);
   const p = (n: number) => String(n).padStart(2, '0');
   return `${d.getFullYear()}-${p(d.getMonth() + 1)}-${p(d.getDate())} ${p(d.getHours())}:${p(d.getMinutes())}`;
+}
+
+async function deriveAdminAuthVerifier(email: string, password: string): Promise<string> {
+  const enc = new TextEncoder();
+  const salt = sha256(enc.encode(`issh-auth-v1:salt:${email.trim().toLowerCase()}`)).subarray(0, 16);
+  const digest = await argon2idAsync(enc.encode(password), salt, {
+    t: 2,
+    m: 19456,
+    p: 1,
+    dkLen: 32,
+  });
+  let hex = '';
+  for (let i = 0; i < digest.length; i++) {
+    hex += digest[i].toString(16).padStart(2, '0');
+  }
+  return `v1:${hex}`;
 }
 
 export default function App() {
@@ -221,13 +239,32 @@ export default function App() {
     setLoginErr(null);
     setLoggingIn(true);
     try {
-      const res = await apiRequest<{ token: string; user: AdminUser }>(
-        '/api/auth/login',
-        {
-          method: 'POST',
-          body: JSON.stringify({ email: loginEmail, password: loginPwd }),
-        }
-      );
+      const verifier = await deriveAdminAuthVerifier(loginEmail, loginPwd);
+      let res: { token: string; user: AdminUser };
+      try {
+        res = await apiRequest<{ token: string; user: AdminUser }>(
+          '/api/auth/login',
+          {
+            method: 'POST',
+            body: JSON.stringify({ email: loginEmail, password: verifier }),
+          }
+        );
+      } catch (firstErr) {
+        // Seamless one-time migration for legacy admin account
+        res = await apiRequest<{ token: string; user: AdminUser }>(
+          '/api/auth/login',
+          {
+            method: 'POST',
+            body: JSON.stringify({
+              email: loginEmail,
+              password: verifier,
+              legacyPassword: loginPwd,
+            }),
+          }
+        ).catch(() => {
+          throw firstErr;
+        });
+      }
       if (res.user.role !== 'admin') {
         throw new Error('该账号不是管理员');
       }

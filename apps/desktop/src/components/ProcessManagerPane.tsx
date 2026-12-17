@@ -111,12 +111,12 @@ export function ProcessManagerPane({
       const [psRes, exeRes] = await Promise.all([
         transport.exec(
           sessionId,
-          'ps -eo pid=,user=,rss=,%cpu=,comm=,args= --sort=-%cpu 2>/dev/null | head -n 250',
+          `(ps -eo pid=,user=,rss=,%cpu=,comm=,args= --sort=-%cpu 2>/dev/null || awk 'BEGIN{while((getline<"/etc/passwd")>0){split($0,a,":");u[a[3]]=a[1]}} FNR==1{if(pid){c="";if((getline c<("/proc/"pid"/cmdline"))>0){gsub(/\\0/," ",c);close("/proc/"pid"/cmdline")};if(c=="")c=nm;print pid,usr,rss+0,0,nm,c};pid="";usr="root";rss=0;nm=""} /^Pid:/{pid=$2} /^Uid:/{usr=($2 in u)?u[$2]:$2} /^VmRSS:/{rss=$2} /^Name:/{nm=$2} END{if(pid){c="";if((getline c<("/proc/"pid"/cmdline"))>0){gsub(/\\0/," ",c);close("/proc/"pid"/cmdline")};if(c=="")c=nm;print pid,usr,rss+0,0,nm,c}}' /proc/[0-9]*/status 2>/dev/null | sort -k3,3nr) | head -n 250`,
           { timeoutMs: 8000 }
         ),
         transport.exec(
           sessionId,
-          'find /proc/[0-9]* -maxdepth 1 -name exe -printf "%h|%l\\n" 2>/dev/null',
+          `for p in /proc/[0-9]*; do l=$(readlink "$p/exe" 2>/dev/null) && [ -n "$l" ] && printf '%s|%s\\n' "$p" "$l"; done`,
           { timeoutMs: 8000 }
         ),
       ]);
@@ -146,8 +146,13 @@ export function ProcessManagerPane({
         const pid = Number(m[1]);
         const name = m[5];
         const cmdline = m[6] || name;
-        // Skip our own transient `ps` sampling process
-        if (name === 'ps' && cmdline.includes('pid=,user=')) continue;
+        // Skip our own transient `ps` / `awk` sampling process
+        if (
+          (name === 'ps' && cmdline.includes('pid=,user=')) ||
+          (name === 'awk' && cmdline.includes('/proc/[0-9]*/status'))
+        ) {
+          continue;
+        }
         items.push({
           pid,
           user: m[2],
@@ -171,7 +176,7 @@ export function ProcessManagerPane({
       const seq = ++detailSeqRef.current;
       setSelectedPid(proc.pid);
       const cmd = `
-echo "===CWD==="; readlink -f /proc/${proc.pid}/cwd 2>/dev/null
+echo "===CWD==="; readlink -f /proc/${proc.pid}/cwd 2>/dev/null || readlink /proc/${proc.pid}/cwd 2>/dev/null
 echo "===EXE==="; readlink /proc/${proc.pid}/exe 2>/dev/null
 echo "===CMD==="; tr '\\0' ' ' < /proc/${proc.pid}/cmdline 2>/dev/null; echo ""
 echo "===ENV==="; tr '\\0' '\\n' < /proc/${proc.pid}/environ 2>/dev/null

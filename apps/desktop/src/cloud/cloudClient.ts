@@ -3,6 +3,7 @@ import {
   clearLocalE2eeVault,
   decryptCloudProfile,
   decryptThreadData,
+  deriveAuthVerifier,
   encryptCloudProfile,
   encryptThreadData,
   ensureVaultDek,
@@ -184,9 +185,16 @@ export async function registerAccount(
   payload: { email: string; password: string; code: string; nickname?: string },
   serverUrl?: string
 ): Promise<{ token: string; user: CloudUser }> {
+  const authVerifier = await deriveAuthVerifier(payload.email, payload.password);
   const res = await cloudFetch<{ token: string; user: CloudUser }>(
     '/api/auth/register',
-    { method: 'POST', body: JSON.stringify(payload) },
+    {
+      method: 'POST',
+      body: JSON.stringify({
+        ...payload,
+        password: authVerifier,
+      }),
+    },
     serverUrl
   );
   if (serverUrl) setCloudServerUrl(serverUrl);
@@ -202,11 +210,33 @@ export async function loginAccount(
   password: string,
   serverUrl?: string
 ): Promise<{ token: string; user: CloudUser }> {
-  const res = await cloudFetch<{ token: string; user: CloudUser }>(
-    '/api/auth/login',
-    { method: 'POST', body: JSON.stringify({ email, password }) },
-    serverUrl
-  );
+  const authVerifier = await deriveAuthVerifier(email, password);
+  let res: { token: string; user: CloudUser };
+  try {
+    res = await cloudFetch<{ token: string; user: CloudUser }>(
+      '/api/auth/login',
+      { method: 'POST', body: JSON.stringify({ email, password: authVerifier }) },
+      serverUrl
+    );
+  } catch (err) {
+    // Seamless one-time migration for legacy accounts created before client-hashed auth
+    if (err instanceof CloudApiError && err.code === 'LEGACY_AUTH_UPGRADE') {
+      res = await cloudFetch<{ token: string; user: CloudUser }>(
+        '/api/auth/login',
+        {
+          method: 'POST',
+          body: JSON.stringify({
+            email,
+            password: authVerifier,
+            legacyPassword: password,
+          }),
+        },
+        serverUrl
+      );
+    } else {
+      throw err;
+    }
+  }
   if (serverUrl) setCloudServerUrl(serverUrl);
   setCloudToken(res.token);
   setCachedCloudUser(res.user);
@@ -218,9 +248,17 @@ export async function resetPasswordAccount(
   payload: { email: string; code: string; newPassword: string },
   serverUrl?: string
 ): Promise<void> {
+  const newVerifier = await deriveAuthVerifier(payload.email, payload.newPassword);
   await cloudFetch(
     '/api/auth/reset-password',
-    { method: 'POST', body: JSON.stringify(payload) },
+    {
+      method: 'POST',
+      body: JSON.stringify({
+        email: payload.email,
+        code: payload.code,
+        newPassword: newVerifier,
+      }),
+    },
     serverUrl
   );
 }
@@ -255,10 +293,39 @@ export async function changeUserPassword(
   oldPassword: string,
   newPassword: string
 ): Promise<CloudUser> {
-  const res = await cloudFetch<{ token: string; user: CloudUser }>(
-    '/api/user/change-password',
-    { method: 'POST', body: JSON.stringify({ oldPassword, newPassword }) }
-  );
+  const cachedUser = getCachedCloudUser();
+  const email = cachedUser?.email ?? '';
+  const oldVerifier = email ? await deriveAuthVerifier(email, oldPassword) : oldPassword;
+  const newVerifier = email ? await deriveAuthVerifier(email, newPassword) : newPassword;
+  let res: { token: string; user: CloudUser };
+  try {
+    res = await cloudFetch<{ token: string; user: CloudUser }>(
+      '/api/user/change-password',
+      {
+        method: 'POST',
+        body: JSON.stringify({
+          oldPassword: oldVerifier,
+          newPassword: newVerifier,
+        }),
+      }
+    );
+  } catch (err) {
+    if (err instanceof CloudApiError && err.code === 'LEGACY_AUTH_UPGRADE') {
+      res = await cloudFetch<{ token: string; user: CloudUser }>(
+        '/api/user/change-password',
+        {
+          method: 'POST',
+          body: JSON.stringify({
+            oldPassword: oldVerifier,
+            newPassword: newVerifier,
+            legacyOldPassword: oldPassword,
+          }),
+        }
+      );
+    } else {
+      throw err;
+    }
+  }
   if (res.token) setCloudToken(res.token);
   setCachedCloudUser(res.user);
   await rewrapVaultWithNewPassword(res.user.id, newPassword);

@@ -159,6 +159,31 @@ func (s *Server) handleSendCode(w http.ResponseWriter, r *http.Request) {
 	})
 }
 
+const clientHashedPrefix = "v1$"
+
+func isClientAuthVerifier(pwd string) bool {
+	return strings.HasPrefix(pwd, "v1:") && len(pwd) == 67
+}
+
+func hashPasswordForStorage(pwd string) (string, error) {
+	hash, err := bcrypt.GenerateFromPassword([]byte(pwd), bcrypt.DefaultCost)
+	if err != nil {
+		return "", err
+	}
+	if isClientAuthVerifier(pwd) {
+		return clientHashedPrefix + string(hash), nil
+	}
+	return string(hash), nil
+}
+
+func verifyStoredPassword(storedHash, candidate string) bool {
+	if strings.HasPrefix(storedHash, clientHashedPrefix) {
+		rawBcrypt := storedHash[len(clientHashedPrefix):]
+		return bcrypt.CompareHashAndPassword([]byte(rawBcrypt), []byte(candidate)) == nil
+	}
+	return bcrypt.CompareHashAndPassword([]byte(storedHash), []byte(candidate)) == nil
+}
+
 func (s *Server) handleRegister(w http.ResponseWriter, r *http.Request) {
 	if s.checkIPBanned(w, r) {
 		return
@@ -200,7 +225,7 @@ func (s *Server) handleRegister(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	hash, err := bcrypt.GenerateFromPassword([]byte(req.Password), bcrypt.DefaultCost)
+	hash, err := hashPasswordForStorage(req.Password)
 	if err != nil {
 		writeError(w, http.StatusInternalServerError, "HASH_ERROR", "密码加密失败")
 		return
@@ -215,7 +240,7 @@ func (s *Server) handleRegister(w http.ResponseWriter, r *http.Request) {
 	u := &store.User{
 		ID:           uuid.NewString(),
 		Email:        email,
-		PasswordHash: string(hash),
+		PasswordHash: hash,
 		Nickname:     nickname,
 		Role:         "user",
 		Status:       "active",
@@ -251,8 +276,9 @@ func (s *Server) handleLogin(w http.ResponseWriter, r *http.Request) {
 	}
 	ip := clientIP(r)
 	var req struct {
-		Email    string `json:"email"`
-		Password string `json:"password"`
+		Email          string `json:"email"`
+		Password       string `json:"password"`
+		LegacyPassword string `json:"legacyPassword"`
 	}
 	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
 		writeError(w, http.StatusBadRequest, "BAD_REQUEST", "请求参数格式错误")
@@ -272,11 +298,38 @@ func (s *Server) handleLogin(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusForbidden, "USER_DISABLED", "账号已被封禁")
 		return
 	}
-	if err := bcrypt.CompareHashAndPassword([]byte(u.PasswordHash), []byte(req.Password)); err != nil {
-		s.recordAndCheckAbuse(failBuckets, ip, "登录失败", 15)
-		s.logAudit("warn", "login_failed", ip, email, "密码错误")
-		writeError(w, http.StatusUnauthorized, "INVALID_CREDENTIALS", "邮箱或密码错误")
-		return
+	if strings.HasPrefix(u.PasswordHash, clientHashedPrefix) {
+		if !verifyStoredPassword(u.PasswordHash, req.Password) {
+			s.recordAndCheckAbuse(failBuckets, ip, "登录失败", 15)
+			s.logAudit("warn", "login_failed", ip, email, "密码错误")
+			writeError(w, http.StatusUnauthorized, "INVALID_CREDENTIALS", "邮箱或密码错误")
+			return
+		}
+	} else {
+		// Legacy account still storing bcrypt(rawPassword)
+		if isClientAuthVerifier(req.Password) && req.LegacyPassword == "" {
+			writeError(w, http.StatusConflict, "LEGACY_AUTH_UPGRADE", "正在升级账号安全认证")
+			return
+		}
+		candidate := req.Password
+		if req.LegacyPassword != "" {
+			candidate = req.LegacyPassword
+		}
+		if !verifyStoredPassword(u.PasswordHash, candidate) {
+			s.recordAndCheckAbuse(failBuckets, ip, "登录失败", 15)
+			s.logAudit("warn", "login_failed", ip, email, "密码错误")
+			writeError(w, http.StatusUnauthorized, "INVALID_CREDENTIALS", "邮箱或密码错误")
+			return
+		}
+		// Seamlessly upgrade legacy account to client-hashed verifier on successful login
+		if isClientAuthVerifier(req.Password) {
+			if upgraded, hErr := hashPasswordForStorage(req.Password); hErr == nil {
+				_ = s.Store().UpdateUserPassword(u.ID, upgraded)
+				if refreshed, gErr := s.Store().GetUserByID(u.ID); gErr == nil {
+					u = refreshed
+				}
+			}
+		}
 	}
 	s.logAudit("info", "login_success", ip, email, "登录成功")
 	token, err := s.IssueToken(u)
@@ -319,12 +372,12 @@ func (s *Server) handleResetPassword(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, "INVALID_CODE", "邮箱验证码无效或已过期")
 		return
 	}
-	hash, err := bcrypt.GenerateFromPassword([]byte(req.NewPassword), bcrypt.DefaultCost)
+	hash, err := hashPasswordForStorage(req.NewPassword)
 	if err != nil {
 		writeError(w, http.StatusInternalServerError, "HASH_ERROR", "密码加密失败")
 		return
 	}
-	if err := s.Store().UpdateUserPassword(u.ID, string(hash)); err != nil {
+	if err := s.Store().UpdateUserPassword(u.ID, hash); err != nil {
 		writeError(w, http.StatusInternalServerError, "DB_ERROR", "重置密码失败")
 		return
 	}
@@ -405,14 +458,23 @@ func (s *Server) handleUploadAvatar(w http.ResponseWriter, r *http.Request) {
 func (s *Server) handleChangePassword(w http.ResponseWriter, r *http.Request) {
 	u := currentUser(r)
 	var req struct {
-		OldPassword string `json:"oldPassword"`
-		NewPassword string `json:"newPassword"`
+		OldPassword       string `json:"oldPassword"`
+		NewPassword       string `json:"newPassword"`
+		LegacyOldPassword string `json:"legacyOldPassword"`
 	}
 	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
 		writeError(w, http.StatusBadRequest, "BAD_REQUEST", "请求参数格式错误")
 		return
 	}
-	if err := bcrypt.CompareHashAndPassword([]byte(u.PasswordHash), []byte(req.OldPassword)); err != nil {
+	if !strings.HasPrefix(u.PasswordHash, clientHashedPrefix) && isClientAuthVerifier(req.OldPassword) && req.LegacyOldPassword == "" {
+		writeError(w, http.StatusConflict, "LEGACY_AUTH_UPGRADE", "正在升级账号安全认证")
+		return
+	}
+	oldCandidate := req.OldPassword
+	if !strings.HasPrefix(u.PasswordHash, clientHashedPrefix) && req.LegacyOldPassword != "" {
+		oldCandidate = req.LegacyOldPassword
+	}
+	if !verifyStoredPassword(u.PasswordHash, oldCandidate) {
 		writeError(w, http.StatusBadRequest, "WRONG_PASSWORD", "原密码不正确")
 		return
 	}
@@ -420,12 +482,12 @@ func (s *Server) handleChangePassword(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, "INVALID_PASSWORD", err.Error())
 		return
 	}
-	hash, err := bcrypt.GenerateFromPassword([]byte(req.NewPassword), bcrypt.DefaultCost)
+	hash, err := hashPasswordForStorage(req.NewPassword)
 	if err != nil {
 		writeError(w, http.StatusInternalServerError, "HASH_ERROR", "密码加密失败")
 		return
 	}
-	if err := s.Store().UpdateUserPassword(u.ID, string(hash)); err != nil {
+	if err := s.Store().UpdateUserPassword(u.ID, hash); err != nil {
 		writeError(w, http.StatusInternalServerError, "DB_ERROR", "修改密码失败")
 		return
 	}
