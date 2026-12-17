@@ -49,6 +49,12 @@ import { ProviderIcon } from './ProviderIcons';
 import { AccountSyncPanel, type SyncStatusState } from './AccountSyncPanel';
 import type { CloudUser } from '../cloud/cloudClient';
 import {
+  decryptProfileExport,
+  encryptProfileExport,
+  isEncryptedExportFile,
+  type EncryptedProfileExportFile,
+} from '../cloud/e2eeCrypto';
+import {
   APP_VERSION,
   checkAppUpdate,
   hasAndroidInAppUpdater,
@@ -200,6 +206,13 @@ export function SettingsModal({
 
   // Sync / Export / Import state
   const [includeSecrets, setIncludeSecrets] = useState(true);
+  const [encryptExport, setEncryptExport] = useState(true);
+  const [exportPassphrase, setExportPassphrase] = useState('');
+  const [exportBusy, setExportBusy] = useState(false);
+  const [pendingEncryptedImport, setPendingEncryptedImport] =
+    useState<EncryptedProfileExportFile | null>(null);
+  const [importPassphrase, setImportPassphrase] = useState('');
+  const [importBusy, setImportBusy] = useState(false);
   const [syncMsg, setSyncMsg] = useState<{ ok: boolean; text: string } | null>(null);
   const [checkingUpdate, setCheckingUpdate] = useState(false);
   const [updateErr, setUpdateErr] = useState<string | null>(null);
@@ -497,35 +510,106 @@ export function SettingsModal({
     setSelectedSkillId(remaining[0]?.id ?? '');
   };
 
-  // Profile Export / Import handlers
-  const handleExportProfile = () => {
-    const bundle = exportUserProfile(includeSecrets);
-    const blob = new Blob([JSON.stringify(bundle, null, 2)], {
-      type: 'application/json;charset=utf-8',
-    });
-    const url = URL.createObjectURL(blob);
-    const d = new Date();
-    const stamp = `${d.getFullYear()}${String(d.getMonth() + 1).padStart(2, '0')}${String(d.getDate()).padStart(2, '0')}`;
-    const a = document.createElement('a');
-    a.href = url;
-    a.download = `issh-profile-${stamp}.json`;
-    a.click();
-    URL.revokeObjectURL(url);
-    setSyncMsg({ ok: true, text: '已导出完整配置文件（主机、命令、AI 服务商、Skills、权限与外观）' });
+  // Profile Export / Import handlers (supports Argon2id + XChaCha20-Poly1305 encrypted backups)
+  const handleExportProfile = async () => {
+    const useEncryption = includeSecrets && encryptExport;
+    if (useEncryption && exportPassphrase.trim().length < 4) {
+      setSyncMsg({ ok: false, text: '请输入至少 4 位备份加密密码，或取消勾选加密导出' });
+      return;
+    }
+    setExportBusy(true);
+    try {
+      const bundle = exportUserProfile(includeSecrets);
+      const output = useEncryption
+        ? await encryptProfileExport(bundle, exportPassphrase)
+        : bundle;
+      const blob = new Blob([JSON.stringify(output, null, 2)], {
+        type: 'application/json;charset=utf-8',
+      });
+      const url = URL.createObjectURL(blob);
+      const d = new Date();
+      const stamp = `${d.getFullYear()}${String(d.getMonth() + 1).padStart(2, '0')}${String(d.getDate()).padStart(2, '0')}`;
+      const a = document.createElement('a');
+      a.href = url;
+      a.download = useEncryption
+        ? `issh-profile-${stamp}.enc.json`
+        : `issh-profile-${stamp}.json`;
+      a.click();
+      URL.revokeObjectURL(url);
+      if (useEncryption) setExportPassphrase('');
+      setSyncMsg({
+        ok: true,
+        text: useEncryption
+          ? '已导出端到端加密配置文件（Argon2id + XChaCha20-Poly1305）'
+          : '已导出配置文件（主机、命令、AI 服务商、Skills、权限与外观）',
+      });
+    } catch (err) {
+      setSyncMsg({
+        ok: false,
+        text: `导出失败：${err instanceof Error ? err.message : String(err)}`,
+      });
+    } finally {
+      setExportBusy(false);
+    }
   };
 
   const handleImportProfile = async (file: File | null) => {
     if (!file) return;
+    setPendingEncryptedImport(null);
+    setImportPassphrase('');
     try {
       const text = await file.text();
+      const parsed = JSON.parse(text) as unknown;
+      if (isEncryptedExportFile(parsed)) {
+        setPendingEncryptedImport(parsed);
+        setSyncMsg({
+          ok: true,
+          text: '检测到加密备份文件，请在下方输入备份密码以解密导入',
+        });
+        return;
+      }
       const restored = importUserProfile(text);
       onProfileImported(restored);
-      setSyncMsg({ ok: true, text: `已成功导入配置（共 ${restored.hosts.length} 台主机，${restored.aiSettings.providers.length} 个 AI 服务商，${restored.aiSettings.skills.length} 个 Skills）` });
+      setSyncMsg({
+        ok: true,
+        text: `已成功导入配置（共 ${restored.hosts.length} 台主机，${restored.aiSettings.providers.length} 个 AI 服务商，${restored.aiSettings.skills.length} 个 Skills）`,
+      });
     } catch (err) {
       setSyncMsg({
         ok: false,
         text: `导入失败：${err instanceof Error ? err.message : String(err)}`,
       });
+    }
+  };
+
+  const handleDecryptAndImport = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!pendingEncryptedImport) return;
+    if (!importPassphrase.trim()) {
+      setSyncMsg({ ok: false, text: '请输入备份加密密码' });
+      return;
+    }
+    setImportBusy(true);
+    try {
+      const decrypted = await decryptProfileExport(
+        pendingEncryptedImport,
+        importPassphrase
+      );
+      const restored = importUserProfile(JSON.stringify(decrypted));
+      onProfileImported(restored);
+      setPendingEncryptedImport(null);
+      setImportPassphrase('');
+      setSyncMsg({
+        ok: true,
+        text: `已解密并导入配置（共 ${restored.hosts.length} 台主机，${restored.aiSettings.providers.length} 个 AI 服务商，${restored.aiSettings.skills.length} 个 Skills）`,
+      });
+    } catch (err) {
+      setSyncMsg({
+        ok: false,
+        text: `解密导入失败：${err instanceof Error ? err.message : String(err)}`,
+      });
+    } finally {
+      setImportBusy(false);
     }
   };
 
@@ -1480,14 +1564,42 @@ export function SettingsModal({
                     <span>导出时包含敏感凭证（SSH 密码/私钥 与 AI API Key，取消勾选可用于安全脱敏分享）</span>
                   </label>
 
+                  {includeSecrets && (
+                    <div className="space-y-2 rounded-lg border border-white/10 bg-white/[0.02] p-3">
+                      <label className="flex cursor-pointer items-center gap-2 text-slate-300">
+                        <input
+                          type="checkbox"
+                          checked={encryptExport}
+                          onChange={(e) => setEncryptExport(e.target.checked)}
+                          className="accent-emerald-500"
+                        />
+                        <span>使用密码加密导出文件（推荐，Argon2id + XChaCha20-Poly1305）</span>
+                      </label>
+                      {encryptExport && (
+                        <input
+                          type="password"
+                          value={exportPassphrase}
+                          onChange={(e) => setExportPassphrase(e.target.value)}
+                          placeholder="设置本次导出文件的加密密码（至少 4 位）"
+                          className="w-full rounded-lg border border-white/10 bg-[#090d14] px-3 py-1.5 text-xs text-slate-200 outline-none focus:border-emerald-500 sm:max-w-sm"
+                        />
+                      )}
+                    </div>
+                  )}
+
                   <div className="flex flex-wrap gap-3 pt-1">
                     <button
                       type="button"
-                      onClick={handleExportProfile}
-                      className="flex items-center gap-1.5 rounded-lg bg-sky-500 px-4 py-2 font-medium text-white hover:bg-sky-400"
+                      disabled={exportBusy}
+                      onClick={() => void handleExportProfile()}
+                      className="flex items-center gap-1.5 rounded-lg bg-sky-500 px-4 py-2 font-medium text-white hover:bg-sky-400 disabled:opacity-50"
                     >
                       <Download className="h-4 w-4" />
-                      导出全部配置 (.json)
+                      {exportBusy
+                        ? '正在加密导出...'
+                        : includeSecrets && encryptExport
+                          ? '加密导出配置 (.enc.json)'
+                          : '导出全部配置 (.json)'}
                     </button>
 
                     <button
@@ -1509,6 +1621,41 @@ export function SettingsModal({
                       }}
                     />
                   </div>
+
+                  {pendingEncryptedImport && (
+                    <form
+                      onSubmit={(e) => void handleDecryptAndImport(e)}
+                      className="flex flex-col gap-2 rounded-lg border border-amber-500/30 bg-amber-500/10 p-3 sm:flex-row sm:items-center"
+                    >
+                      <input
+                        type="password"
+                        autoFocus
+                        value={importPassphrase}
+                        onChange={(e) => setImportPassphrase(e.target.value)}
+                        placeholder="输入此加密备份文件的解密密码"
+                        className="flex-1 rounded-lg border border-white/15 bg-[#090d14] px-3 py-1.5 text-xs text-slate-200 outline-none focus:border-amber-400"
+                      />
+                      <div className="flex items-center gap-2">
+                        <button
+                          type="submit"
+                          disabled={importBusy}
+                          className="rounded-lg bg-amber-500 px-3.5 py-1.5 font-medium text-slate-950 hover:bg-amber-400 disabled:opacity-50"
+                        >
+                          {importBusy ? '解密中...' : '解密并导入'}
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setPendingEncryptedImport(null);
+                            setImportPassphrase('');
+                          }}
+                          className="rounded-lg border border-white/10 bg-white/5 px-3 py-1.5 text-slate-300 hover:bg-white/10"
+                        >
+                          取消
+                        </button>
+                      </div>
+                    </form>
+                  )}
 
                   {syncMsg && (
                     <div

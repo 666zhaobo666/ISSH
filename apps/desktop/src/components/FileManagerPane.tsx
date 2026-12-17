@@ -312,12 +312,15 @@ export function FileManagerPane({
   const treeCacheRef = useRef<Map<string, SftpEntry[]>>(new Map());
   const homeDirRef = useRef<string | null>(null);
   const loadSeqRef = useRef(0);
+  const prevSessionIdRef = useRef<string | null>(null);
 
   const loadTreeNode = useCallback(
     async (dirPath: string) => {
       if (!sessionId || treeCacheRef.current.has(dirPath)) return;
+      const targetSessionId = sessionId;
       try {
-        const list = await transport.sftpList(sessionId, dirPath);
+        const list = await transport.sftpList(targetSessionId, dirPath);
+        if (prevSessionIdRef.current !== targetSessionId) return;
         treeCacheRef.current.set(dirPath, list);
         setTreeChildren(new Map(treeCacheRef.current));
       } catch {
@@ -420,15 +423,35 @@ export function FileManagerPane({
   );
 
   useEffect(() => {
-    if (!sessionId) {
-      setEntries([]);
+    const sessionChanged = prevSessionIdRef.current !== sessionId;
+    if (sessionChanged) {
+      prevSessionIdRef.current = sessionId;
+      loadSeqRef.current += 1;
       homeDirRef.current = null;
       treeCacheRef.current.clear();
       setTreeChildren(new Map());
+      setExpandedDirs(new Set(['/']));
+      setSelectedPaths(new Set());
+      lastSelectedIdxRef.current = null;
+      setEditingFile(null);
+      setTransferModal(null);
+      setCtxMenu(null);
+      setMarquee(null);
+      setDropTargetPath(null);
+      setError(null);
+      setEntries([]);
+      setCurrentPath('~');
+      setPathInput('~');
+    }
+
+    if (!sessionId) {
       setLoading(false);
       return;
     }
-    if (followTerminal && terminalCwd) {
+
+    if (sessionChanged) {
+      void loadDir(terminalCwd || '~', true);
+    } else if (followTerminal && terminalCwd) {
       void loadDir(terminalCwd);
     }
   }, [sessionId, terminalCwd, followTerminal, loadDir]);

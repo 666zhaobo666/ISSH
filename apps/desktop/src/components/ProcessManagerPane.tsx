@@ -92,8 +92,20 @@ export function ProcessManagerPane({
     y: number;
     proc: ProcessItem;
   } | null>(null);
+  const fetchSeqRef = useRef(0);
+  const detailSeqRef = useRef(0);
+
+  useEffect(() => {
+    fetchSeqRef.current += 1;
+    detailSeqRef.current += 1;
+    setProcesses([]);
+    setSelectedPid(null);
+    setDetail(null);
+    setCtxMenu(null);
+  }, [sessionId]);
 
   const fetchProcesses = useCallback(async () => {
+    const seq = ++fetchSeqRef.current;
     setLoading(true);
     try {
       const [psRes, exeRes] = await Promise.all([
@@ -108,6 +120,7 @@ export function ProcessManagerPane({
           { timeoutMs: 8000 }
         ),
       ]);
+      if (seq !== fetchSeqRef.current) return;
 
       const exeMap = new Map<number, string>();
       for (const line of exeRes.stdout.split('\n')) {
@@ -147,12 +160,15 @@ export function ProcessManagerPane({
       }
       setProcesses(items);
     } finally {
-      setLoading(false);
+      if (seq === fetchSeqRef.current) {
+        setLoading(false);
+      }
     }
   }, [sessionId, transport]);
 
   const fetchDetail = useCallback(
     async (proc: ProcessItem) => {
+      const seq = ++detailSeqRef.current;
       setSelectedPid(proc.pid);
       const cmd = `
 echo "===CWD==="; readlink -f /proc/${proc.pid}/cwd 2>/dev/null
@@ -161,6 +177,7 @@ echo "===CMD==="; tr '\\0' ' ' < /proc/${proc.pid}/cmdline 2>/dev/null; echo ""
 echo "===ENV==="; tr '\\0' '\\n' < /proc/${proc.pid}/environ 2>/dev/null
 `;
       const res = await transport.exec(sessionId, cmd, { timeoutMs: 5000 });
+      if (seq !== detailSeqRef.current) return;
       const out = res.stdout;
       const extract = (tag: string, nextTag?: string) => {
         const start = out.indexOf(`===${tag}===`);

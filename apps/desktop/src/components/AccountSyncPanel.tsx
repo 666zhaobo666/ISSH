@@ -14,12 +14,14 @@ import {
 import {
   changeUserPassword,
   logoutCloudAccount,
+  pushCloudProfile,
   redeemVipCode,
   resolveAvatarUrl,
   updateNickname,
   uploadUserAvatar,
   type CloudUser,
 } from '../cloud/cloudClient';
+import { exportUserProfile } from '../ai/profileBundle';
 
 export type SyncStatusState =
   | 'idle'
@@ -143,6 +145,13 @@ export function AccountSyncPanel({
     setPwdSaving(true);
     try {
       const updated = await changeUserPassword(oldPwd, newPwd);
+      if (updated.vipActive) {
+        try {
+          await pushCloudProfile(exportUserProfile(true));
+        } catch {
+          // Will be retried automatically on next sync cycle
+        }
+      }
       onUserChange(updated);
       setOldPwd('');
       setNewPwd('');

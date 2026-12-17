@@ -64,6 +64,8 @@ export function MobileFileManager({
   const [selectMode, setSelectMode] = useState(false);
   const [selectedPaths, setSelectedPaths] = useState<Set<string>>(() => new Set());
   const homeDirRef = useRef<string | null>(null);
+  const prevSessionIdRef = useRef<string | null>(null);
+  const loadSeqRef = useRef(0);
   const uploadRef = useRef<HTMLInputElement>(null);
   const rowLongPressTimerRef = useRef<number | null>(null);
   const rowLongPressedRef = useRef(false);
@@ -255,13 +257,16 @@ export function MobileFileManager({
   const loadDir = useCallback(
     async (targetPath: string) => {
       if (!sessionId) return;
+      const seq = ++loadSeqRef.current;
       setLoading(true);
       setError(null);
       try {
         let effective = targetPath.trim() || '~';
         if (effective === '~' || effective.startsWith('~/')) {
           if (!homeDirRef.current) {
-            homeDirRef.current = await transport.sftpRealpath(sessionId, '~');
+            const realHome = await transport.sftpRealpath(sessionId, '~');
+            if (seq !== loadSeqRef.current) return;
+            homeDirRef.current = realHome;
           }
           effective =
             effective === '~'
@@ -271,7 +276,9 @@ export function MobileFileManager({
         const resolved = effective.startsWith('/')
           ? effective
           : await transport.sftpRealpath(sessionId, effective);
+        if (seq !== loadSeqRef.current) return;
         const list = await transport.sftpList(sessionId, resolved);
+        if (seq !== loadSeqRef.current) return;
         list.sort((a, b) => {
           if (a.type === 'directory' && b.type !== 'directory') return -1;
           if (a.type !== 'directory' && b.type === 'directory') return 1;
@@ -280,21 +287,42 @@ export function MobileFileManager({
         setCurrentPath(resolved);
         setEntries(list);
       } catch (err) {
-        setError(err instanceof Error ? err.message : String(err));
+        if (seq === loadSeqRef.current) {
+          setError(err instanceof Error ? err.message : String(err));
+        }
       } finally {
-        setLoading(false);
+        if (seq === loadSeqRef.current) {
+          setLoading(false);
+        }
       }
     },
     [sessionId, transport]
   );
 
   useEffect(() => {
-    if (!sessionId) {
-      setEntries([]);
+    const sessionChanged = prevSessionIdRef.current !== sessionId;
+    if (sessionChanged) {
+      prevSessionIdRef.current = sessionId;
+      loadSeqRef.current += 1;
       homeDirRef.current = null;
+      setEntries([]);
+      setCurrentPath('/');
+      setSheetEntry(null);
+      setEditorFile(null);
+      setSelectMode(false);
+      setSelectedPaths(new Set());
+      setError(null);
+      setNotice(null);
+    }
+
+    if (!sessionId) {
+      setLoading(false);
       return;
     }
-    if (followTerminal && terminalCwd) {
+
+    if (sessionChanged) {
+      void loadDir(terminalCwd || '~');
+    } else if (followTerminal && terminalCwd) {
       void loadDir(terminalCwd);
     }
   }, [sessionId, terminalCwd, followTerminal, loadDir]);

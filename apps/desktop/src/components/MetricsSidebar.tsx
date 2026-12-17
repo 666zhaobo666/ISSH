@@ -26,6 +26,7 @@ interface NetSample {
 }
 
 interface MetricsSidebarProps {
+  sessionId?: string | null;
   metrics: SystemMetrics | null;
   connected: boolean;
   fullWidth?: boolean;
@@ -34,6 +35,7 @@ interface MetricsSidebarProps {
 }
 
 export function MetricsSidebar({
+  sessionId,
   metrics,
   connected,
   fullWidth = false,
@@ -42,6 +44,11 @@ export function MetricsSidebar({
 }: MetricsSidebarProps) {
   const [selectedIface, setSelectedIface] = useState<string>('');
   const [netHistory, setNetHistory] = useState<NetSample[]>([]);
+
+  useEffect(() => {
+    setSelectedIface('');
+    setNetHistory([]);
+  }, [sessionId]);
 
   const memPct =
     metrics && metrics.memory.totalBytes > 0

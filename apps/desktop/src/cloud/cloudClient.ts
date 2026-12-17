@@ -1,4 +1,16 @@
 import type { IsshUserProfileBundle } from '../ai/profileBundle';
+import {
+  clearLocalE2eeVault,
+  decryptCloudProfile,
+  decryptThreadData,
+  encryptCloudProfile,
+  encryptThreadData,
+  ensureVaultDek,
+  initVaultFromLoginPassword,
+  loadLocalE2eeVault,
+  rewrapVaultWithNewPassword,
+  type LocalE2eeVault,
+} from './e2eeCrypto';
 
 export interface CloudUser {
   id: string;
@@ -180,6 +192,8 @@ export async function registerAccount(
   if (serverUrl) setCloudServerUrl(serverUrl);
   setCloudToken(res.token);
   setCachedCloudUser(res.user);
+  await initVaultFromLoginPassword(res.user.id, payload.password);
+  ensureVaultDek(res.user.id);
   return res;
 }
 
@@ -196,6 +210,7 @@ export async function loginAccount(
   if (serverUrl) setCloudServerUrl(serverUrl);
   setCloudToken(res.token);
   setCachedCloudUser(res.user);
+  await initVaultFromLoginPassword(res.user.id, password);
   return res;
 }
 
@@ -246,6 +261,7 @@ export async function changeUserPassword(
   );
   if (res.token) setCloudToken(res.token);
   setCachedCloudUser(res.user);
+  await rewrapVaultWithNewPassword(res.user.id, newPassword);
   return res.user;
 }
 
@@ -267,6 +283,13 @@ export async function redeemVipCode(
 export function logoutCloudAccount() {
   setCloudToken('');
   setCachedCloudUser(null);
+  clearLocalE2eeVault();
+}
+
+function getActiveE2eeVault(ensureDek = false): LocalE2eeVault | null {
+  const user = getCachedCloudUser();
+  if (!user) return null;
+  return ensureDek ? ensureVaultDek(user.id) : loadLocalE2eeVault(user.id);
 }
 
 export async function fetchSyncHeartbeat(): Promise<SyncHeartbeatResponse> {
@@ -278,29 +301,63 @@ export async function pullCloudProfile(): Promise<{
   version: number;
   profile: IsshUserProfileBundle | null;
 }> {
-  return cloudFetch('/api/sync/profile');
+  const res = await cloudFetch<{
+    exists: boolean;
+    version: number;
+    profile: unknown;
+  }>('/api/sync/profile');
+  const decrypted = res.exists
+    ? decryptCloudProfile(res.profile, getActiveE2eeVault(false))
+    : null;
+  return {
+    exists: res.exists,
+    version: res.version,
+    profile: decrypted,
+  };
 }
 
 export async function pushCloudProfile(
   profile: IsshUserProfileBundle
 ): Promise<{ version: number; updatedAt: number }> {
+  const vault = getActiveE2eeVault(true);
+  const payload = vault ? encryptCloudProfile(profile, vault) : profile;
   return cloudFetch('/api/sync/profile', {
     method: 'PUT',
-    body: JSON.stringify({ profile }),
+    body: JSON.stringify({ profile: payload }),
   });
 }
 
 export async function pullCloudThreads(
   sinceVersion: number
 ): Promise<{ maxVersion: number; threads: CloudThreadEnvelope[] }> {
-  return cloudFetch(`/api/sync/threads?sinceVersion=${sinceVersion}`);
+  const res = await cloudFetch<{
+    maxVersion: number;
+    threads: CloudThreadEnvelope[];
+  }>(`/api/sync/threads?sinceVersion=${sinceVersion}`);
+  const vault = getActiveE2eeVault(false);
+  const threads = res.threads.map((t) => {
+    if (t.deleted || !t.data) return t;
+    return {
+      ...t,
+      data: decryptThreadData(t.threadId, t.data, vault),
+    };
+  });
+  return { maxVersion: res.maxVersion, threads };
 }
 
 export async function pushCloudThreads(
   threads: CloudThreadEnvelope[]
 ): Promise<{ maxVersion: number }> {
+  const vault = getActiveE2eeVault(true);
+  const outbound = vault
+    ? threads.map((t) =>
+        t.deleted || !t.data
+          ? t
+          : { ...t, data: encryptThreadData(t.threadId, t.data, vault) }
+      )
+    : threads;
   return cloudFetch('/api/sync/threads', {
     method: 'POST',
-    body: JSON.stringify({ threads }),
+    body: JSON.stringify({ threads: outbound }),
   });
 }

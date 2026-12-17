@@ -48,6 +48,10 @@ export function MobileMonitorView({
   const [iface, setIface] = useState('');
 
   useEffect(() => {
+    setIface('');
+  }, [sessionId]);
+
+  useEffect(() => {
     if (!metrics || metrics.network.length === 0) return;
     if (!metrics.network.some((n) => n.interfaceName === iface)) {
       const pref =

@@ -126,6 +126,7 @@ import {
   writeLocalThreads,
   type LocalAiThread,
 } from './cloud/syncEngine';
+import { E2eeAuthRequiredError } from './cloud/e2eeCrypto';
 import {
   checkAppUpdate,
   type UpdateCheckResult,
@@ -449,10 +450,9 @@ export function App() {
           (localProfile.sshKeys?.length ?? 0) > 0 ||
           localThreads.some((t) => (t.messages?.length ?? 0) > 0);
 
-        const [pulled, pulledThreadsRes] = await Promise.all([
-          pullCloudProfile(),
-          pullCloudThreads(0),
-        ]);
+        // Pull profile first so E2EE DEK is unwrapped before decrypting AI threads
+        const pulled = await pullCloudProfile();
+        const pulledThreadsRes = await pullCloudThreads(0);
         const cloudThreads = pulledThreadsRes.threads
           .filter((t) => !t.deleted && t.data)
           .map((t) => t.data as LocalAiThread);
@@ -557,7 +557,12 @@ export function App() {
       syncReadyForUserRef.current = activeUser.id;
       if (!silent) setSyncStatus('synced');
     } catch (err) {
-      if (err instanceof CloudApiError && err.status === 401) {
+      if (err instanceof E2eeAuthRequiredError) {
+        if (!silent) {
+          setSyncStatus('error');
+          setAuthModalOpen(true);
+        }
+      } else if (err instanceof CloudApiError && err.status === 401) {
         // 账号被封禁/禁用或登录已失效：强制下线并清空会话，前端回到登录态
         logoutCloudAccount();
         setCloudUser(null);
@@ -1477,8 +1482,8 @@ export function App() {
       features.metrics && activeTab?.status === 'connected'
         ? activeTab.sessionId
         : null;
+    setMetrics(null);
     if (!sid) {
-      setMetrics(null);
       return;
     }
 
@@ -2530,6 +2535,7 @@ export function App() {
           showMetrics && (
           <>
             <MetricsSidebar
+              sessionId={activeTab?.sessionId ?? null}
               metrics={metrics}
               connected={activeTab?.status === 'connected'}
               width={metricsWidth}
