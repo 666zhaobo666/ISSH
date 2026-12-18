@@ -450,8 +450,7 @@ export function SshKeyManager() {
                     : 'border-white/10 bg-white/5 text-slate-400 hover:bg-white/10'
                 }`}
               >
-                <div className="text-xs font-semibold">Ed25519（推荐）</div>
-                <div className="mt-0.5 text-[10px] opacity-75">更安全 · 极速握手</div>
+                <div className="text-xs font-semibold">Ed25519</div>
               </button>
               <button
                 type="button"
@@ -463,7 +462,6 @@ export function SshKeyManager() {
                 }`}
               >
                 <div className="text-xs font-semibold">RSA-4096</div>
-                <div className="mt-0.5 text-[10px] opacity-75">兼容老旧服务器/设备</div>
               </button>
             </div>
             <label className="mb-1 block text-slate-400">密钥备注</label>

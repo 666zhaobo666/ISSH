@@ -33,7 +33,7 @@ export function SyncConflictModal({
           <div>
             <h3 className="text-sm font-semibold text-white">检测到云端与本地数据存在差异</h3>
             <p className="mt-0.5 text-[11px] text-slate-400">
-              请选择本次同步的恢复策略，之后将自动开启无感心跳同步
+              请选择本次同步的恢复策略
             </p>
           </div>
           <button

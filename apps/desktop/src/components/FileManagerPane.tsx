@@ -1012,11 +1012,7 @@ export function FileManagerPane({
   }, [marquee]);
 
   if (!sessionId) {
-    return (
-      <div className="flex h-full items-center justify-center text-xs text-slate-500">
-        连接 SSH 后自动加载远程文件系统
-      </div>
-    );
+    return <div className="h-full" />;
   }
 
   return (

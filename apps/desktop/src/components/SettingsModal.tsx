@@ -539,9 +539,7 @@ export function SettingsModal({
       if (useEncryption) setExportPassphrase('');
       setSyncMsg({
         ok: true,
-        text: useEncryption
-          ? '已导出端到端加密配置文件（Argon2id + XChaCha20-Poly1305）'
-          : '已导出配置文件（主机、命令、AI 服务商、Skills、权限与外观）',
+        text: useEncryption ? '已导出加密配置文件' : '已导出配置文件',
       });
     } catch (err) {
       setSyncMsg({
@@ -1552,7 +1550,7 @@ export function SettingsModal({
                 )}
 
                 <div className="rounded-xl border border-white/10 bg-white/[0.02] p-4 space-y-3">
-                  <div className="font-semibold text-white">本地导入 / 导出（跨设备迁移与备份）</div>
+                  <div className="font-semibold text-white">本地导入 / 导出</div>
 
                   <label className="flex cursor-pointer items-center gap-2 text-slate-300">
                     <input
@@ -1561,7 +1559,7 @@ export function SettingsModal({
                       onChange={(e) => setIncludeSecrets(e.target.checked)}
                       className="accent-sky-500"
                     />
-                    <span>导出时包含敏感凭证（SSH 密码/私钥 与 AI API Key，取消勾选可用于安全脱敏分享）</span>
+                    <span>包含敏感凭证</span>
                   </label>
 
                   {includeSecrets && (
@@ -1573,7 +1571,7 @@ export function SettingsModal({
                           onChange={(e) => setEncryptExport(e.target.checked)}
                           className="accent-emerald-500"
                         />
-                        <span>使用密码加密导出文件（推荐，Argon2id + XChaCha20-Poly1305）</span>
+                        <span>使用密码加密导出文件</span>
                       </label>
                       {encryptExport && (
                         <input

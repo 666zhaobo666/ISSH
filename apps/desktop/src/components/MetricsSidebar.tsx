@@ -110,9 +110,11 @@ export function MetricsSidebar({
             </span>
           )}
         </div>
-        <div className="mt-1 truncate text-[11px] text-slate-400">
-          {metrics?.osName ?? '连接 SSH 后自动零侵入采集'}
-        </div>
+        {metrics?.osName && (
+          <div className="mt-1 truncate text-[11px] text-slate-400">
+            {metrics.osName}
+          </div>
+        )}
       </div>
 
       {/* CPU & Memory */}

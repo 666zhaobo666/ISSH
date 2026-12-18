@@ -77,11 +77,8 @@ export function AccountSyncPanel({
           <div className="space-y-1">
             <div className="flex items-center gap-2 font-semibold text-white">
               <Cloud className="h-4 w-4 text-sky-400" />
-              <span>云端账号与多端无感同步</span>
+              <span>云端账号与同步</span>
             </div>
-            <p className="text-[11px] leading-relaxed text-slate-400">
-              未登录或非 VIP 用户可无限制使用全部本地 SSH / SFTP / AI 功能。登录云账号并激活 VIP 后，自动开启主机配置、AI 服务商、Skills 与对话历史的多端无感心跳同步。
-            </p>
           </div>
           <button
             type="button"
@@ -117,7 +114,7 @@ export function AccountSyncPanel({
     try {
       const updated = await uploadUserAvatar(file);
       onUserChange(updated);
-      flash('ok', '头像已更新并自动压缩优化');
+      flash('ok', '头像已更新');
     } catch (e) {
       flash('err', e instanceof Error ? e.message : String(e));
     }
@@ -186,7 +183,7 @@ export function AccountSyncPanel({
               type="button"
               onClick={() => avatarInputRef.current?.click()}
               className="group relative h-12 w-12 shrink-0 rounded-full border border-white/15 bg-sky-500/20"
-              title="点击更换头像（自动压缩为 256×256）"
+              title="更换头像"
             >
               <span className="block h-full w-full overflow-hidden rounded-full">
                 {avatarSrc ? (
@@ -337,11 +334,9 @@ export function AccountSyncPanel({
             <div className="font-medium text-slate-200">
               {user.vipActive ? '同步功能已开启' : '云端同步已关闭，VIP可用'}
             </div>
-            {user.vipActive && (
+            {user.vipActive && lastSyncedAt > 0 && (
               <div className="text-[11px] text-slate-400">
-                {lastSyncedAt > 0
-                  ? `上次同步：${new Date(lastSyncedAt).toLocaleTimeString()}`
-                  : '配置变更即时同步，后台自动静默保活'}
+                上次同步：{new Date(lastSyncedAt).toLocaleTimeString()}
               </div>
             )}
           </div>

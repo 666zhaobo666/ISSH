@@ -2121,7 +2121,7 @@ export function App() {
                 cloudUser.vipActive
                   ? syncStatus === 'syncing'
                     ? '云同步中...'
-                    : 'VIP 无感云同步已开启'
+                    : '云同步已开启'
                   : '普通用户 / VIP 已过期（点击管理账号与激活卡密）'
               }
             >
