@@ -2,14 +2,7 @@ use serde::Serialize;
 use std::collections::HashMap;
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
-pub const METRICS_PROBE_CMD: &str = r#"
-echo "===HOST==="; hostname 2>/dev/null; ( . /etc/os-release 2>/dev/null; echo "${PRETTY_NAME:-${NAME:-Linux}}" ); tz=$(readlink /etc/localtime 2>/dev/null | sed 's|.*/zoneinfo/||'); echo "${tz:-UTC}"; cat /proc/uptime 2>/dev/null || echo "0 0"
-echo "===CPU==="; head -n 1 /proc/stat 2>/dev/null; nproc 2>/dev/null || grep -c ^processor /proc/cpuinfo 2>/dev/null || echo 1; cat /proc/loadavg 2>/dev/null || echo "0 0 0"
-echo "===MEM==="; grep -E '^(MemTotal|MemFree|MemAvailable|Buffers|Cached|SwapTotal|SwapFree):' /proc/meminfo 2>/dev/null
-echo "===NET==="; cat /proc/net/dev 2>/dev/null
-echo "===DISK==="; df -P -k 2>/dev/null | tail -n +2
-echo "===PROC==="; p_out=$(ps -eo pid=,user=,%cpu=,rss=,comm= --sort=-%cpu 2>/dev/null) && [ -n "$p_out" ] && printf '%s\n' "$p_out" | head -n 12 || awk 'BEGIN{while((getline<"/etc/passwd")>0){split($0,a,":");u[a[3]]=a[1]}} FNR==1{if(pid){st="";tk=0;if((getline st<("/proc/"pid"/stat"))>0){close("/proc/"pid"/stat");sub(/^.*\) /,"",st);split(st,sf," ");tk=sf[12]+sf[13]};print pid,usr,"T:"tk,rss+0,cmd};pid="";usr="root";rss=0;cmd=""} /^Pid:/{pid=$2} /^Uid:/{usr=($2 in u)?u[$2]:$2} /^VmRSS:/{rss=$2} /^Name:/{cmd=$2} END{if(pid){st="";tk=0;if((getline st<("/proc/"pid"/stat"))>0){close("/proc/"pid"/stat");sub(/^.*\) /,"",st);split(st,sf," ");tk=sf[12]+sf[13]};print pid,usr,"T:"tk,rss+0,cmd}}' /proc/[0-9]*/status 2>/dev/null | sort -k4,4nr | head -n 48
-"#;
+pub const METRICS_PROBE_CMD: &str = r#"awk 'BEGIN{if((getline h<"/proc/sys/kernel/hostname")>0)close("/proc/sys/kernel/hostname");else h="unknown";os="Linux";while((getline l<"/etc/os-release")>0){if(l~/^PRETTY_NAME=/){sub(/^PRETTY_NAME=/,"",l);gsub(/"/,"",l);os=l;break}};close("/etc/os-release");if((getline up<"/proc/uptime")>0)close("/proc/uptime");else up="0 0";c0="";cores=0;while((getline l<"/proc/stat")>0){if(c0==""&&l~/^cpu /)c0=l;else if(l~/^cpu[0-9]/)cores++;else if(cores>0)break};close("/proc/stat");if(cores<1)cores=1;if((getline la<"/proc/loadavg")>0)close("/proc/loadavg");else la="0 0 0";print "===HOST===";print h;print os;print "UTC";print up;print "===CPU===";print c0;print cores;print la;print "===MEM===";while((getline l<"/proc/meminfo")>0){if(l~/^(MemTotal|MemFree|MemAvailable|Buffers|Cached|SwapTotal|SwapFree):/)print l};close("/proc/meminfo");print "===NET===";while((getline l<"/proc/net/dev")>0){if(l~/:/)print l};close("/proc/net/dev");while((getline l<"/etc/passwd")>0){split(l,a,":");u[a[3]]=a[1]};close("/etc/passwd");print "===PROC==="} FNR==1{if(pid&&rss>0){st="";tk=0;if((getline st<("/proc/"pid"/stat"))>0){close("/proc/"pid"/stat");sub(/^.*\) /,"",st);split(st,sf," ");tk=sf[12]+sf[13]};print pid,usr,"T:"tk,rss,nm};pid="";usr="root";rss=0;nm=""} /^Pid:/{pid=$2} /^Uid:/{usr=($2 in u)?u[$2]:$2} /^VmRSS:/{rss=$2+0} /^Name:/{nm=$2} END{if(pid&&rss>0){st="";tk=0;if((getline st<("/proc/"pid"/stat"))>0){close("/proc/"pid"/stat");sub(/^.*\) /,"",st);split(st,sf," ");tk=sf[12]+sf[13]};print pid,usr,"T:"tk,rss,nm}}' /proc/[0-9]*/status 2>/dev/null; echo "===TZ==="; tz=$(readlink /etc/localtime 2>/dev/null); echo "${tz##*/zoneinfo/}"; echo "===DISK==="; df -P -k 2>/dev/null"#;
 
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -99,7 +92,14 @@ impl MetricsTracker {
         let host_lines = sections.get("HOST").map(|v| v.as_slice()).unwrap_or(&[]);
         let hostname = host_lines.first().copied().unwrap_or("unknown").to_string();
         let os_name = host_lines.get(1).copied().unwrap_or("Linux").to_string();
-        let timezone = host_lines.get(2).copied().unwrap_or("UTC").to_string();
+        let tz_lines = sections.get("TZ").map(|v| v.as_slice()).unwrap_or(&[]);
+        let timezone = tz_lines
+            .first()
+            .copied()
+            .filter(|s| !s.is_empty() && !s.starts_with('/'))
+            .or_else(|| host_lines.get(2).copied())
+            .unwrap_or("UTC")
+            .to_string();
         let uptime_seconds = host_lines
             .get(3)
             .and_then(|l| l.split_whitespace().next())
@@ -206,17 +206,21 @@ impl MetricsTracker {
             }
         }
 
-        // DISK
+        // DISK (skip header row where total blocks column is non-numeric)
         let disk_lines = sections.get("DISK").map(|v| v.as_slice()).unwrap_or(&[]);
         let mut disks = Vec::new();
         for l in disk_lines {
             let cols: Vec<&str> = l.split_whitespace().collect();
             if cols.len() >= 6 {
+                let total_kb = match cols[1].parse::<u64>() {
+                    Ok(v) => v,
+                    Err(_) => continue,
+                };
                 let fs = cols[0];
                 if fs == "tmpfs" || fs == "devtmpfs" || fs == "overlay" {
                     continue;
                 }
-                let total = cols[1].parse::<u64>().unwrap_or(0).saturating_mul(1024);
+                let total = total_kb.saturating_mul(1024);
                 let used = cols[2].parse::<u64>().unwrap_or(0).saturating_mul(1024);
                 let avail = cols[3].parse::<u64>().unwrap_or(0).saturating_mul(1024);
                 let pct = cols[4].trim_end_matches('%').parse::<f64>().unwrap_or(0.0);

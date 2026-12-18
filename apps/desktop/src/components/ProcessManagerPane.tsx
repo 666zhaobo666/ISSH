@@ -111,7 +111,7 @@ export function ProcessManagerPane({
       const [psRes, exeRes] = await Promise.all([
         transport.exec(
           sessionId,
-          `p_out=$(ps -eo pid=,user=,rss=,%cpu=,comm=,args= --sort=-%cpu 2>/dev/null) && [ -n "$p_out" ] && printf '%s\\n' "$p_out" | head -n 250 || awk 'BEGIN{while((getline<"/etc/passwd")>0){split($0,a,":");u[a[3]]=a[1]}} FNR==1{if(pid){print pid,usr,rss+0,0,nm};pid="";usr="root";rss=0;nm=""} /^Pid:/{pid=$2} /^Uid:/{usr=($2 in u)?u[$2]:$2} /^VmRSS:/{rss=$2} /^Name:/{nm=$2} END{if(pid){print pid,usr,rss+0,0,nm}}' /proc/[0-9]*/status 2>/dev/null | sort -k3,3nr | head -n 250 | while read pid usr rss cpu nm; do c=""; [ -r "/proc/$pid/cmdline" ] && c=$(tr '\\0' ' ' < "/proc/$pid/cmdline" 2>/dev/null); printf '%s %s %s %s %s %s\\n' "$pid" "$usr" "$rss" "$cpu" "$nm" "\${c:-$nm}"; done`,
+          `p_out=$(ps -eo pid=,user=,rss=,%cpu=,comm=,args= --sort=-%cpu 2>/dev/null) && [ -n "$p_out" ] && printf '%s\\n' "$p_out" | head -n 250 || awk 'BEGIN{while((getline<"/etc/passwd")>0){split($0,a,":");u[a[3]]=a[1]}} FNR==1{if(pid){print pid,usr,rss+0,0,nm};pid="";usr="root";rss=0;nm=""} /^Pid:/{pid=$2} /^Uid:/{usr=($2 in u)?u[$2]:$2} /^VmRSS:/{rss=$2+0} /^Name:/{nm=$2} END{if(pid){print pid,usr,rss+0,0,nm}}' /proc/[0-9]*/status 2>/dev/null | sort -k3,3nr | head -n 250 | while read pid usr rss cpu nm; do c=""; [ "$rss" -gt 0 ] && [ -r "/proc/$pid/cmdline" ] && c=$(tr '\\0' ' ' < "/proc/$pid/cmdline" 2>/dev/null); printf '%s %s %s %s %s %s\\n' "$pid" "$usr" "$rss" "$cpu" "$nm" "\${c:-$nm}"; done`,
           { timeoutMs: 8000 }
         ),
         transport.exec(

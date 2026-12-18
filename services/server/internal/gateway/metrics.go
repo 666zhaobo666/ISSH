@@ -8,7 +8,7 @@ import (
 	"time"
 )
 
-const metricsProbeCmd = `echo "===HOST==="; hostname 2>/dev/null; echo "===OS==="; sed -n 's/^PRETTY_NAME=//p' /etc/os-release 2>/dev/null | head -n 1 | tr -d '"' || uname -sr; echo "===TZ==="; tz=$(readlink /etc/localtime 2>/dev/null | sed 's|.*/zoneinfo/||'); echo "${tz:-UTC}"; echo "===UPTIME==="; cat /proc/uptime 2>/dev/null || echo "0 0"; echo "===CPU==="; head -n 1 /proc/stat 2>/dev/null; nproc 2>/dev/null || grep -c ^processor /proc/cpuinfo 2>/dev/null || echo 1; cat /proc/loadavg 2>/dev/null || echo "0 0 0"; echo "===MEM==="; cat /proc/meminfo 2>/dev/null; echo "===NET==="; cat /proc/net/dev 2>/dev/null; echo "===DISK==="; df -P -k 2>/dev/null; echo "===PROC==="; p_out=$(ps -eo pid=,user=,%cpu=,rss=,args= --sort=-%cpu 2>/dev/null) && [ -n "$p_out" ] && printf '%s\n' "$p_out" | head -n 15 || awk 'BEGIN{while((getline<"/etc/passwd")>0){split($0,a,":");u[a[3]]=a[1]}} FNR==1{if(pid){st="";tk=0;if((getline st<("/proc/"pid"/stat"))>0){close("/proc/"pid"/stat");sub(/^.*\) /,"",st);split(st,sf," ");tk=sf[12]+sf[13]};print pid,usr,"T:"tk,rss+0,nm};pid="";usr="root";rss=0;nm=""} /^Pid:/{pid=$2} /^Uid:/{usr=($2 in u)?u[$2]:$2} /^VmRSS:/{rss=$2} /^Name:/{nm=$2} END{if(pid){st="";tk=0;if((getline st<("/proc/"pid"/stat"))>0){close("/proc/"pid"/stat");sub(/^.*\) /,"",st);split(st,sf," ");tk=sf[12]+sf[13]};print pid,usr,"T:"tk,rss+0,nm}}' /proc/[0-9]*/status 2>/dev/null | sort -k4,4nr | head -n 48 | while read pid usr tk rss nm; do c=""; [ -r "/proc/$pid/cmdline" ] && c=$(tr '\0' ' ' < "/proc/$pid/cmdline" 2>/dev/null); printf '%s %s %s %s %s\n' "$pid" "$usr" "$tk" "$rss" "${c:-$nm}"; done`
+const metricsProbeCmd = `awk 'BEGIN{if((getline h<"/proc/sys/kernel/hostname")>0)close("/proc/sys/kernel/hostname");else h="unknown";os="Linux";while((getline l<"/etc/os-release")>0){if(l~/^PRETTY_NAME=/){sub(/^PRETTY_NAME=/,"",l);gsub(/"/,"",l);os=l;break}};close("/etc/os-release");if((getline up<"/proc/uptime")>0)close("/proc/uptime");else up="0 0";c0="";cores=0;while((getline l<"/proc/stat")>0){if(c0==""&&l~/^cpu /)c0=l;else if(l~/^cpu[0-9]/)cores++;else if(cores>0)break};close("/proc/stat");if(cores<1)cores=1;if((getline la<"/proc/loadavg")>0)close("/proc/loadavg");else la="0 0 0";print "===HOST===";print h;print "===OS===";print os;print "===UPTIME===";print up;print "===CPU===";print c0;print cores;print la;print "===MEM===";while((getline l<"/proc/meminfo")>0){if(l~/^(MemTotal|MemFree|MemAvailable|Buffers|Cached|SwapTotal|SwapFree):/)print l};close("/proc/meminfo");print "===NET===";while((getline l<"/proc/net/dev")>0){if(l~/:/)print l};close("/proc/net/dev");while((getline l<"/etc/passwd")>0){split(l,a,":");u[a[3]]=a[1]};close("/etc/passwd");print "===PROC==="} FNR==1{if(pid&&rss>0){st="";tk=0;if((getline st<("/proc/"pid"/stat"))>0){close("/proc/"pid"/stat");sub(/^.*\) /,"",st);split(st,sf," ");tk=sf[12]+sf[13]};print pid,usr,"T:"tk,rss,nm};pid="";usr="root";rss=0;nm=""} /^Pid:/{pid=$2} /^Uid:/{usr=($2 in u)?u[$2]:$2} /^VmRSS:/{rss=$2+0} /^Name:/{nm=$2} END{if(pid&&rss>0){st="";tk=0;if((getline st<("/proc/"pid"/stat"))>0){close("/proc/"pid"/stat");sub(/^.*\) /,"",st);split(st,sf," ");tk=sf[12]+sf[13]};print pid,usr,"T:"tk,rss,nm}}' /proc/[0-9]*/status 2>/dev/null; echo "===TZ==="; tz=$(readlink /etc/localtime 2>/dev/null); echo "${tz##*/zoneinfo/}"; echo "===DISK==="; df -P -k 2>/dev/null`
 
 type metricsTracker struct {
 	prevCPUTotal  uint64
@@ -54,8 +54,11 @@ func (mt *metricsTracker) parse(raw string) map[string]any {
 		osName = strings.TrimSpace(l[0])
 	}
 	timezone := "UTC"
-	if l := sections["TZ"]; len(l) > 0 && strings.TrimSpace(l[0]) != "" {
-		timezone = strings.TrimSpace(l[0])
+	if l := sections["TZ"]; len(l) > 0 {
+		tz := strings.TrimSpace(l[0])
+		if tz != "" && !strings.HasPrefix(tz, "/") {
+			timezone = tz
+		}
 	}
 	var uptimeSec uint64
 	if l := sections["UPTIME"]; len(l) > 0 {

@@ -1476,7 +1476,8 @@ export function App() {
     };
   }, []);
 
-  // Poll zero-intrusion system metrics every 1.5s for the active connected tab (skipped when metrics disabled)
+  // Poll ultra-lightweight system metrics sequentially every 3s (non-overlapping, paused when hidden or panel closed)
+  const metricsPanelVisible = isMobileOrTablet ? mobileTab === 'metrics' : showMetrics;
   useEffect(() => {
     const sid =
       features.metrics && activeTab?.status === 'connected'
@@ -1488,7 +1489,21 @@ export function App() {
     }
 
     let cancelled = false;
-    const poll = async () => {
+    let timer: ReturnType<typeof setTimeout> | null = null;
+
+    const scheduleNext = () => {
+      if (cancelled || !metricsPanelVisible) return;
+      timer = setTimeout(() => {
+        void runPoll();
+      }, 3000);
+    };
+
+    const runPoll = async () => {
+      if (cancelled) return;
+      if (typeof document !== 'undefined' && document.visibilityState === 'hidden') {
+        scheduleNext();
+        return;
+      }
       try {
         const data = await appTransport.fetchMetrics(sid);
         if (!cancelled) {
@@ -1548,16 +1563,17 @@ export function App() {
         }
       } catch {
         // ignore transient poll errors
+      } finally {
+        scheduleNext();
       }
     };
 
-    void poll();
-    const timer = setInterval(poll, 1500);
+    void runPoll();
     return () => {
       cancelled = true;
-      clearInterval(timer);
+      if (timer) clearTimeout(timer);
     };
-  }, [activeTab?.sessionId, activeTab?.status, features.metrics]);
+  }, [activeTab?.sessionId, activeTab?.status, features.metrics, metricsPanelVisible]);
 
   // On Web browser, require login before entering workspace (Desktop stays 100% free & offline)
   if (!isTauriRuntime() && !cloudUser) {
