@@ -2347,6 +2347,7 @@ export function RdpPane({
       }}
       onDragLeave={() => setDraggingFiles(false)}
       onDrop={(e) => void handleHtmlDrop(e)}
+      data-terminal-surface="true"
       className="relative flex h-full w-full flex-col overflow-hidden bg-[#05080f] outline-none select-none"
     >
       <input
@@ -2539,7 +2540,7 @@ export function RdpPane({
             <span className="max-w-[180px] truncate font-medium" style={{ color: '#f1f5f9' }}>
               {host.name}
             </span>
-            <span className="font-mono text-[10.5px]" style={{ color: '#64748b' }}>
+            <span className="shrink-0 whitespace-nowrap font-mono text-[10.5px]" style={{ color: '#94a3b8' }}>
               {desktopSize.width} × {desktopSize.height}
               {fitMode === 'fit' && viewportDims.width > 0 && desktopSize.width > 0
                 ? ` · ${Math.min(
@@ -2564,13 +2565,13 @@ export function RdpPane({
           </div>
 
           {/* Right: Motty-style controls (Ctrl+Alt+Del | 适应 | 100% | 分辨率 | 全屏 | 画质 | tools) */}
-          <div className="flex items-center gap-1">
+          <div className="flex shrink-0 items-center gap-1 whitespace-nowrap">
             {/* Ctrl+Alt+Del + extra combos dropdown */}
             <div className="relative flex items-center">
               <button
                 type="button"
                 onClick={() => sendCombo('ctrl_alt_del')}
-                className="rounded-l-md px-2 py-1 text-[11px] font-medium transition hover:bg-white/10"
+                className="whitespace-nowrap rounded-l-md px-2 py-1 text-[11px] font-medium transition hover:bg-white/10"
                 style={{ color: '#e2e8f0' }}
                 title="发送 Ctrl + Alt + Del"
               >
@@ -2623,11 +2624,11 @@ export function RdpPane({
             </div>
 
             {/* 适应 / 100% Segmented Buttons */}
-            <div className="flex items-center rounded-md bg-white/[0.06] p-0.5">
+            <div className="flex shrink-0 items-center rounded-md bg-white/[0.06] p-0.5">
               <button
                 type="button"
                 onClick={() => setFitMode('fit')}
-                className="rounded px-2 py-0.5 text-[11px] font-medium transition"
+                className="whitespace-nowrap rounded px-2 py-0.5 text-[11px] font-medium transition"
                 style={
                   fitMode === 'fit'
                     ? { backgroundColor: '#334155', color: '#ffffff' }
@@ -2639,7 +2640,7 @@ export function RdpPane({
               <button
                 type="button"
                 onClick={() => setFitMode('actual')}
-                className="rounded px-2 py-0.5 text-[11px] font-medium transition"
+                className="whitespace-nowrap rounded px-2 py-0.5 text-[11px] font-medium transition"
                 style={
                   fitMode === 'actual'
                     ? { backgroundColor: '#334155', color: '#ffffff' }
@@ -2659,7 +2660,7 @@ export function RdpPane({
                   setQualityMenuOpen(false);
                   setComboOpen(false);
                 }}
-                className="rounded-md px-2 py-1 text-[11px] font-medium transition hover:bg-white/10"
+                className="whitespace-nowrap rounded-md px-2 py-1 text-[11px] font-medium transition hover:bg-white/10"
                 style={{ color: resMenuOpen ? '#ffffff' : '#cbd5e1' }}
               >
                 分辨率
@@ -2763,7 +2764,7 @@ export function RdpPane({
             <button
               type="button"
               onClick={toggleFullscreen}
-              className="rounded-md px-2 py-1 text-[11px] font-medium transition hover:bg-white/10"
+              className="whitespace-nowrap rounded-md px-2 py-1 text-[11px] font-medium transition hover:bg-white/10"
               style={{ color: isFullscreen ? '#6ee7b7' : '#cbd5e1' }}
             >
               {isFullscreen ? '退出全屏' : '全屏'}
@@ -2778,7 +2779,7 @@ export function RdpPane({
                   setResMenuOpen(false);
                   setComboOpen(false);
                 }}
-                className="rounded-md px-2 py-1 text-[11px] font-medium transition hover:bg-white/10"
+                className="whitespace-nowrap rounded-md px-2 py-1 text-[11px] font-medium transition hover:bg-white/10"
                 style={{ color: qualityMenuOpen ? '#ffffff' : '#cbd5e1' }}
               >
                 画质
@@ -3222,7 +3223,12 @@ export function RdpPane({
                 <button
                   type="button"
                   onClick={onCloseTab}
-                  className="jelly-press flex items-center gap-1.5 rounded-lg border border-white/15 bg-white/10 px-4 py-2 text-xs font-medium text-slate-200 hover:bg-white/20"
+                  className="jelly-press flex items-center gap-1.5 rounded-lg border px-4 py-2 text-xs font-medium transition hover:brightness-110"
+                  style={{
+                    color: '#f8fafc',
+                    backgroundColor: 'rgba(51, 65, 85, 0.82)',
+                    borderColor: 'rgba(148, 163, 184, 0.45)',
+                  }}
                 >
                   <X className="h-3.5 w-3.5" />
                   <span>{status === 'connecting' ? '取消退出' : '退出'}</span>

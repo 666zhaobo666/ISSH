@@ -344,14 +344,30 @@ export function App() {
   const [splitLayout, setSplitLayout] = useState<WorkspaceLayoutId>('single');
   const [splitTabIds, setSplitTabIds] = useState<string[]>([]);
 
+  const fitSplitLayoutToCount = (
+    layout: WorkspaceLayoutId,
+    count: number
+  ): WorkspaceLayoutId => {
+    if (count <= 1) return 'single';
+    if (count === 2) {
+      if (layout === 'cols-3' || layout === 'main-right') return 'cols-2';
+      if (layout === 'main-bottom') return 'rows-2';
+    }
+    return layout;
+  };
+
   useEffect(() => {
     if (splitLayout === 'single' && splitTabIds.length === 0) return;
-    const valid = splitTabIds.filter((id) => tabs.some((t) => t.tabId === id));
+    const valid = splitTabIds.filter((id) =>
+      tabs.some((t) => t.tabId === id && t.host.protocol !== 'rdp')
+    );
     if (valid.length <= 1) {
       if (splitLayout !== 'single') setSplitLayout('single');
       if (splitTabIds.length > 0) setSplitTabIds([]);
-    } else if (valid.length !== splitTabIds.length) {
-      setSplitTabIds(valid);
+    } else {
+      const nextLayout = fitSplitLayoutToCount(splitLayout, valid.length);
+      if (nextLayout !== splitLayout) setSplitLayout(nextLayout);
+      if (valid.length !== splitTabIds.length) setSplitTabIds(valid);
     }
   }, [tabs, splitLayout, splitTabIds]);
 
@@ -1371,8 +1387,10 @@ export function App() {
   };
 
   const handleSplitActive = async (direction: 'cols-2' | 'rows-2') => {
-    if (!activeTab) return;
-    const validSplitIds = splitTabIds.filter((id) => tabs.some((t) => t.tabId === id));
+    if (!activeTab || activeTab.host.protocol === 'rdp') return;
+    const validSplitIds = splitTabIds.filter((id) =>
+      tabs.some((t) => t.tabId === id && t.host.protocol !== 'rdp')
+    );
     const isCurrentlyThisSplit = splitLayout === direction && validSplitIds.length >= 2;
 
     // Toggle OFF: close secondary split pane(s) and return to primary single view
@@ -1414,16 +1432,20 @@ export function App() {
     const createdIds: string[] = [];
     for (const target of targets) {
       if (target.kind === 'local') {
-        createdIds.push(await handleOpenLocalShell(target.shell));
-      } else {
-        createdIds.push(await handleConnect(target.host));
+        const tid = await handleOpenLocalShell(target.shell);
+        if (tid) createdIds.push(tid);
+      } else if ((target.host.protocol ?? 'ssh') !== 'rdp') {
+        const tid = await handleConnect(target.host);
+        if (tid) createdIds.push(tid);
       }
     }
     if (createdIds.length > 0) {
       setActiveTabId(createdIds[0]);
       setActiveView('terminal');
-      setSplitLayout(layout);
-      setSplitTabIds(layout === 'single' ? [] : createdIds);
+      const nextLayout =
+        layout === 'single' ? 'single' : fitSplitLayoutToCount(layout, createdIds.length);
+      setSplitLayout(nextLayout);
+      setSplitTabIds(nextLayout === 'single' ? [] : createdIds);
     }
   };
 
@@ -1682,6 +1704,19 @@ export function App() {
       if (timer) clearTimeout(timer);
     };
   }, [connectedSshPollKey, features.metrics]);
+
+  useEffect(() => {
+    void applyCloseToTrayToNative();
+  }, []);
+
+  // Keep mobile tab in sync when resizing browser window between Desktop and Phone/Tablet layouts
+  useEffect(() => {
+    if (!isMobileOrTablet) return;
+    if (activeView === 'docker') setMobileTab('docker');
+    else if (activeView === 'terminal') setMobileTab('terminal');
+    else if (activeView === 'commands') setMobileTab('commands');
+    else if (activeView === 'hosts') setMobileTab('hosts');
+  }, [isMobileOrTablet]);
 
   // On Web browser, require login before entering workspace (Desktop stays 100% free & offline)
   if (!isTauriRuntime() && !cloudUser) {
@@ -2097,13 +2132,9 @@ export function App() {
     );
   }
 
-  useEffect(() => {
-    void applyCloseToTrayToNative();
-  }, []);
-
   const validSplitTabIds =
     splitLayout !== 'single'
-      ? splitTabIds.filter((id) => tabs.some((t) => t.tabId === id))
+      ? splitTabIds.filter((id) => tabs.some((t) => t.tabId === id && t.host.protocol !== 'rdp'))
       : [];
   const isSplitActive = validSplitTabIds.length > 1;
 
@@ -3192,6 +3223,9 @@ export function App() {
                                       setSplitLayout('single');
                                       setSplitTabIds([]);
                                     } else {
+                                      setSplitLayout((prev) =>
+                                        fitSplitLayoutToCount(prev, remaining.length)
+                                      );
                                       setSplitTabIds(remaining);
                                     }
                                     if (activeTabId === tab.tabId && remaining[0]) {

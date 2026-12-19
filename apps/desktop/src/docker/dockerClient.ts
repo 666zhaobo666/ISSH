@@ -30,6 +30,8 @@ export interface DockerContainerInfo {
   memUsage: string;
   memPercent: number;
   netIo: string;
+  netRxTotalBytes: number;
+  netTxTotalBytes: number;
   netRxBytesPerSec?: number;
   netTxBytesPerSec?: number;
 }
@@ -103,7 +105,61 @@ export interface DockerRegistrySearchItem {
   name: string;
   description: string;
   starCount: number;
+  pullCount?: number;
   isOfficial: boolean;
+  logoUrl?: string;
+  hubUrl: string;
+}
+
+export interface DockerRegistrySearchPage {
+  count: number;
+  page: number;
+  pageSize: number;
+  results: DockerRegistrySearchItem[];
+}
+
+export function formatPullCount(n?: number): string {
+  if (n === undefined || n === null || !Number.isFinite(n)) return '--';
+  if (n >= 1_000_000_000) return `${(n / 1_000_000_000).toFixed(0)}B+`;
+  if (n >= 1_000_000) return `${(n / 1_000_000).toFixed(n >= 10_000_000 ? 0 : 1)}M+`;
+  if (n >= 10_000) return `${Math.floor(n / 1_000)}K+`;
+  if (n >= 1_000) return `${(n / 1_000).toFixed(1)}K`;
+  return String(n);
+}
+
+export function getDockerHubUrl(repoName: string, isOfficial?: boolean): string {
+  const clean = repoName.trim().replace(/^docker\.io\//, '');
+  if (clean.includes('.') && clean.includes('/')) {
+    // Third-party registry (e.g. ghcr.io/org/repo, quay.io/org/repo)
+    return `https://${clean}`;
+  }
+  if (isOfficial || !clean.includes('/')) {
+    return `https://hub.docker.com/_/${clean.replace(/^library\//, '')}`;
+  }
+  return `https://hub.docker.com/r/${clean}`;
+}
+
+export function parseHumanBytes(raw: string): number {
+  const m = raw.trim().match(/^([\d.]+)\s*([a-zA-Z]+)$/);
+  if (!m) return 0;
+  const val = parseFloat(m[1]);
+  if (!Number.isFinite(val)) return 0;
+  const u = m[2].toLowerCase();
+  if (u === 'b') return val;
+  if (u === 'kb' || u === 'kib') return val * 1024;
+  if (u === 'mb' || u === 'mib') return val * 1024 * 1024;
+  if (u === 'gb' || u === 'gib') return val * 1024 * 1024 * 1024;
+  if (u === 'tb' || u === 'tib') return val * 1024 * 1024 * 1024 * 1024;
+  return val;
+}
+
+export function parseNetIoBytes(netIo: string): { rx: number; tx: number } {
+  if (!netIo || !netIo.includes('/')) return { rx: 0, tx: 0 };
+  const [rxPart, txPart] = netIo.split('/');
+  return {
+    rx: parseHumanBytes(rxPart ?? ''),
+    tx: parseHumanBytes(txPart ?? ''),
+  };
 }
 
 export interface DockerProxyConfig {
@@ -362,6 +418,7 @@ ${statsPart}`;
       const m = c.Labels.match(/com\.docker\.compose\.project=([^,]+)/);
       if (m) project = m[1];
     }
+    const netBytes = parseNetIoBytes(st?.NetIO || '');
     return {
       id: c.ID,
       name: cleanName || c.ID.slice(0, 12),
@@ -375,6 +432,8 @@ ${statsPart}`;
       memUsage: st?.MemUsage ? st.MemUsage.split('/')[0].trim() : '',
       memPercent: parsePercent(st?.MemPerc),
       netIo: st?.NetIO || '',
+      netRxTotalBytes: netBytes.rx,
+      netTxTotalBytes: netBytes.tx,
     };
   });
 }
@@ -652,13 +711,85 @@ export async function searchDockerRegistry(
   transport: AppSshTransport,
   sessionId: string,
   cmdPrefix: string,
-  query: string
-): Promise<DockerRegistrySearchItem[]> {
+  query: string,
+  page = 1,
+  pageSize = 20
+): Promise<DockerRegistrySearchPage> {
   const q = query.trim();
-  if (!q) return [];
+  const safePage = Math.max(1, Math.floor(page));
+  const safeSize = Math.max(10, Math.min(100, Math.floor(pageSize)));
+
+  // 1. Prefer Docker Hub v2 Search API executed via the target SSH host (no browser CORS,
+  //    returns full total count for pagination, pull_count, full description, and icons).
+  const apiUrl = q
+    ? `https://hub.docker.com/v2/search/repositories/?query=${encodeURIComponent(q)}&page=${safePage}&page_size=${safeSize}`
+    : `https://hub.docker.com/v2/repositories/library/?page=${safePage}&page_size=${safeSize}&ordering=-pull_count`;
+
+  const fetchCmd = `
+if command -v curl >/dev/null 2>&1; then
+  curl -fsSL --max-time 12 ${shQuote(apiUrl)} 2>/dev/null
+elif command -v wget >/dev/null 2>&1; then
+  wget -qO- --timeout=12 ${shQuote(apiUrl)} 2>/dev/null
+fi`;
+
+  try {
+    const apiRes = await transport.exec(sessionId, fetchCmd, { timeoutMs: 16_000 });
+    const raw = apiRes.stdout.trim();
+    if (raw.startsWith('{')) {
+      const parsed = JSON.parse(raw) as {
+        count?: number;
+        results?: Array<{
+          repo_name?: string;
+          name?: string;
+          namespace?: string;
+          short_description?: string;
+          description?: string;
+          star_count?: number;
+          pull_count?: number;
+          is_official?: boolean;
+          logo_url?: { small?: string; large?: string } | string;
+        }>;
+      };
+      if (Array.isArray(parsed.results)) {
+        const results: DockerRegistrySearchItem[] = parsed.results.map((r) => {
+          const isOfficial = Boolean(r.is_official) || r.namespace === 'library';
+          const name =
+            r.repo_name ||
+            (r.namespace && r.namespace !== 'library' ? `${r.namespace}/${r.name}` : r.name) ||
+            '';
+          const logoUrl =
+            typeof r.logo_url === 'string'
+              ? r.logo_url
+              : r.logo_url?.small || r.logo_url?.large || undefined;
+          return {
+            name,
+            description: r.short_description || r.description || '',
+            starCount: Number(r.star_count) || 0,
+            pullCount: typeof r.pull_count === 'number' ? r.pull_count : undefined,
+            isOfficial,
+            logoUrl,
+            hubUrl: getDockerHubUrl(name, isOfficial),
+          };
+        });
+        return {
+          count: typeof parsed.count === 'number' ? parsed.count : results.length,
+          page: safePage,
+          pageSize: safeSize,
+          results,
+        };
+      }
+    }
+  } catch {
+    // Fall back to `docker search` below
+  }
+
+  // 2. Fallback: native `docker search` CLI
+  if (!q) {
+    return { count: 0, page: 1, pageSize: safeSize, results: [] };
+  }
   const res = await transport.exec(
     sessionId,
-    `export PATH="/usr/local/bin:/usr/sbin:/sbin:$PATH"; ${cmdPrefix} search --limit 30 --format '{{json .}}' ${shQuote(q)}`,
+    `export PATH="/usr/local/bin:/usr/sbin:/sbin:$PATH"; ${cmdPrefix} search --no-trunc --limit 100 --format '{{json .}}' ${shQuote(q)}`,
     { timeoutMs: 25_000 }
   );
   interface RawSearch {
@@ -667,12 +798,61 @@ export async function searchDockerRegistry(
     StarCount: string | number;
     IsOfficial: string | boolean;
   }
-  return parseJsonLines<RawSearch>(res.stdout).map((item) => ({
-    name: item.Name,
-    description: item.Description ?? '',
-    starCount: Number(item.StarCount) || 0,
-    isOfficial: item.IsOfficial === true || item.IsOfficial === '[OK]' || item.IsOfficial === 'true',
-  }));
+  const all = parseJsonLines<RawSearch>(res.stdout).map((item) => {
+    const isOfficial =
+      item.IsOfficial === true || item.IsOfficial === '[OK]' || item.IsOfficial === 'true';
+    return {
+      name: item.Name,
+      description: item.Description ?? '',
+      starCount: Number(item.StarCount) || 0,
+      isOfficial,
+      hubUrl: getDockerHubUrl(item.Name, isOfficial),
+    };
+  });
+  const start = (safePage - 1) * safeSize;
+  return {
+    count: all.length,
+    page: safePage,
+    pageSize: safeSize,
+    results: all.slice(start, start + safeSize),
+  };
+}
+
+/**
+ * Fetches available tags for a Docker Hub repository via the target SSH host,
+ * ordered by most recently updated (up to 100 tags).
+ */
+export async function fetchDockerImageTags(
+  transport: AppSshTransport,
+  sessionId: string,
+  repoName: string
+): Promise<string[]> {
+  const clean = repoName.trim().replace(/^docker\.io\//, '');
+  if (!clean) return ['latest'];
+  const [ns, repo] = clean.includes('/')
+    ? [clean.split('/')[0], clean.split('/').slice(1).join('/')]
+    : ['library', clean];
+  const url = `https://hub.docker.com/v2/repositories/${encodeURIComponent(ns)}/${encodeURIComponent(repo)}/tags?page_size=100&ordering=last_updated`;
+  const cmd = `
+if command -v curl >/dev/null 2>&1; then
+  curl -fsSL --max-time 12 ${shQuote(url)} 2>/dev/null
+elif command -v wget >/dev/null 2>&1; then
+  wget -qO- --timeout=12 ${shQuote(url)} 2>/dev/null
+fi`;
+  try {
+    const res = await transport.exec(sessionId, cmd, { timeoutMs: 15_000 });
+    const raw = res.stdout.trim();
+    if (raw.startsWith('{')) {
+      const parsed = JSON.parse(raw) as { results?: Array<{ name?: string }> };
+      const tags = (parsed.results ?? [])
+        .map((t) => t.name)
+        .filter((n): n is string => Boolean(n));
+      if (tags.length > 0) return tags;
+    }
+  } catch {
+    // ignore
+  }
+  return ['latest'];
 }
 
 export async function readDaemonMirrors(

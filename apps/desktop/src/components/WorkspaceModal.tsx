@@ -140,10 +140,11 @@ export function WorkspaceModal({
   );
   const filteredHosts = hosts.filter(
     (h) =>
-      !q ||
-      h.name.toLowerCase().includes(q) ||
-      h.host.toLowerCase().includes(q) ||
-      h.username.toLowerCase().includes(q)
+      (h.protocol ?? 'ssh') !== 'rdp' &&
+      (!q ||
+        h.name.toLowerCase().includes(q) ||
+        h.host.toLowerCase().includes(q) ||
+        h.username.toLowerCase().includes(q))
   );
 
   const toggleKey = (key: string) => {
