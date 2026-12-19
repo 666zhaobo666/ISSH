@@ -1,0 +1,806 @@
+import type { AppSshTransport } from '../transport';
+
+export function shQuote(s: string): string {
+  return `'${s.replace(/'/g, "'\\''")}'`;
+}
+
+export interface DockerEnvStatus {
+  installed: boolean;
+  running: boolean;
+  hasPermission: boolean;
+  /** Either "docker" or "sudo -n docker" */
+  cmdPrefix: string;
+  dockerRootDir: string;
+  serverVersion: string;
+  autoStartEnabled: boolean | null;
+  hasSystemd: boolean;
+  error?: string;
+}
+
+export interface DockerContainerInfo {
+  id: string;
+  name: string;
+  image: string;
+  state: string; // running | exited | created | paused | restarting | dead
+  status: string; // e.g. "Up 3 days", "Exited (1) 2 hours ago"
+  ports: string;
+  project?: string;
+  createdAt: string;
+  cpuPercent: number;
+  memUsage: string;
+  memPercent: number;
+  netIo: string;
+  netRxBytesPerSec?: number;
+  netTxBytesPerSec?: number;
+}
+
+export interface DockerComposeProject {
+  name: string;
+  status: string;
+  configFiles: string;
+  containerCount: number;
+  running: boolean;
+  failed: boolean;
+}
+
+export interface DockerImageInfo {
+  id: string;
+  repository: string;
+  tag: string;
+  size: string;
+  createdSince: string;
+  createdAt: string;
+  inUse: boolean;
+}
+
+export interface DockerNetworkInfo {
+  id: string;
+  name: string;
+  driver: string;
+  scope: string;
+  subnet: string;
+  gateway: string;
+  containers: Array<{ id: string; name: string; ipv4: string }>;
+}
+
+export interface DockerPortMapping {
+  hostIp: string;
+  hostPort: string;
+  containerPort: string;
+  protocol: 'tcp' | 'udp';
+}
+
+export interface DockerMountMapping {
+  source: string;
+  destination: string;
+  readOnly: boolean;
+}
+
+export interface DockerEnvVar {
+  key: string;
+  value: string;
+}
+
+export interface DockerContainerDetail {
+  id: string;
+  name: string;
+  image: string;
+  state: string;
+  status: string;
+  created: string;
+  restartPolicy: string;
+  networkMode: string;
+  privileged: boolean;
+  ports: DockerPortMapping[];
+  mounts: DockerMountMapping[];
+  env: DockerEnvVar[];
+  cmd: string[];
+  entrypoint: string[];
+  workingDir: string;
+}
+
+export interface DockerRegistrySearchItem {
+  name: string;
+  description: string;
+  starCount: number;
+  isOfficial: boolean;
+}
+
+export interface DockerProxyConfig {
+  enabled: boolean;
+  httpProxy: string;
+  httpsProxy: string;
+  noProxy: string;
+}
+
+export interface ParsedDockerInstallCommand {
+  normalizedCommand: string;
+  kind: 'run' | 'pull' | 'compose' | 'other';
+  summary: string;
+}
+
+/**
+ * Normalizes a pasted single-line or multi-line Docker command (supporting `\` continuations,
+ * CRLF, indentation, and multiple sequential lines) into an executable shell command.
+ */
+export function normalizeDockerCommand(raw: string): ParsedDockerInstallCommand {
+  const cleaned = raw
+    .replace(/\r\n/g, '\n')
+    .replace(/\r/g, '\n')
+    .replace(/\\[ \t]+\n/g, '\\\n')
+    .trim();
+
+  if (!cleaned) {
+    return { normalizedCommand: '', kind: 'other', summary: '' };
+  }
+
+  // Collapse backslash-newline continuations outside single quotes
+  let out = '';
+  let inSingle = false;
+  let inDouble = false;
+  for (let i = 0; i < cleaned.length; i += 1) {
+    const ch = cleaned[i];
+    if (ch === "'" && !inDouble) {
+      inSingle = !inSingle;
+      out += ch;
+      continue;
+    }
+    if (ch === '"' && !inSingle) {
+      inDouble = !inDouble;
+      out += ch;
+      continue;
+    }
+    if (ch === '\\' && !inSingle && cleaned[i + 1] === '\n') {
+      i += 1;
+      while (i + 1 < cleaned.length && (cleaned[i + 1] === ' ' || cleaned[i + 1] === '\t')) {
+        i += 1;
+      }
+      if (!inDouble && out.length > 0 && !/\s$/.test(out)) {
+        out += ' ';
+      }
+      continue;
+    }
+    out += ch;
+  }
+
+  const normalizedCommand = out
+    .split('\n')
+    .map((l) => l.trim())
+    .filter(Boolean)
+    .join(' && ');
+
+  const lower = normalizedCommand.toLowerCase();
+  let kind: ParsedDockerInstallCommand['kind'] = 'other';
+  if (/\bdocker\s+run\b/.test(lower)) kind = 'run';
+  else if (/\bdocker\s+pull\b/.test(lower)) kind = 'pull';
+  else if (/\bdocker[\s-]+compose\b/.test(lower)) kind = 'compose';
+
+  const nameMatch = normalizedCommand.match(/--name(?:=|\s+)([^\s'"]+)/);
+  const summary =
+    kind === 'run'
+      ? nameMatch
+        ? `docker run (${nameMatch[1]})`
+        : 'docker run'
+      : kind === 'pull'
+        ? 'docker pull'
+        : kind === 'compose'
+          ? 'docker compose'
+          : 'shell command';
+
+  return { normalizedCommand, kind, summary };
+}
+
+function parseJsonLines<T>(raw: string): T[] {
+  const out: T[] = [];
+  for (const line of raw.split('\n')) {
+    const trimmed = line.trim();
+    if (!trimmed || !trimmed.startsWith('{')) continue;
+    try {
+      out.push(JSON.parse(trimmed) as T);
+    } catch {
+      // ignore malformed line
+    }
+  }
+  return out;
+}
+
+function parsePercent(s?: string): number {
+  if (!s) return 0;
+  const n = parseFloat(s.replace('%', '').trim());
+  return Number.isFinite(n) ? n : 0;
+}
+
+/**
+ * Probe Docker installation, daemon running state, permissions, systemd autostart, and data-root.
+ */
+export async function probeDockerEnv(
+  transport: AppSshTransport,
+  sessionId: string
+): Promise<DockerEnvStatus> {
+  const script = `
+export PATH="/usr/local/bin:/usr/sbin:/sbin:$PATH"
+if ! command -v docker >/dev/null 2>&1; then
+  echo "__ISSH_NO_DOCKER__"
+  exit 0
+fi
+echo "__ISSH_HAS_DOCKER__"
+if command -v systemctl >/dev/null 2>&1; then
+  echo "__SYS_HAS_SYSTEMD__=1"
+  echo "__SYS_ACTIVE__=$(systemctl is-active docker 2>/dev/null || echo unknown)"
+  echo "__SYS_ENABLED__=$(systemctl is-enabled docker 2>/dev/null || echo unknown)"
+else
+  echo "__SYS_HAS_SYSTEMD__=0"
+fi
+if docker info --format '{{.ServerVersion}}|{{.DockerRootDir}}' >/tmp/.issh_dinfo 2>/tmp/.issh_derr; then
+  echo "__PREFIX__=docker"
+  echo "__INFO__=$(cat /tmp/.issh_dinfo)"
+elif sudo -n docker info --format '{{.ServerVersion}}|{{.DockerRootDir}}' >/tmp/.issh_dinfo 2>/tmp/.issh_derr; then
+  echo "__PREFIX__=sudo -n docker"
+  echo "__INFO__=$(cat /tmp/.issh_dinfo)"
+else
+  echo "__PREFIX__=docker"
+  echo "__ERR__=$(tr '\\n' ' ' < /tmp/.issh_derr)"
+fi
+rm -f /tmp/.issh_dinfo /tmp/.issh_derr 2>/dev/null || true
+`;
+  const res = await transport.exec(sessionId, script, { timeoutMs: 12_000 });
+  const out = res.stdout;
+
+  if (out.includes('__ISSH_NO_DOCKER__') || !out.includes('__ISSH_HAS_DOCKER__')) {
+    return {
+      installed: false,
+      running: false,
+      hasPermission: false,
+      cmdPrefix: 'docker',
+      dockerRootDir: '',
+      serverVersion: '',
+      autoStartEnabled: null,
+      hasSystemd: false,
+    };
+  }
+
+  const getVal = (key: string): string => {
+    const m = out.match(new RegExp(`^${key}=(.*)$`, 'm'));
+    return m ? m[1].trim() : '';
+  };
+
+  const hasSystemd = getVal('__SYS_HAS_SYSTEMD__') === '1';
+  const sysActive = getVal('__SYS_ACTIVE__');
+  const sysEnabled = getVal('__SYS_ENABLED__');
+  const cmdPrefix = getVal('__PREFIX__') || 'docker';
+  const infoLine = getVal('__INFO__');
+  const errLine = getVal('__ERR__');
+
+  const autoStartEnabled = hasSystemd
+    ? sysEnabled === 'enabled'
+      ? true
+      : sysEnabled === 'disabled'
+        ? false
+        : null
+    : null;
+
+  if (infoLine) {
+    const [serverVersion = '', dockerRootDir = ''] = infoLine.split('|');
+    return {
+      installed: true,
+      running: true,
+      hasPermission: true,
+      cmdPrefix,
+      dockerRootDir,
+      serverVersion,
+      autoStartEnabled,
+      hasSystemd,
+    };
+  }
+
+  const isPermErr = /permission denied/i.test(errLine);
+  const isStopped =
+    sysActive === 'inactive' ||
+    sysActive === 'dead' ||
+    /cannot connect to the docker daemon|is the docker daemon running/i.test(errLine);
+
+  return {
+    installed: true,
+    running: !isStopped && !isPermErr,
+    hasPermission: !isPermErr,
+    cmdPrefix,
+    dockerRootDir: '',
+    serverVersion: '',
+    autoStartEnabled,
+    hasSystemd,
+    error: errLine || undefined,
+  };
+}
+
+export async function listContainers(
+  transport: AppSshTransport,
+  sessionId: string,
+  cmdPrefix: string,
+  includeStats = true
+): Promise<DockerContainerInfo[]> {
+  const statsPart = includeStats
+    ? `echo "===STATS==="; ${cmdPrefix} stats --no-stream --format '{{json .}}' 2>/dev/null || true`
+    : '';
+  const cmd = `export PATH="/usr/local/bin:/usr/sbin:/sbin:$PATH"
+echo "===PS==="
+${cmdPrefix} ps -a --no-trunc --format '{{json .}}' 2>/dev/null
+${statsPart}`;
+
+  const res = await transport.exec(sessionId, cmd, { timeoutMs: 20_000 });
+  const [psPart = '', statsRaw = ''] = res.stdout.split('===STATS===');
+
+  interface RawPs {
+    ID: string;
+    Names: string;
+    Image: string;
+    State: string;
+    Status: string;
+    Ports: string;
+    Labels: string;
+    CreatedAt: string;
+  }
+  interface RawStat {
+    ID: string;
+    Name: string;
+    CPUPerc: string;
+    MemUsage: string;
+    MemPerc: string;
+    NetIO: string;
+  }
+
+  const statsMap = new Map<string, RawStat>();
+  for (const st of parseJsonLines<RawStat>(statsRaw)) {
+    if (st.Name) statsMap.set(st.Name.replace(/^\//, ''), st);
+    if (st.ID) statsMap.set(st.ID.slice(0, 12), st);
+  }
+
+  return parseJsonLines<RawPs>(psPart).map((c) => {
+    const cleanName = (c.Names || '').replace(/^\//, '');
+    const st = statsMap.get(cleanName) ?? statsMap.get((c.ID || '').slice(0, 12));
+    let project: string | undefined;
+    if (c.Labels) {
+      const m = c.Labels.match(/com\.docker\.compose\.project=([^,]+)/);
+      if (m) project = m[1];
+    }
+    return {
+      id: c.ID,
+      name: cleanName || c.ID.slice(0, 12),
+      image: c.Image,
+      state: (c.State || '').toLowerCase(),
+      status: c.Status || '',
+      ports: c.Ports || '',
+      project,
+      createdAt: c.CreatedAt || '',
+      cpuPercent: parsePercent(st?.CPUPerc),
+      memUsage: st?.MemUsage ? st.MemUsage.split('/')[0].trim() : '',
+      memPercent: parsePercent(st?.MemPerc),
+      netIo: st?.NetIO || '',
+    };
+  });
+}
+
+export async function listComposeProjects(
+  transport: AppSshTransport,
+  sessionId: string,
+  cmdPrefix: string
+): Promise<DockerComposeProject[]> {
+  const cmd = `export PATH="/usr/local/bin:/usr/sbin:/sbin:$PATH"
+${cmdPrefix} compose ls -a --format json 2>/dev/null || echo "[]"`;
+  const res = await transport.exec(sessionId, cmd, { timeoutMs: 12_000 });
+  const trimmed = res.stdout.trim();
+  try {
+    const parsed = JSON.parse(trimmed) as Array<{
+      Name?: string;
+      Status?: string;
+      ConfigFiles?: string;
+    }>;
+    if (!Array.isArray(parsed)) return [];
+    return parsed.map((p) => {
+      const status = p.Status ?? '';
+      const runningMatch = status.match(/running\((\d+)\)/i);
+      const exitedMatch = status.match(/exited\((\d+)\)/i);
+      const count =
+        (runningMatch ? Number(runningMatch[1]) : 0) +
+        (exitedMatch ? Number(exitedMatch[1]) : 0);
+      const running = /running/i.test(status) && !/exited|dead/i.test(status);
+      const failed = /dead|error|restarting/i.test(status);
+      return {
+        name: p.Name ?? 'unknown',
+        status,
+        configFiles: p.ConfigFiles ?? '',
+        containerCount: count,
+        running,
+        failed,
+      };
+    });
+  } catch {
+    return [];
+  }
+}
+
+export async function listImages(
+  transport: AppSshTransport,
+  sessionId: string,
+  cmdPrefix: string,
+  containers: DockerContainerInfo[]
+): Promise<DockerImageInfo[]> {
+  const cmd = `export PATH="/usr/local/bin:/usr/sbin:/sbin:$PATH"
+${cmdPrefix} images --format '{{json .}}' 2>/dev/null`;
+  const res = await transport.exec(sessionId, cmd, { timeoutMs: 12_000 });
+
+  interface RawImg {
+    ID: string;
+    Repository: string;
+    Tag: string;
+    Size: string;
+    CreatedSince: string;
+    CreatedAt: string;
+  }
+
+  const usedImages = new Set(containers.map((c) => c.image));
+  return parseJsonLines<RawImg>(res.stdout).map((img) => {
+    const fullName =
+      img.Tag && img.Tag !== '<none>' ? `${img.Repository}:${img.Tag}` : img.Repository;
+    const inUse =
+      usedImages.has(fullName) ||
+      usedImages.has(img.Repository) ||
+      usedImages.has(img.ID);
+    return {
+      id: img.ID,
+      repository: img.Repository,
+      tag: img.Tag,
+      size: img.Size,
+      createdSince: img.CreatedSince,
+      createdAt: img.CreatedAt,
+      inUse,
+    };
+  });
+}
+
+export async function listNetworks(
+  transport: AppSshTransport,
+  sessionId: string,
+  cmdPrefix: string
+): Promise<DockerNetworkInfo[]> {
+  const cmd = `export PATH="/usr/local/bin:/usr/sbin:/sbin:$PATH"
+ids=$(${cmdPrefix} network ls -q 2>/dev/null)
+if [ -n "$ids" ]; then
+  ${cmdPrefix} network inspect $ids 2>/dev/null
+else
+  echo "[]"
+fi`;
+  const res = await transport.exec(sessionId, cmd, { timeoutMs: 15_000 });
+  try {
+    const arr = JSON.parse(res.stdout.trim()) as Array<{
+      Id?: string;
+      Name?: string;
+      Driver?: string;
+      Scope?: string;
+      IPAM?: { Config?: Array<{ Subnet?: string; Gateway?: string }> };
+      Containers?: Record<string, { Name?: string; IPv4Address?: string }>;
+    }>;
+    if (!Array.isArray(arr)) return [];
+    return arr.map((n) => {
+      const cfg = n.IPAM?.Config?.[0];
+      const containers = Object.entries(n.Containers ?? {}).map(([cid, info]) => ({
+        id: cid.slice(0, 12),
+        name: info.Name ?? cid.slice(0, 12),
+        ipv4: (info.IPv4Address ?? '').split('/')[0],
+      }));
+      return {
+        id: (n.Id ?? '').slice(0, 12),
+        name: n.Name ?? '',
+        driver: n.Driver ?? '--',
+        scope: n.Scope ?? 'local',
+        subnet: cfg?.Subnet ?? '',
+        gateway: cfg?.Gateway ?? '',
+        containers,
+      };
+    });
+  } catch {
+    return [];
+  }
+}
+
+export async function inspectContainer(
+  transport: AppSshTransport,
+  sessionId: string,
+  cmdPrefix: string,
+  containerId: string
+): Promise<DockerContainerDetail> {
+  const res = await transport.exec(
+    sessionId,
+    `export PATH="/usr/local/bin:/usr/sbin:/sbin:$PATH"; ${cmdPrefix} inspect ${shQuote(containerId)}`,
+    { timeoutMs: 12_000 }
+  );
+  const arr = JSON.parse(res.stdout.trim()) as Array<Record<string, unknown>>;
+  const item = arr[0];
+  if (!item) throw new Error('Container inspect returned empty');
+
+  const cfg = (item.Config ?? {}) as Record<string, unknown>;
+  const hostCfg = (item.HostConfig ?? {}) as Record<string, unknown>;
+  const stateObj = (item.State ?? {}) as Record<string, unknown>;
+
+  const ports: DockerPortMapping[] = [];
+  const pb = (hostCfg.PortBindings ?? {}) as Record<
+    string,
+    Array<{ HostIp?: string; HostPort?: string }> | null
+  >;
+  for (const [key, bindings] of Object.entries(pb)) {
+    const [containerPort, protoRaw = 'tcp'] = key.split('/');
+    const protocol: 'tcp' | 'udp' = protoRaw === 'udp' ? 'udp' : 'tcp';
+    for (const b of bindings ?? []) {
+      ports.push({
+        hostIp: b.HostIp ?? '',
+        hostPort: b.HostPort ?? '',
+        containerPort,
+        protocol,
+      });
+    }
+  }
+
+  const mounts: DockerMountMapping[] = [];
+  const rawMounts = (item.Mounts ?? []) as Array<{
+    Source?: string;
+    Destination?: string;
+    RW?: boolean;
+  }>;
+  for (const m of rawMounts) {
+    if (m.Source && m.Destination) {
+      mounts.push({
+        source: m.Source,
+        destination: m.Destination,
+        readOnly: m.RW === false,
+      });
+    }
+  }
+
+  const env: DockerEnvVar[] = ((cfg.Env ?? []) as string[]).map((line) => {
+    const idx = line.indexOf('=');
+    return idx === -1
+      ? { key: line, value: '' }
+      : { key: line.slice(0, idx), value: line.slice(idx + 1) };
+  });
+
+  const restartObj = (hostCfg.RestartPolicy ?? {}) as { Name?: string };
+
+  return {
+    id: String(item.Id ?? containerId),
+    name: String(item.Name ?? '').replace(/^\//, ''),
+    image: String(cfg.Image ?? ''),
+    state: String(stateObj.Status ?? ''),
+    status: stateObj.Running ? 'running' : String(stateObj.Status ?? 'exited'),
+    created: String(item.Created ?? ''),
+    restartPolicy: restartObj.Name || 'no',
+    networkMode: String(hostCfg.NetworkMode ?? 'default'),
+    privileged: Boolean(hostCfg.Privileged),
+    ports,
+    mounts,
+    env,
+    cmd: Array.isArray(cfg.Cmd) ? (cfg.Cmd as string[]) : [],
+    entrypoint: Array.isArray(cfg.Entrypoint) ? (cfg.Entrypoint as string[]) : [],
+    workingDir: String(cfg.WorkingDir ?? ''),
+  };
+}
+
+/**
+ * Generates a safe shell script that backs up the old container by renaming it,
+ * launches the newly configured container, removes the backup on success,
+ * or rolls back to the old container if `docker run` fails.
+ */
+export function buildSafeRebuildCommand(
+  cmdPrefix: string,
+  oldName: string,
+  next: DockerContainerDetail
+): string {
+  const backupName = `${oldName}-issh-bak-${Date.now().toString(36)}`;
+  const args: string[] = [`${cmdPrefix} run -d`, `--name ${shQuote(next.name)}`];
+
+  if (next.restartPolicy && next.restartPolicy !== 'no') {
+    args.push(`--restart ${shQuote(next.restartPolicy)}`);
+  }
+  if (next.networkMode && next.networkMode !== 'default' && next.networkMode !== 'bridge') {
+    args.push(`--network ${shQuote(next.networkMode)}`);
+  }
+  if (next.privileged) {
+    args.push('--privileged');
+  }
+  if (next.workingDir.trim()) {
+    args.push(`-w ${shQuote(next.workingDir.trim())}`);
+  }
+  for (const p of next.ports) {
+    if (!p.containerPort.trim()) continue;
+    const hostPart = p.hostPort.trim()
+      ? p.hostIp.trim()
+        ? `${p.hostIp.trim()}:${p.hostPort.trim()}:`
+        : `${p.hostPort.trim()}:`
+      : '';
+    args.push(`-p ${shQuote(`${hostPart}${p.containerPort.trim()}/${p.protocol}`)}`);
+  }
+  for (const m of next.mounts) {
+    if (!m.source.trim() || !m.destination.trim()) continue;
+    const ro = m.readOnly ? ':ro' : '';
+    args.push(`-v ${shQuote(`${m.source.trim()}:${m.destination.trim()}${ro}`)}`);
+  }
+  for (const e of next.env) {
+    if (!e.key.trim()) continue;
+    args.push(`-e ${shQuote(`${e.key.trim()}=${e.value}`)}`);
+  }
+  args.push(shQuote(next.image));
+  for (const c of next.cmd) {
+    args.push(shQuote(c));
+  }
+
+  const runCmd = args.join(' ');
+  return [
+    `${cmdPrefix} stop ${shQuote(oldName)} 2>/dev/null || true`,
+    `${cmdPrefix} rename ${shQuote(oldName)} ${shQuote(backupName)}`,
+    `if ${runCmd}; then`,
+    `  ${cmdPrefix} rm -f ${shQuote(backupName)} >/dev/null 2>&1 || true`,
+    `  echo "[ISSH] Container rebuilt successfully."`,
+    `else`,
+    `  echo "[ISSH] Rebuild failed, rolling back to previous container..."`,
+    `  ${cmdPrefix} rm -f ${shQuote(next.name)} >/dev/null 2>&1 || true`,
+    `  ${cmdPrefix} rename ${shQuote(backupName)} ${shQuote(oldName)}`,
+    `  ${cmdPrefix} start ${shQuote(oldName)} >/dev/null 2>&1 || true`,
+    `  exit 1`,
+    `fi`,
+  ].join('\n');
+}
+
+export async function searchDockerRegistry(
+  transport: AppSshTransport,
+  sessionId: string,
+  cmdPrefix: string,
+  query: string
+): Promise<DockerRegistrySearchItem[]> {
+  const q = query.trim();
+  if (!q) return [];
+  const res = await transport.exec(
+    sessionId,
+    `export PATH="/usr/local/bin:/usr/sbin:/sbin:$PATH"; ${cmdPrefix} search --limit 30 --format '{{json .}}' ${shQuote(q)}`,
+    { timeoutMs: 25_000 }
+  );
+  interface RawSearch {
+    Name: string;
+    Description: string;
+    StarCount: string | number;
+    IsOfficial: string | boolean;
+  }
+  return parseJsonLines<RawSearch>(res.stdout).map((item) => ({
+    name: item.Name,
+    description: item.Description ?? '',
+    starCount: Number(item.StarCount) || 0,
+    isOfficial: item.IsOfficial === true || item.IsOfficial === '[OK]' || item.IsOfficial === 'true',
+  }));
+}
+
+export async function readDaemonMirrors(
+  transport: AppSshTransport,
+  sessionId: string
+): Promise<string[]> {
+  const res = await transport.exec(
+    sessionId,
+    `cat /etc/docker/daemon.json 2>/dev/null || sudo -n cat /etc/docker/daemon.json 2>/dev/null || echo "{}"`,
+    { timeoutMs: 10_000 }
+  );
+  try {
+    const parsed = JSON.parse(res.stdout.trim() || '{}') as {
+      'registry-mirrors'?: unknown;
+    };
+    if (Array.isArray(parsed['registry-mirrors'])) {
+      return parsed['registry-mirrors'].filter((v): v is string => typeof v === 'string');
+    }
+  } catch {
+    // ignore malformed json
+  }
+  return [];
+}
+
+export async function writeDaemonMirrors(
+  transport: AppSshTransport,
+  sessionId: string,
+  mirrors: string[],
+  restartDaemon: boolean
+): Promise<{ ok: boolean; output: string }> {
+  const readRes = await transport.exec(
+    sessionId,
+    `cat /etc/docker/daemon.json 2>/dev/null || sudo -n cat /etc/docker/daemon.json 2>/dev/null || echo "{}"`,
+    { timeoutMs: 10_000 }
+  );
+  let doc: Record<string, unknown> = {};
+  try {
+    const parsed = JSON.parse(readRes.stdout.trim() || '{}');
+    if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+      doc = parsed as Record<string, unknown>;
+    }
+  } catch {
+    doc = {};
+  }
+
+  const clean = mirrors.map((m) => m.trim()).filter(Boolean);
+  if (clean.length > 0) {
+    doc['registry-mirrors'] = clean;
+  } else {
+    delete doc['registry-mirrors'];
+  }
+
+  const nextJson = JSON.stringify(doc, null, 2) + '\n';
+  const b64 = btoa(unescape(encodeURIComponent(nextJson)));
+  const restartCmd = restartDaemon
+    ? `&& (systemctl restart docker 2>&1 || sudo -n systemctl restart docker 2>&1 || service docker restart 2>&1)`
+    : '';
+  const script = `
+SUDO=""; [ "$(id -u)" != "0" ] && SUDO="sudo -n"
+$SUDO mkdir -p /etc/docker
+[ -f /etc/docker/daemon.json ] && $SUDO cp /etc/docker/daemon.json /etc/docker/daemon.json.issh.bak
+printf '%s' ${shQuote(b64)} | base64 -d | $SUDO tee /etc/docker/daemon.json >/dev/null ${restartCmd}
+`;
+  const res = await transport.exec(sessionId, script, { timeoutMs: 30_000 });
+  return {
+    ok: res.exitCode === 0,
+    output: [res.stdout, res.stderr].filter(Boolean).join('\n'),
+  };
+}
+
+export async function readDockerProxy(
+  transport: AppSshTransport,
+  sessionId: string
+): Promise<DockerProxyConfig> {
+  const res = await transport.exec(
+    sessionId,
+    `cat /etc/systemd/system/docker.service.d/http-proxy.conf 2>/dev/null || sudo -n cat /etc/systemd/system/docker.service.d/http-proxy.conf 2>/dev/null || true`,
+    { timeoutMs: 10_000 }
+  );
+  const txt = res.stdout;
+  const extract = (key: string) => {
+    const m = txt.match(new RegExp(`${key}=([^"\\s]+)`));
+    return m ? m[1] : '';
+  };
+  const httpProxy = extract('HTTP_PROXY');
+  const httpsProxy = extract('HTTPS_PROXY');
+  const noProxy = extract('NO_PROXY') || 'localhost,127.0.0.1';
+  return {
+    enabled: Boolean(httpProxy || httpsProxy),
+    httpProxy,
+    httpsProxy,
+    noProxy,
+  };
+}
+
+export async function writeDockerProxy(
+  transport: AppSshTransport,
+  sessionId: string,
+  cfg: DockerProxyConfig
+): Promise<{ ok: boolean; output: string }> {
+  const filePath = '/etc/systemd/system/docker.service.d/http-proxy.conf';
+  if (!cfg.enabled || (!cfg.httpProxy.trim() && !cfg.httpsProxy.trim())) {
+    const res = await transport.exec(
+      sessionId,
+      `SUDO=""; [ "$(id -u)" != "0" ] && SUDO="sudo -n"; $SUDO rm -f ${filePath} && $SUDO systemctl daemon-reload && $SUDO systemctl restart docker`,
+      { timeoutMs: 30_000 }
+    );
+    return {
+      ok: res.exitCode === 0,
+      output: [res.stdout, res.stderr].filter(Boolean).join('\n'),
+    };
+  }
+
+  const lines = ['[Service]'];
+  if (cfg.httpProxy.trim()) lines.push(`Environment="HTTP_PROXY=${cfg.httpProxy.trim()}"`);
+  if (cfg.httpsProxy.trim()) lines.push(`Environment="HTTPS_PROXY=${cfg.httpsProxy.trim()}"`);
+  if (cfg.noProxy.trim()) lines.push(`Environment="NO_PROXY=${cfg.noProxy.trim()}"`);
+  const content = lines.join('\n') + '\n';
+  const b64 = btoa(unescape(encodeURIComponent(content)));
+
+  const script = `
+SUDO=""; [ "$(id -u)" != "0" ] && SUDO="sudo -n"
+$SUDO mkdir -p /etc/systemd/system/docker.service.d
+printf '%s' ${shQuote(b64)} | base64 -d | $SUDO tee ${filePath} >/dev/null && $SUDO systemctl daemon-reload && $SUDO systemctl restart docker
+`;
+  const res = await transport.exec(sessionId, script, { timeoutMs: 30_000 });
+  return {
+    ok: res.exitCode === 0,
+    output: [res.stdout, res.stderr].filter(Boolean).join('\n'),
+  };
+}

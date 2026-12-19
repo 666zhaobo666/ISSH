@@ -1082,6 +1082,90 @@ pub async fn ssh_exec(
     run_exec_internal(&session, &command, timeout_ms.unwrap_or(30_000)).await
 }
 
+#[derive(Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct ExecStreamDataPayload {
+    stream_id: String,
+    chunk: String,
+    is_stderr: bool,
+}
+
+#[derive(Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct ExecStreamDonePayload {
+    stream_id: String,
+    exit_code: Option<u32>,
+    error: Option<String>,
+}
+
+#[tauri::command]
+pub async fn ssh_exec_stream(
+    app: AppHandle,
+    state: State<'_, SshManager>,
+    session_id: String,
+    stream_id: String,
+    command: String,
+) -> Result<(), String> {
+    let session = state.get_session(&session_id).await?;
+    let mut channel = {
+        let handle = session.handle.lock().await;
+        handle
+            .channel_open_session()
+            .await
+            .map_err(|e| format!("Failed to open stream exec channel: {e}"))?
+    };
+
+    channel
+        .exec(true, command)
+        .await
+        .map_err(|e| format!("Stream exec failed: {e}"))?;
+
+    tokio::spawn(async move {
+        let mut exit_code = None;
+        while let Some(msg) = channel.wait().await {
+            match msg {
+                ChannelMsg::Data { data } => {
+                    let chunk = String::from_utf8_lossy(&data).into_owned();
+                    let _ = app.emit(
+                        "ssh-exec-stream-data",
+                        ExecStreamDataPayload {
+                            stream_id: stream_id.clone(),
+                            chunk,
+                            is_stderr: false,
+                        },
+                    );
+                }
+                ChannelMsg::ExtendedData { data, ext } if ext == 1 => {
+                    let chunk = String::from_utf8_lossy(&data).into_owned();
+                    let _ = app.emit(
+                        "ssh-exec-stream-data",
+                        ExecStreamDataPayload {
+                            stream_id: stream_id.clone(),
+                            chunk,
+                            is_stderr: true,
+                        },
+                    );
+                }
+                ChannelMsg::ExitStatus { exit_status } => {
+                    exit_code = Some(exit_status);
+                }
+                ChannelMsg::Eof | ChannelMsg::Close => break,
+                _ => {}
+            }
+        }
+        let _ = app.emit(
+            "ssh-exec-stream-done",
+            ExecStreamDonePayload {
+                stream_id,
+                exit_code,
+                error: None,
+            },
+        );
+    });
+
+    Ok(())
+}
+
 #[tauri::command]
 pub async fn ssh_fetch_metrics(
     state: State<'_, SshManager>,

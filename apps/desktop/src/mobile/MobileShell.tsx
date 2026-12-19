@@ -5,6 +5,7 @@ import {
   BookOpen,
   Bot,
   CircleDot,
+  Container,
   Crown,
   Download,
   FileText,
@@ -70,6 +71,7 @@ import {
 } from '../components/TerminalKeybar';
 import { TerminalCommandInput } from '../components/TerminalCommandInput';
 import { SavedCommandsPane } from '../components/SavedCommandsPane';
+import { DockerManagerPane } from '../components/DockerManagerPane';
 import { AiSidebar } from '../components/AiSidebar';
 import { MobileHostsView } from './MobileHostsView';
 import { MobileFileManager } from './MobileFileManager';
@@ -84,6 +86,7 @@ export type MobileNavTab =
   | 'terminal'
   | 'files'
   | 'metrics'
+  | 'docker'
   | 'sessionLogs'
   | 'keychain'
   | 'jumpRoutes'
@@ -166,6 +169,15 @@ const NAV_ITEMS: Array<{
     enDesc: 'CPU, memory, network & processes',
     inToolbox: true,
     icon: Activity,
+  },
+  {
+    id: 'docker',
+    zhLabel: 'Docker 管理',
+    enLabel: 'Docker',
+    zhDesc: '容器、Compose、镜像、网络与加速源',
+    enDesc: 'Containers, Compose, images & mirrors',
+    inToolbox: true,
+    icon: Container,
   },
   {
     id: 'sessionLogs',
@@ -1040,6 +1052,30 @@ export function MobileShell({
                 )}
               </div>
             )}
+
+            {/* Keep Docker Manager mounted so switching tabs on mobile never reloads */}
+            <div
+              className={`h-full w-full ${
+                activeTab === 'docker' ? 'block' : 'hidden'
+              }`}
+            >
+              <DockerManagerPane
+                active={activeTab === 'docker'}
+                tabs={tabs}
+                activeTabId={activeSessionTabId}
+                savedHosts={hosts}
+                transport={transport}
+                onConnectHost={(h) => onConnectHost(h, { silent: true })}
+                onOpenContainerTerminal={(tabId, cmd) => {
+                  const target = tabs.find((t) => t.tabId === tabId);
+                  if (target?.sessionId) {
+                    onSelectSessionTab(tabId);
+                    onChangeTab('terminal');
+                    void transport.writePty(target.sessionId, cmd);
+                  }
+                }}
+              />
+            </div>
 
             {/* 100% Full-Screen AI Workbench */}
             {activeTab === 'keychain' && (

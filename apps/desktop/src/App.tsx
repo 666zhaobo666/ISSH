@@ -8,6 +8,7 @@ import {
   Bot,
   Cloud,
   CloudOff,
+  Container,
   Crown,
   Download,
   FolderTree,
@@ -75,6 +76,7 @@ import { MetricsSidebar } from './components/MetricsSidebar';
 import { ConnectModal } from './components/ConnectModal';
 import { SavedCommandsPane } from './components/SavedCommandsPane';
 import { ProcessManagerPane } from './components/ProcessManagerPane';
+import { DockerManagerPane } from './components/DockerManagerPane';
 import { FileManagerPane } from './components/FileManagerPane';
 import { HostsManagerPane } from './components/HostsManagerPane';
 import { inferCountryCode, inferCountryFromTimezone, inferOsType } from './components/HostBadges';
@@ -260,6 +262,7 @@ export function App() {
   const [processTabIds, setProcessTabIds] = useState<string[]>([]);
   const [activeView, setActiveView] = useState<
     | 'hosts'
+    | 'docker'
     | 'sessionLogs'
     | 'keychain'
     | 'jumpRoutes'
@@ -2487,6 +2490,31 @@ export function App() {
                 )}
               </button>
 
+              {/* Docker 管理 */}
+              <button
+                type="button"
+                onClick={() => setActiveView('docker')}
+                title={locale === 'en' ? 'Docker' : 'Docker 管理'}
+                className={`jelly-press flex w-full items-center rounded-lg py-2 text-xs font-medium transition ${
+                  navCollapsed ? 'justify-center px-0' : 'gap-2.5 px-2.5'
+                } ${
+                  activeView === 'docker'
+                    ? 'bg-emerald-500/18 text-emerald-300 ring-1 ring-emerald-500/35'
+                    : 'text-slate-300 hover:bg-white/6 hover:text-white'
+                }`}
+              >
+                <Container
+                  className={`h-4 w-4 shrink-0 ${
+                    activeView === 'docker'
+                      ? 'jelly-icon-active text-emerald-400'
+                      : 'text-slate-400'
+                  }`}
+                />
+                {!navCollapsed && (
+                  <span className="truncate">{locale === 'en' ? 'Docker' : 'Docker 管理'}</span>
+                )}
+              </button>
+
               {/* 本地终端 / WSL */}
               {localShells.length > 0 && (
                 <div className="relative">
@@ -2939,6 +2967,30 @@ export function App() {
             </div>
           </main>
         )}
+        {/* Keep Docker Manager mounted so switching between Docker / Terminal / Hosts never reloads */}
+        <main
+          className={`min-h-0 min-w-0 flex-1 flex-col ${
+            activeView === 'docker' ? 'flex' : 'hidden'
+          }`}
+        >
+          <DockerManagerPane
+            active={activeView === 'docker'}
+            tabs={tabs}
+            activeTabId={activeTabId}
+            savedHosts={hosts}
+            transport={appTransport}
+            onConnectHost={(h) => handleConnect(h, { silent: true })}
+            onOpenContainerTerminal={(tabId, cmd) => {
+              const target = tabs.find((t) => t.tabId === tabId);
+              if (target?.sessionId) {
+                setActiveTabId(tabId);
+                setActiveView('terminal');
+                void appTransport.writePty(target.sessionId, cmd);
+              }
+            }}
+          />
+        </main>
+
         {processTabIds.length > 0 && (
           <main
             className={`min-h-0 min-w-0 flex-1 flex-col ${
