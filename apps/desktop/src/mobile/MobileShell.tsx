@@ -117,6 +117,7 @@ interface MobileShellProps {
   onSelectSessionTab: (tabId: string) => void;
   onCloseSessionTab: (tabId: string) => void;
   metrics: SystemMetrics | null;
+  metricsByTab?: Record<string, SystemMetrics>;
   terminalTheme: ITheme;
   transport: AppSshTransport;
   onReadyPty: (size: PtySize) => void;
@@ -245,6 +246,7 @@ export function MobileShell({
   onSelectSessionTab,
   onCloseSessionTab,
   metrics,
+  metricsByTab,
   terminalTheme,
   transport,
   onReadyPty,
@@ -999,14 +1001,44 @@ export function MobileShell({
               </div>
             )}
 
-            {activeTab === 'metrics' && (
-              <MobileMonitorView
-                metrics={metrics}
-                connected={currentSessionTab?.status === 'connected'}
-                sessionId={currentSessionTab?.sessionId ?? null}
-                isTablet={isTablet}
-                transport={transport}
-              />
+            {/* Keep Monitor Views mounted per SSH session tab so switching tabs never reloads */}
+            {features.metrics && (
+              <div
+                className={`h-full w-full ${
+                  activeTab === 'metrics' ? 'block' : 'hidden'
+                }`}
+              >
+                {tabs
+                  .filter((tab) => (tab.host.protocol ?? 'ssh') === 'ssh')
+                  .map((tab) => (
+                    <div
+                      key={tab.tabId}
+                      className={`h-full w-full ${
+                        tab.tabId === activeSessionTabId ? 'block' : 'hidden'
+                      }`}
+                    >
+                      <MobileMonitorView
+                        metrics={
+                          metricsByTab
+                            ? (metricsByTab[tab.tabId] ?? null)
+                            : tab.tabId === activeSessionTabId
+                              ? metrics
+                              : null
+                        }
+                        connected={tab.status === 'connected'}
+                        sessionId={tab.sessionId}
+                        isTablet={isTablet}
+                        transport={transport}
+                      />
+                    </div>
+                  ))}
+                {(!currentSessionTab ||
+                  (currentSessionTab.host.protocol ?? 'ssh') !== 'ssh') && (
+                  <div className="flex h-full items-center justify-center bg-[#0b0f17] p-6 text-center text-sm text-slate-400">
+                    {isEn ? 'Not connected to any host' : '未连接主机'}
+                  </div>
+                )}
+              </div>
             )}
 
             {/* 100% Full-Screen AI Workbench */}

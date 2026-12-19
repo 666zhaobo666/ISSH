@@ -71,7 +71,7 @@ export function ProcessManagerPane({
   const isEn = locale === 'en';
   const { confirm } = useDialog();
   const [processes, setProcesses] = useState<ProcessItem[]>([]);
-  const [loading, setLoading] = useState(false);
+  const [manualRefreshing, setManualRefreshing] = useState(false);
   const [query, setQuery] = useState('');
   const [sortKey, setSortKey] = useState<SortKey>('cpu');
   const [sortAsc, setSortAsc] = useState(false);
@@ -98,19 +98,21 @@ export function ProcessManagerPane({
   } | null>(null);
   const fetchSeqRef = useRef(0);
   const detailSeqRef = useRef(0);
+  const hasLoadedSessionRef = useRef(false);
 
   useEffect(() => {
     fetchSeqRef.current += 1;
     detailSeqRef.current += 1;
+    hasLoadedSessionRef.current = false;
     setProcesses([]);
     setSelectedPid(null);
     setDetail(null);
     setCtxMenu(null);
   }, [sessionId]);
 
-  const fetchProcesses = useCallback(async () => {
+  const fetchProcesses = useCallback(async (manual = false) => {
     const seq = ++fetchSeqRef.current;
-    setLoading(true);
+    if (manual) setManualRefreshing(true);
     try {
       const [psRes, exeRes] = await Promise.all([
         transport.exec(
@@ -169,8 +171,8 @@ export function ProcessManagerPane({
       }
       setProcesses(items);
     } finally {
-      if (seq === fetchSeqRef.current) {
-        setLoading(false);
+      if (manual && seq === fetchSeqRef.current) {
+        setManualRefreshing(false);
       }
     }
   }, [sessionId, transport]);
@@ -222,9 +224,19 @@ echo "===ENV==="; tr '\\0' '\\n' < /proc/${proc.pid}/environ 2>/dev/null
     [sessionId, transport]
   );
 
+  // Keep process list quietly updated in background while the tab stays open;
+  // never spin the refresh icon for automatic heartbeats (only user clicks spin it).
   useEffect(() => {
-    void fetchProcesses();
-    const timer = setInterval(() => void fetchProcesses(), 3000);
+    if (!hasLoadedSessionRef.current) {
+      hasLoadedSessionRef.current = true;
+      void fetchProcesses(false);
+    }
+    const timer = setInterval(() => {
+      if (typeof document !== 'undefined' && document.visibilityState === 'hidden') {
+        return;
+      }
+      void fetchProcesses(false);
+    }, 3000);
     return () => clearInterval(timer);
   }, [fetchProcesses]);
 
@@ -345,10 +357,10 @@ echo "===ENV==="; tr '\\0' '\\n' < /proc/${proc.pid}/environ 2>/dev/null
 
         <button
           type="button"
-          onClick={() => void fetchProcesses()}
+          onClick={() => void fetchProcesses(true)}
           className="flex items-center gap-1.5 rounded-md border border-white/10 bg-white/5 px-2.5 py-1 text-slate-300 hover:bg-white/10"
         >
-          <RefreshCw className={`h-3.5 w-3.5 ${loading ? 'animate-spin' : ''}`} />
+          <RefreshCw className={`h-3.5 w-3.5 ${manualRefreshing ? 'animate-spin' : ''}`} />
           <span>{isEn ? 'Refresh' : '刷新'}</span>
         </button>
       </div>

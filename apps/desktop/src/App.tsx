@@ -251,7 +251,7 @@ export function App() {
   const [newTabMenuPos, setNewTabMenuPos] = useState<{ left: number; top: number } | null>(null);
   const [newTabQuery, setNewTabQuery] = useState('');
   const [ptySize, setPtySize] = useState<PtySize>({ cols: 100, rows: 30 });
-  const [metrics, setMetrics] = useState<SystemMetrics | null>(null);
+  const [metricsByTab, setMetricsByTab] = useState<Record<string, SystemMetrics>>({});
   const termContextMapRef = useRef<Map<string, TerminalContextHandle>>(new Map());
   const [themeId, setThemeId] = useState<string>(
     () => localStorage.getItem(THEME_STORAGE_KEY) ?? 'tokyo-night'
@@ -979,6 +979,7 @@ export function App() {
   }, [uiMode]);
 
   const activeTab = tabs.find((t) => t.tabId === activeTabId) ?? null;
+  const metrics = activeTab ? (metricsByTab[activeTab.tabId] ?? null) : null;
   const currentTheme = getTerminalThemeById(themeId);
 
   const buildConnectedContexts = () =>
@@ -995,8 +996,8 @@ export function App() {
           port: t.host.port,
           username: t.host.username,
           cwd: t.cwd,
-          osName: t.tabId === activeTab?.tabId ? metrics?.osName : undefined,
-          metrics: t.tabId === activeTab?.tabId ? metrics : undefined,
+          osName: metricsByTab[t.tabId]?.osName,
+          metrics: metricsByTab[t.tabId],
           selectedText: ctxHandle?.getSelection(),
           recentOutput: ctxHandle?.getRecentOutput(150),
         };
@@ -1183,7 +1184,12 @@ export function App() {
           : t
       )
     );
-    setMetrics(null);
+    setMetricsByTab((prev) => {
+      if (!(tabId in prev)) return prev;
+      const next = { ...prev };
+      delete next[tabId];
+      return next;
+    });
 
     try {
       const resolvedHost = resolveHostForConnect(host);
@@ -1282,7 +1288,6 @@ export function App() {
       setActiveView('terminal');
       setMobileTab('terminal');
     }
-    setMetrics(null);
 
     if (host.protocol !== 'rdp') {
       void connectHostToTab(tabId, host);
@@ -1358,7 +1363,6 @@ export function App() {
     });
     setActiveTabId(tabId);
     setActiveView('terminal');
-    setMetrics(null);
     void connectLocalShellToTab(tabId, shell);
     return tabId;
   };
@@ -1468,6 +1472,12 @@ export function App() {
     }
     termContextMapRef.current.delete(tab.tabId);
     setProcessTabIds((prev) => prev.filter((id) => id !== tab.tabId));
+    setMetricsByTab((prev) => {
+      if (!(tab.tabId in prev)) return prev;
+      const next = { ...prev };
+      delete next[tab.tabId];
+      return next;
+    });
     setSplitTabIds((prev) => {
       if (!prev.includes(tab.tabId)) return prev;
       const next = prev.filter((id) => id !== tab.tabId);
@@ -1552,15 +1562,21 @@ export function App() {
     };
   }, []);
 
-  // Poll ultra-lightweight system metrics sequentially every 3s (non-overlapping, paused when hidden or panel closed)
-  const metricsPanelVisible = isMobileOrTablet ? mobileTab === 'metrics' : showMetrics;
+  // Poll ultra-lightweight system metrics sequentially every 3s for ALL connected SSH tabs
+  // so every connected host keeps live metrics & network waveform running in the background.
+  const connectedSshPollKey = tabs
+    .filter(
+      (t) =>
+        t.status === 'connected' &&
+        Boolean(t.sessionId) &&
+        !t.localShell &&
+        (t.host.protocol ?? 'ssh') === 'ssh'
+    )
+    .map((t) => `${t.tabId}:${t.sessionId}`)
+    .join(',');
+
   useEffect(() => {
-    const sid =
-      features.metrics && activeTab?.status === 'connected'
-        ? activeTab.sessionId
-        : null;
-    setMetrics(null);
-    if (!sid) {
+    if (!features.metrics || !connectedSshPollKey) {
       return;
     }
 
@@ -1568,7 +1584,7 @@ export function App() {
     let timer: ReturnType<typeof setTimeout> | null = null;
 
     const scheduleNext = () => {
-      if (cancelled || !metricsPanelVisible) return;
+      if (cancelled) return;
       timer = setTimeout(() => {
         void runPoll();
       }, 3000);
@@ -1580,65 +1596,78 @@ export function App() {
         scheduleNext();
         return;
       }
+      const targets = tabsRef.current.filter(
+        (t) =>
+          t.status === 'connected' &&
+          Boolean(t.sessionId) &&
+          !t.localShell &&
+          (t.host.protocol ?? 'ssh') === 'ssh'
+      );
       try {
-        const data = await appTransport.fetchMetrics(sid);
-        if (!cancelled) {
-          setMetrics(data);
-          // Auto-detect and persist OS icon onto host config when first connected
-          if (data.osName && activeTab?.host && !activeTab.host.osType) {
-            const detectedOs = inferOsType(data.osName);
-            if (detectedOs && detectedOs !== 'linux') {
-              const targetId = activeTab.host.id;
-              setHosts((prev) => {
-                const exists = prev.find((h) => h.id === targetId);
-                if (!exists || exists.osType) return prev;
-                const next = prev.map((h) =>
-                  h.id === targetId ? { ...h, osType: detectedOs } : h
-                );
-                localStorage.setItem(HOSTS_STORAGE_KEY, JSON.stringify(next));
-                return next;
-              });
-              setTabs((prev) =>
-                prev.map((t) =>
-                  t.host.id === targetId
-                    ? { ...t, host: { ...t.host, osType: detectedOs } }
-                    : t
-                )
-              );
-            }
-          }
+        await Promise.all(
+          targets.map(async (tab) => {
+            if (cancelled || !tab.sessionId) return;
+            try {
+              const data = await appTransport.fetchMetrics(tab.sessionId);
+              if (cancelled) return;
+              setMetricsByTab((prev) => ({ ...prev, [tab.tabId]: data }));
 
-          // Auto-detect and persist country flag from server timezone when not yet set
-          if (
-            data.timezone &&
-            activeTab?.host &&
-            !activeTab.host.countryCode &&
-            !inferCountryCode(activeTab.host)
-          ) {
-            const detectedCountry = inferCountryFromTimezone(data.timezone);
-            if (detectedCountry) {
-              const targetId = activeTab.host.id;
-              setHosts((prev) => {
-                const exists = prev.find((h) => h.id === targetId);
-                if (!exists || exists.countryCode) return prev;
-                const next = prev.map((h) =>
-                  h.id === targetId ? { ...h, countryCode: detectedCountry } : h
-                );
-                localStorage.setItem(HOSTS_STORAGE_KEY, JSON.stringify(next));
-                return next;
-              });
-              setTabs((prev) =>
-                prev.map((t) =>
-                  t.host.id === targetId
-                    ? { ...t, host: { ...t.host, countryCode: detectedCountry } }
-                    : t
-                )
-              );
+              // Auto-detect and persist OS icon onto host config when first connected
+              if (data.osName && !tab.host.osType) {
+                const detectedOs = inferOsType(data.osName);
+                if (detectedOs && detectedOs !== 'linux') {
+                  const targetId = tab.host.id;
+                  setHosts((prev) => {
+                    const exists = prev.find((h) => h.id === targetId);
+                    if (!exists || exists.osType) return prev;
+                    const next = prev.map((h) =>
+                      h.id === targetId ? { ...h, osType: detectedOs } : h
+                    );
+                    localStorage.setItem(HOSTS_STORAGE_KEY, JSON.stringify(next));
+                    return next;
+                  });
+                  setTabs((prev) =>
+                    prev.map((t) =>
+                      t.host.id === targetId
+                        ? { ...t, host: { ...t.host, osType: detectedOs } }
+                        : t
+                    )
+                  );
+                }
+              }
+
+              // Auto-detect and persist country flag from server timezone when not yet set
+              if (
+                data.timezone &&
+                !tab.host.countryCode &&
+                !inferCountryCode(tab.host)
+              ) {
+                const detectedCountry = inferCountryFromTimezone(data.timezone);
+                if (detectedCountry) {
+                  const targetId = tab.host.id;
+                  setHosts((prev) => {
+                    const exists = prev.find((h) => h.id === targetId);
+                    if (!exists || exists.countryCode) return prev;
+                    const next = prev.map((h) =>
+                      h.id === targetId ? { ...h, countryCode: detectedCountry } : h
+                    );
+                    localStorage.setItem(HOSTS_STORAGE_KEY, JSON.stringify(next));
+                    return next;
+                  });
+                  setTabs((prev) =>
+                    prev.map((t) =>
+                      t.host.id === targetId
+                        ? { ...t, host: { ...t.host, countryCode: detectedCountry } }
+                        : t
+                    )
+                  );
+                }
+              }
+            } catch {
+              // ignore transient poll errors per host
             }
-          }
-        }
-      } catch {
-        // ignore transient poll errors
+          })
+        );
       } finally {
         scheduleNext();
       }
@@ -1649,7 +1678,7 @@ export function App() {
       cancelled = true;
       if (timer) clearTimeout(timer);
     };
-  }, [activeTab?.sessionId, activeTab?.status, features.metrics, metricsPanelVisible]);
+  }, [connectedSshPollKey, features.metrics]);
 
   // On Web browser, require login before entering workspace (Desktop stays 100% free & offline)
   if (!isTauriRuntime() && !cloudUser) {
@@ -1776,6 +1805,7 @@ export function App() {
             if (target) void handleCloseTab(target);
           }}
           metrics={metrics}
+          metricsByTab={metricsByTab}
           terminalTheme={currentTheme.theme}
           transport={appTransport}
           onReadyPty={setPtySize}
@@ -2717,49 +2747,77 @@ export function App() {
           </aside>
         )}
 
-        {/* Left: Real-time System Metrics (SSH remote sessions only) */}
-        {!terminalFullscreen &&
-          features.metrics &&
-          (activeView === 'terminal' || activeView === 'process') &&
-          tabs.length > 0 &&
-          !activeTab?.localShell &&
-          (activeTab?.host.protocol ?? 'ssh') === 'ssh' &&
-          showMetrics && (
-          <>
-            <MetricsSidebar
-              sessionId={activeTab?.sessionId ?? null}
-              metrics={metrics}
-              connected={activeTab?.status === 'connected'}
-              width={metricsWidth}
-              onOpenProcessManager={handleOpenProcessManager}
-            />
-            <div
-              role="separator"
-              aria-orientation="vertical"
-              title="左右拖动调整侧栏宽度（双击恢复默认）"
-              onMouseDown={(e) => {
-                e.preventDefault();
-                metricsResizeRef.current = {
-                  startX: e.clientX,
-                  startWidth: metricsWidth,
-                };
-                setResizingMetrics(true);
-              }}
-              onDoubleClick={() => setMetricsWidth(DEFAULT_METRICS_WIDTH)}
-              className={`group relative z-20 w-1.5 shrink-0 cursor-col-resize border-r border-white/10 transition-colors ${
-                resizingMetrics ? 'bg-sky-500/40' : 'bg-transparent hover:bg-sky-500/30'
-              }`}
-            >
+        {/* Left: Real-time System Metrics (mounted per SSH tab and hidden via CSS so switching tabs never reloads) */}
+        {features.metrics && (() => {
+          const metricsSidebarVisible =
+            !terminalFullscreen &&
+            (activeView === 'terminal' || activeView === 'process') &&
+            tabs.length > 0 &&
+            !activeTab?.localShell &&
+            (activeTab?.host.protocol ?? 'ssh') === 'ssh' &&
+            showMetrics;
+          const sshTabs = tabs.filter(
+            (t) => !t.localShell && (t.host.protocol ?? 'ssh') === 'ssh'
+          );
+          return (
+            <>
               <div
-                className={`pointer-events-none absolute inset-y-0 right-0 w-[2px] transition-opacity ${
-                  resizingMetrics
-                    ? 'bg-sky-400 opacity-100'
-                    : 'bg-sky-400 opacity-0 group-hover:opacity-100'
+                style={{ width: metricsWidth }}
+                className={`h-full shrink-0 overflow-hidden ${
+                  metricsSidebarVisible ? 'flex' : 'hidden'
                 }`}
-              />
-            </div>
-          </>
-        )}
+              >
+                {sshTabs.map((tab) => (
+                  <div
+                    key={tab.tabId}
+                    className={`h-full w-full ${
+                      tab.tabId === activeTabId ? 'flex' : 'hidden'
+                    }`}
+                  >
+                    <MetricsSidebar
+                      sessionId={tab.sessionId}
+                      metrics={metricsByTab[tab.tabId] ?? null}
+                      connected={tab.status === 'connected'}
+                      width={metricsWidth}
+                      onOpenProcessManager={handleOpenProcessManager}
+                    />
+                  </div>
+                ))}
+              </div>
+              <div
+                role="separator"
+                aria-orientation="vertical"
+                title={
+                  locale === 'en'
+                    ? 'Drag to resize sidebar width (double-click to reset)'
+                    : '左右拖动调整侧栏宽度（双击恢复默认）'
+                }
+                onMouseDown={(e) => {
+                  e.preventDefault();
+                  metricsResizeRef.current = {
+                    startX: e.clientX,
+                    startWidth: metricsWidth,
+                  };
+                  setResizingMetrics(true);
+                }}
+                onDoubleClick={() => setMetricsWidth(DEFAULT_METRICS_WIDTH)}
+                className={`group relative z-20 w-1.5 shrink-0 cursor-col-resize border-r border-white/10 transition-colors ${
+                  metricsSidebarVisible ? '' : 'hidden'
+                } ${
+                  resizingMetrics ? 'bg-sky-500/40' : 'bg-transparent hover:bg-sky-500/30'
+                }`}
+              >
+                <div
+                  className={`pointer-events-none absolute inset-y-0 right-0 w-[2px] transition-opacity ${
+                    resizingMetrics
+                      ? 'bg-sky-400 opacity-100'
+                      : 'bg-sky-400 opacity-0 group-hover:opacity-100'
+                  }`}
+                />
+              </div>
+            </>
+          );
+        })()}
 
         {/* Center: Hosts Manager / Keychain / Jump Routes / Port Forward / Known Hosts / Snippets / Process / Terminal */}
         {(activeView === 'hosts' ||
@@ -2881,12 +2939,28 @@ export function App() {
             </div>
           </main>
         )}
-        {activeView === 'process' && activeTab?.sessionId && (
-          <main className="flex min-w-0 flex-1 flex-col">
-            <ProcessManagerPane
-              sessionId={activeTab.sessionId}
-              transport={appTransport}
-            />
+        {processTabIds.length > 0 && (
+          <main
+            className={`min-h-0 min-w-0 flex-1 flex-col ${
+              activeView === 'process' && activeTab?.sessionId ? 'flex' : 'hidden'
+            }`}
+          >
+            {tabs
+              .filter((tab) => processTabIds.includes(tab.tabId) && Boolean(tab.sessionId))
+              .map((tab) => {
+                const isProcActive = activeView === 'process' && tab.tabId === activeTabId;
+                return (
+                  <div
+                    key={tab.tabId}
+                    className={`min-h-0 flex-1 flex-col ${isProcActive ? 'flex' : 'hidden'}`}
+                  >
+                    <ProcessManagerPane
+                      sessionId={tab.sessionId!}
+                      transport={appTransport}
+                    />
+                  </div>
+                );
+              })}
           </main>
         )}
         <main
