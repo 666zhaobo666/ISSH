@@ -1714,7 +1714,7 @@ export function App() {
     if (!isMobileOrTablet) return;
     if (activeView === 'docker') setMobileTab('docker');
     else if (activeView === 'terminal') setMobileTab('terminal');
-    else if (activeView === 'commands') setMobileTab('commands');
+    else if (activeView === 'snippets') setMobileTab('snippets');
     else if (activeView === 'hosts') setMobileTab('hosts');
   }, [isMobileOrTablet]);
 
