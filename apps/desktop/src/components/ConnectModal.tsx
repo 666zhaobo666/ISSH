@@ -36,6 +36,7 @@ import { addSshKey, readSshKeys, resolveHostForConnect, useSshKeys } from '../ke
 import { appTransport } from '../transport';
 import { KeyPickerModal } from './KeyPickerModal';
 import { Rdp60HzGuideTooltip } from './Rdp60HzGuideTooltip';
+import { MoshGuideTooltip } from './MoshGuideTooltip';
 
 interface ConnectModalProps {
   open: boolean;
@@ -61,6 +62,9 @@ export function ConnectModal({
   const [osType, setOsType] = useState('');
   const [countryCode, setCountryCode] = useState('');
   const [jumpHostId, setJumpHostId] = useState('');
+  const [moshEnabled, setMoshEnabled] = useState(false);
+  const [moshPortRange, setMoshPortRange] = useState('');
+  const [moshServerPath, setMoshServerPath] = useState('');
   const [rdpDomain, setRdpDomain] = useState('');
   const [rdpResolution, setRdpResolution] = useState('auto');
   const [rdpScaleMode, setRdpScaleMode] = useState<'auto' | '100'>('auto');
@@ -214,6 +218,9 @@ export function ConnectModal({
       setOsType(editingHost.osType ?? '');
       setCountryCode(editingHost.countryCode ?? '');
       setJumpHostId(editingHost.jumpHostId ?? '');
+      setMoshEnabled(Boolean(editingHost.mosh?.enabled));
+      setMoshPortRange(editingHost.mosh?.portRange ?? '');
+      setMoshServerPath(editingHost.mosh?.serverPath ?? '');
       setHost(editingHost.host);
       setPort(String(editingHost.port));
       setBackupHost(editingHost.backupHost ?? '');
@@ -298,6 +305,10 @@ export function ConnectModal({
       setTagsInput('');
       setOsType('');
       setCountryCode('');
+      setJumpHostId('');
+      setMoshEnabled(false);
+      setMoshPortRange('');
+      setMoshServerPath('');
       setHost('');
       setPort('22');
       setBackupHost('');
@@ -441,6 +452,14 @@ export function ConnectModal({
             }
           : undefined,
       jumpHostId: protocol === 'ssh' ? jumpHostId || undefined : undefined,
+      mosh:
+        protocol === 'ssh' && moshEnabled
+          ? {
+              enabled: true,
+              portRange: moshPortRange.trim() || undefined,
+              serverPath: moshServerPath.trim() || undefined,
+            }
+          : undefined,
       enableOsc7Hook: protocol === 'ssh',
       createdAt: editingHost?.createdAt ?? now,
       updatedAt: now,
@@ -1303,6 +1322,51 @@ export function ConnectModal({
               )}
             </div>
           ) : null}
+
+          {protocol === 'ssh' && (
+            <div className="space-y-2.5 rounded-xl border border-white/10 bg-white/[0.03] p-3">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <label className="flex cursor-pointer items-center gap-2 text-xs font-medium text-slate-200">
+                  <input
+                    type="checkbox"
+                    checked={moshEnabled}
+                    onChange={(e) => setMoshEnabled(e.target.checked)}
+                    className="h-3.5 w-3.5 rounded border-white/20 bg-white/5 text-emerald-500 accent-emerald-500"
+                  />
+                  <span>启用 Mosh 弱网加速（未安装自动回退 SSH）</span>
+                </label>
+                <MoshGuideTooltip />
+              </div>
+              {moshEnabled && (
+                <div className="grid grid-cols-2 gap-2 pt-1">
+                  <div>
+                    <label className="mb-1 block text-[11px] text-slate-400">
+                      UDP 端口范围（可选）
+                    </label>
+                    <input
+                      type="text"
+                      value={moshPortRange}
+                      onChange={(e) => setMoshPortRange(e.target.value)}
+                      placeholder="默认 60000:61000"
+                      className="w-full rounded-lg border border-white/10 bg-black/25 px-2.5 py-1.5 font-mono text-xs text-slate-100 outline-none focus:border-emerald-500/60"
+                    />
+                  </div>
+                  <div>
+                    <label className="mb-1 block text-[11px] text-slate-400">
+                      mosh-server 路径（可选）
+                    </label>
+                    <input
+                      type="text"
+                      value={moshServerPath}
+                      onChange={(e) => setMoshServerPath(e.target.value)}
+                      placeholder="自动探测 PATH"
+                      className="w-full rounded-lg border border-white/10 bg-black/25 px-2.5 py-1.5 font-mono text-xs text-slate-100 outline-none focus:border-emerald-500/60"
+                    />
+                  </div>
+                </div>
+              )}
+            </div>
+          )}
 
           {protocol === 'ssh' && allHosts.filter((h) => h.id !== editingHost?.id && (!h.protocol || h.protocol === 'ssh')).length > 0 && (
             <div>

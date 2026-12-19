@@ -11,6 +11,7 @@ import {
 } from 'lucide-react';
 import type { ISshTransport } from '@issh/core';
 import { useDialog } from './DialogProvider';
+import { useI18n } from '../i18n';
 
 interface ProcessItem {
   pid: number;
@@ -36,17 +37,18 @@ type SortKey = 'pid' | 'user' | 'mem' | 'cpu' | 'name' | 'cmdline' | 'exe';
 interface ColumnDef {
   key: SortKey;
   label: string;
+  enLabel: string;
   defaultPct: number;
 }
 
 const COLUMNS: ColumnDef[] = [
-  { key: 'pid', label: 'PID', defaultPct: 9 },
-  { key: 'user', label: '用户', defaultPct: 10 },
-  { key: 'mem', label: '内存', defaultPct: 11 },
-  { key: 'cpu', label: 'CPU %', defaultPct: 9 },
-  { key: 'name', label: '名称', defaultPct: 15 },
-  { key: 'cmdline', label: '命令行', defaultPct: 27 },
-  { key: 'exe', label: '位置', defaultPct: 19 },
+  { key: 'pid', label: 'PID', enLabel: 'PID', defaultPct: 9 },
+  { key: 'user', label: '用户', enLabel: 'User', defaultPct: 10 },
+  { key: 'mem', label: '内存', enLabel: 'Memory', defaultPct: 11 },
+  { key: 'cpu', label: 'CPU %', enLabel: 'CPU %', defaultPct: 9 },
+  { key: 'name', label: '名称', enLabel: 'Name', defaultPct: 15 },
+  { key: 'cmdline', label: '命令行', enLabel: 'Command Line', defaultPct: 27 },
+  { key: 'exe', label: '位置', enLabel: 'Executable', defaultPct: 19 },
 ];
 
 function formatBytes(bytes: number): string {
@@ -65,6 +67,8 @@ export function ProcessManagerPane({
   sessionId,
   transport,
 }: ProcessManagerPaneProps) {
+  const { locale } = useI18n();
+  const isEn = locale === 'en';
   const { confirm } = useDialog();
   const [processes, setProcesses] = useState<ProcessItem[]>([]);
   const [loading, setLoading] = useState(false);
@@ -272,11 +276,20 @@ echo "===ENV==="; tr '\\0' '\\n' < /proc/${proc.pid}/environ 2>/dev/null
   };
 
   const handleKill = async (proc: ProcessItem, signal: 15 | 9) => {
-    const label = signal === 9 ? '强制终止 (SIGKILL)' : '终止 (SIGTERM)';
+    const label =
+      signal === 9
+        ? isEn
+          ? 'force kill (SIGKILL)'
+          : '强制终止 (SIGKILL)'
+        : isEn
+          ? 'terminate (SIGTERM)'
+          : '终止 (SIGTERM)';
     const ok = await confirm({
-      title: '终止进程',
-      message: `确定要${label}进程 ${proc.name} (PID ${proc.pid}) 吗？`,
-      confirmText: '终止',
+      title: isEn ? 'Terminate Process' : '终止进程',
+      message: isEn
+        ? `Are you sure you want to ${label} process ${proc.name} (PID ${proc.pid})?`
+        : `确定要${label}进程 ${proc.name} (PID ${proc.pid}) 吗？`,
+      confirmText: isEn ? 'Terminate' : '终止',
       danger: true,
     });
     if (!ok) return;
@@ -321,12 +334,12 @@ echo "===ENV==="; tr '\\0' '\\n' < /proc/${proc.pid}/environ 2>/dev/null
             <input
               value={query}
               onChange={(e) => setQuery(e.target.value)}
-              placeholder="筛选 PID / 用户 / 名称 / 命令行..."
+              placeholder={isEn ? 'Filter PID / User / Name / Command...' : '筛选 PID / 用户 / 名称 / 命令行...'}
               className="w-full rounded-md border border-white/10 bg-white/5 py-1 pl-8 pr-2.5 text-xs text-slate-200 outline-none focus:border-sky-500"
             />
           </div>
           <span className="text-[11px] text-slate-400">
-            共 {filtered.length} 个进程
+            {isEn ? `${filtered.length} processes` : `共 ${filtered.length} 个进程`}
           </span>
         </div>
 
@@ -336,7 +349,7 @@ echo "===ENV==="; tr '\\0' '\\n' < /proc/${proc.pid}/environ 2>/dev/null
           className="flex items-center gap-1.5 rounded-md border border-white/10 bg-white/5 px-2.5 py-1 text-slate-300 hover:bg-white/10"
         >
           <RefreshCw className={`h-3.5 w-3.5 ${loading ? 'animate-spin' : ''}`} />
-          <span>刷新</span>
+          <span>{isEn ? 'Refresh' : '刷新'}</span>
         </button>
       </div>
 
@@ -360,7 +373,7 @@ echo "===ENV==="; tr '\\0' '\\n' < /proc/${proc.pid}/environ 2>/dev/null
                     } ${isSorted ? 'text-sky-300' : ''}`}
                   >
                     <span className="inline-flex items-center gap-1 truncate">
-                      {col.label}
+                      {isEn ? col.enLabel : col.label}
                       {isSorted ? (
                         sortAsc ? (
                           <ArrowUp className="h-3 w-3 shrink-0 text-sky-400" />
@@ -376,7 +389,7 @@ echo "===ENV==="; tr '\\0' '\\n' < /proc/${proc.pid}/environ 2>/dev/null
                       onMouseDown={(e) => startResize(col.key, e)}
                       onClick={(e) => e.stopPropagation()}
                       className="absolute -right-1 top-0 z-10 h-full w-2 cursor-col-resize hover:bg-sky-400/50"
-                      title="拖动调整列宽"
+                      title={isEn ? 'Drag to resize column' : '拖动调整列宽'}
                     />
                   </th>
                 );
@@ -461,19 +474,19 @@ echo "===ENV==="; tr '\\0' '\\n' < /proc/${proc.pid}/environ 2>/dev/null
                   className="flex items-center gap-1 rounded bg-rose-500/20 px-2.5 py-1 text-[11px] text-rose-300 hover:bg-rose-500/30"
                 >
                   <Skull className="h-3.5 w-3.5" />
-                  终止进程
+                  {isEn ? 'Kill Process' : '终止进程'}
                 </button>
               </div>
 
               <div className="grid grid-cols-1 gap-1.5 text-[11px]">
                 <div className="flex gap-2">
-                  <span className="w-16 shrink-0 text-slate-400">位置</span>
+                  <span className="w-16 shrink-0 text-slate-400">{isEn ? 'Binary' : '位置'}</span>
                   <span className="break-all font-mono text-slate-200">
                     {detail.exe || '-'}
                   </span>
                 </div>
                 <div className="flex gap-2">
-                  <span className="w-16 shrink-0 text-slate-400">工作目录</span>
+                  <span className="w-16 shrink-0 text-slate-400">{isEn ? 'CWD' : '工作目录'}</span>
                   <span className="break-all font-mono text-slate-200">
                     {detail.cwd || '-'}
                   </span>
@@ -482,7 +495,7 @@ echo "===ENV==="; tr '\\0' '\\n' < /proc/${proc.pid}/environ 2>/dev/null
 
               <div className="mt-1 flex-1 rounded-md border border-white/10 bg-[#090d14] p-2 font-mono text-[11px] text-slate-300">
                 <div className="mb-1 flex items-center gap-1 text-[10px] text-slate-500">
-                  <Terminal className="h-3 w-3" /> 完整命令行
+                  <Terminal className="h-3 w-3" /> {isEn ? 'Full Command Line' : '完整命令行'}
                 </div>
                 <div className="break-all">{detail.cmdline}</div>
               </div>
@@ -490,11 +503,13 @@ echo "===ENV==="; tr '\\0' '\\n' < /proc/${proc.pid}/environ 2>/dev/null
 
             <div className="flex w-80 shrink-0 flex-col overflow-hidden">
               <div className="border-b border-white/10 bg-[#101622] px-3 py-1.5 text-[11px] font-semibold text-slate-300">
-                环境变量 ({detail.env.length})
+                {isEn ? `Environment (${detail.env.length})` : `环境变量 (${detail.env.length})`}
               </div>
               <div className="flex-1 overflow-y-auto font-mono text-[11px]">
                 {detail.env.length === 0 ? (
-                  <div className="p-3 text-slate-500">无权限或无环境变量</div>
+                  <div className="p-3 text-slate-500">
+                    {isEn ? 'No permission or no environment variables' : '无权限或无环境变量'}
+                  </div>
                 ) : (
                   detail.env.map((item, idx) => (
                     <div
@@ -515,7 +530,9 @@ echo "===ENV==="; tr '\\0' '\\n' < /proc/${proc.pid}/environ 2>/dev/null
           </>
         ) : (
           <div className="flex flex-1 items-center justify-center text-slate-500">
-            点击上方任意进程查看位置、工作目录、完整命令行与环境变量；右键可终止或复制
+            {isEn
+              ? 'Click any process above to view binary, CWD, command line & env; right-click to kill or copy'
+              : '点击上方任意进程查看位置、工作目录、完整命令行与环境变量；右键可终止或复制'}
           </div>
         )}
       </div>
@@ -532,7 +549,7 @@ echo "===ENV==="; tr '\\0' '\\n' < /proc/${proc.pid}/environ 2>/dev/null
             className="flex w-full items-center gap-2 px-3 py-1.5 text-left text-rose-300 hover:bg-white/10"
           >
             <Skull className="h-3.5 w-3.5" />
-            终止进程 (SIGTERM)
+            {isEn ? 'Terminate (SIGTERM)' : '终止进程 (SIGTERM)'}
           </button>
           <button
             type="button"
@@ -540,7 +557,7 @@ echo "===ENV==="; tr '\\0' '\\n' < /proc/${proc.pid}/environ 2>/dev/null
             className="flex w-full items-center gap-2 px-3 py-1.5 text-left text-rose-400 hover:bg-white/10"
           >
             <Skull className="h-3.5 w-3.5" />
-            强制终止 (SIGKILL)
+            {isEn ? 'Force Kill (SIGKILL)' : '强制终止 (SIGKILL)'}
           </button>
           <div className="my-1 border-t border-white/10" />
           <button
@@ -549,7 +566,7 @@ echo "===ENV==="; tr '\\0' '\\n' < /proc/${proc.pid}/environ 2>/dev/null
             className="flex w-full items-center gap-2 px-3 py-1.5 text-left text-slate-200 hover:bg-white/10"
           >
             <Copy className="h-3.5 w-3.5 text-slate-400" />
-            复制 PID
+            {isEn ? 'Copy PID' : '复制 PID'}
           </button>
           <button
             type="button"
@@ -557,7 +574,7 @@ echo "===ENV==="; tr '\\0' '\\n' < /proc/${proc.pid}/environ 2>/dev/null
             className="flex w-full items-center gap-2 px-3 py-1.5 text-left text-slate-200 hover:bg-white/10"
           >
             <Copy className="h-3.5 w-3.5 text-slate-400" />
-            复制名称
+            {isEn ? 'Copy Name' : '复制名称'}
           </button>
           <button
             type="button"
@@ -565,7 +582,7 @@ echo "===ENV==="; tr '\\0' '\\n' < /proc/${proc.pid}/environ 2>/dev/null
             className="flex w-full items-center gap-2 px-3 py-1.5 text-left text-slate-200 hover:bg-white/10"
           >
             <Copy className="h-3.5 w-3.5 text-slate-400" />
-            复制命令行
+            {isEn ? 'Copy Command' : '复制命令行'}
           </button>
           <button
             type="button"
@@ -573,7 +590,7 @@ echo "===ENV==="; tr '\\0' '\\n' < /proc/${proc.pid}/environ 2>/dev/null
             className="flex w-full items-center gap-2 px-3 py-1.5 text-left text-slate-200 hover:bg-white/10"
           >
             <Copy className="h-3.5 w-3.5 text-slate-400" />
-            复制位置
+            {isEn ? 'Copy Path' : '复制位置'}
           </button>
         </div>
       )}

@@ -2,6 +2,7 @@ import { useEffect, useState } from 'react';
 import { Activity, Cpu, HardDrive, Network, Server } from 'lucide-react';
 import type { SystemMetrics } from '@issh/core';
 import { CustomSelect } from './CustomSelect';
+import { useI18n } from '../i18n';
 
 function formatBytes(bytes: number): string {
   if (bytes <= 0) return '0 B';
@@ -11,10 +12,15 @@ function formatBytes(bytes: number): string {
   return `${val.toFixed(i >= 2 ? 1 : 0)} ${units[i]}`;
 }
 
-function formatUptime(sec: number): string {
+function formatUptime(sec: number, isEn: boolean): string {
   const days = Math.floor(sec / 86400);
   const hours = Math.floor((sec % 86400) / 3600);
   const mins = Math.floor((sec % 3600) / 60);
+  if (isEn) {
+    if (days > 0) return `${days}d ${hours}h`;
+    if (hours > 0) return `${hours}h ${mins}m`;
+    return `${mins}m`;
+  }
   if (days > 0) return `${days}天 ${hours}小时`;
   if (hours > 0) return `${hours}小时 ${mins}分`;
   return `${mins}分钟`;
@@ -42,6 +48,8 @@ export function MetricsSidebar({
   width,
   onOpenProcessManager,
 }: MetricsSidebarProps) {
+  const { locale } = useI18n();
+  const isEn = locale === 'en';
   const [selectedIface, setSelectedIface] = useState<string>('');
   const [netHistory, setNetHistory] = useState<NetSample[]>([]);
 
@@ -102,11 +110,18 @@ export function MetricsSidebar({
         <div className="flex items-center justify-between">
           <span className="flex items-center gap-1.5 font-semibold text-slate-200">
             <Server className="h-3.5 w-3.5 text-sky-400" />
-            {metrics?.hostname ?? (connected ? '采集中...' : '未连接')}
+            {metrics?.hostname ??
+              (connected
+                ? isEn
+                  ? 'Collecting...'
+                  : '采集中...'
+                : isEn
+                  ? 'Disconnected'
+                  : '未连接')}
           </span>
           {metrics && (
             <span className="rounded bg-emerald-500/15 px-1.5 py-0.5 text-[10px] text-emerald-300">
-              {formatUptime(metrics.uptimeSeconds)}
+              {formatUptime(metrics.uptimeSeconds, isEn)}
             </span>
           )}
         </div>
@@ -122,11 +137,11 @@ export function MetricsSidebar({
         <div className="flex items-center justify-between text-[11px] font-semibold uppercase tracking-wider text-slate-400">
           <span className="flex items-center gap-1.5">
             <Cpu className="h-3.5 w-3.5 text-sky-400" />
-            性能概览
+            {isEn ? 'Overview' : '性能概览'}
           </span>
           {metrics && (
             <span className="font-mono text-[10px] text-slate-400">
-              {metrics.cpu.cores} 核
+              {isEn ? `${metrics.cpu.cores} cores` : `${metrics.cpu.cores} 核`}
             </span>
           )}
         </div>
@@ -146,14 +161,14 @@ export function MetricsSidebar({
           </div>
           {metrics && (
             <div className="mt-1 text-[10px] text-slate-500">
-              负载: {metrics.cpu.loadAvg.map((v) => v.toFixed(2)).join(', ')}
+              {isEn ? 'Load:' : '负载:'} {metrics.cpu.loadAvg.map((v) => v.toFixed(2)).join(', ')}
             </div>
           )}
         </div>
 
         <div>
           <div className="mb-1 flex justify-between text-slate-300">
-            <span>内存</span>
+            <span>{isEn ? 'Memory' : '内存'}</span>
             <span className="font-mono text-[11px]">
               {metrics
                 ? `${formatBytes(metrics.memory.usedBytes)} / ${formatBytes(metrics.memory.totalBytes)}`
@@ -193,7 +208,7 @@ export function MetricsSidebar({
           <div className="flex items-center justify-between gap-2">
             <span className="flex items-center gap-1.5 text-[11px] font-semibold uppercase tracking-wider text-slate-400">
               <Network className="h-3.5 w-3.5 text-violet-400" />
-              网络
+              {isEn ? 'Network' : '网络'}
             </span>
             <CustomSelect
               value={selectedIface}
@@ -250,15 +265,15 @@ export function MetricsSidebar({
           type="button"
           onClick={onOpenProcessManager}
           className="w-full space-y-1.5 rounded-lg border border-white/10 bg-white/[0.03] p-2.5 text-left transition hover:border-sky-500/40 hover:bg-white/[0.06]"
-          title="点击打开完整进程管理界面"
+          title={isEn ? 'Open Process Manager' : '点击打开完整进程管理界面'}
         >
           <div className="flex items-center justify-between text-[11px] font-semibold uppercase tracking-wider text-slate-400">
             <span className="flex items-center gap-1.5">
               <Activity className="h-3.5 w-3.5 text-rose-400" />
-              Top 进程
+              {isEn ? 'Top Processes' : 'Top 进程'}
             </span>
             <span className="text-[10px] font-normal normal-case text-sky-400">
-              管理 &gt;
+              {isEn ? 'Manage >' : '管理 >'}
             </span>
           </div>
           <div className="space-y-1">
@@ -281,10 +296,12 @@ export function MetricsSidebar({
       <div className="space-y-2 rounded-lg border border-white/10 bg-white/[0.03] p-2.5">
         <div className="flex items-center gap-1.5 text-[11px] font-semibold uppercase tracking-wider text-slate-400">
           <HardDrive className="h-3.5 w-3.5 text-indigo-400" />
-          <span>磁盘挂载</span>
+          <span>{isEn ? 'Disk Mounts' : '磁盘挂载'}</span>
         </div>
         {!metrics ? (
-          <div className="text-[11px] text-slate-500">暂无挂载数据</div>
+          <div className="text-[11px] text-slate-500">
+            {isEn ? 'No mount data' : '暂无挂载数据'}
+          </div>
         ) : (
           <div className="space-y-2">
             {metrics.disks.slice(0, 6).map((d) => (

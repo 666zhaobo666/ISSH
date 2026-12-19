@@ -4,6 +4,7 @@ import {
   PROFILE_LOCAL_CHANGED_EVENT,
   SAVED_COMMANDS_UPDATED_EVENT,
 } from '../cloud/syncEngine';
+import { useI18n } from '../i18n';
 
 export interface SavedCommand {
   id: string;
@@ -59,11 +60,13 @@ export function SavedCommandsPane({
   connected,
   onSendCommand,
 }: SavedCommandsPaneProps) {
+  const { locale } = useI18n();
+  const isEn = locale === 'en';
   const [commands, setCommands] = useState<SavedCommand[]>(loadCommands);
   const [query, setQuery] = useState('');
   const [title, setTitle] = useState('');
   const [commandText, setCommandText] = useState('');
-  const [category, setCategory] = useState('常用');
+  const [category, setCategory] = useState('');
   const [adding, setAdding] = useState(false);
 
   useEffect(() => {
@@ -93,7 +96,7 @@ export function SavedCommandsPane({
       id: crypto.randomUUID(),
       title: title.trim(),
       command: commandText.trim(),
-      category: category.trim() || '常用',
+      category: category.trim() || (isEn ? 'General' : '常用'),
     };
     persist([item, ...commands]);
     setTitle('');
@@ -124,7 +127,7 @@ export function SavedCommandsPane({
           <input
             value={query}
             onChange={(e) => setQuery(e.target.value)}
-            placeholder="搜索命令名称、内容或分类..."
+            placeholder={isEn ? 'Search command name, content, or category...' : '搜索命令名称、内容或分类...'}
             className="w-full rounded-md border border-white/10 bg-white/5 py-1 pl-8 pr-2.5 text-xs text-slate-200 outline-none focus:border-sky-500"
           />
         </div>
@@ -134,7 +137,7 @@ export function SavedCommandsPane({
           className="flex items-center gap-1 rounded-md bg-sky-500/20 px-2.5 py-1 text-sky-300 transition hover:bg-sky-500/30"
         >
           <Plus className="h-3.5 w-3.5" />
-          <span>{adding ? '取消' : '新增命令'}</span>
+          <span>{adding ? (isEn ? 'Cancel' : '取消') : isEn ? 'Add Command' : '新增命令'}</span>
         </button>
       </div>
 
@@ -148,27 +151,27 @@ export function SavedCommandsPane({
             required
             value={title}
             onChange={(e) => setTitle(e.target.value)}
-            placeholder="名称 (如: 重启 Nginx)"
+            placeholder={isEn ? 'Name (e.g. Restart Nginx)' : '名称 (如: 重启 Nginx)'}
             className="col-span-3 rounded border border-white/10 bg-[#090d14] px-2 py-1 text-slate-200 outline-none focus:border-sky-500"
           />
           <input
             value={category}
             onChange={(e) => setCategory(e.target.value)}
-            placeholder="分类"
+            placeholder={isEn ? 'Category' : '分类'}
             className="col-span-2 rounded border border-white/10 bg-[#090d14] px-2 py-1 text-slate-200 outline-none focus:border-sky-500"
           />
           <input
             required
             value={commandText}
             onChange={(e) => setCommandText(e.target.value)}
-            placeholder="命令内容 (如: systemctl restart nginx)"
+            placeholder={isEn ? 'Command (e.g. systemctl restart nginx)' : '命令内容 (如: systemctl restart nginx)'}
             className="col-span-6 rounded border border-white/10 bg-[#090d14] px-2 py-1 font-mono text-slate-200 outline-none focus:border-sky-500"
           />
           <button
             type="submit"
             className="col-span-1 rounded bg-sky-500 py-1 font-medium text-white hover:bg-sky-400"
           >
-            保存
+            {isEn ? 'Save' : '保存'}
           </button>
         </form>
       )}
@@ -198,7 +201,7 @@ export function SavedCommandsPane({
                 type="button"
                 onClick={() => handleDelete(item.id)}
                 className="hidden rounded p-1 text-slate-500 hover:text-rose-400 group-hover:block"
-                title="删除"
+                title={isEn ? 'Delete' : '删除'}
               >
                 <Trash2 className="h-3.5 w-3.5" />
               </button>
@@ -210,20 +213,20 @@ export function SavedCommandsPane({
                 disabled={!connected}
                 onClick={() => onSendCommand(item.command, false)}
                 className="flex items-center gap-1 rounded border border-white/10 px-2 py-0.5 text-[11px] text-slate-300 hover:bg-white/10 disabled:opacity-40"
-                title="填入终端但不回车"
+                title={isEn ? 'Insert into terminal without Enter' : '填入终端但不回车'}
               >
                 <Terminal className="h-3 w-3" />
-                填入
+                {isEn ? 'Insert' : '填入'}
               </button>
               <button
                 type="button"
                 disabled={!connected}
                 onClick={() => onSendCommand(item.command, true)}
                 className="flex items-center gap-1 rounded bg-emerald-500/20 px-2 py-0.5 text-[11px] text-emerald-300 hover:bg-emerald-500/30 disabled:opacity-40"
-                title="立即发送到终端执行"
+                title={isEn ? 'Send and execute immediately' : '立即发送到终端执行'}
               >
                 <Play className="h-3 w-3" />
-                执行
+                {isEn ? 'Run' : '执行'}
               </button>
             </div>
           </div>

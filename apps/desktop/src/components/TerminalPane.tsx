@@ -16,6 +16,7 @@ import {
 } from '../utils/appPreferences';
 import { TerminalVideoRecorder } from '../utils/terminalVideoRecorder';
 import { appendSessionLogChunk } from '../utils/sessionLogs';
+import { useI18n } from '../i18n';
 
 const STRIP_ANSI_FOR_CTX =
   /\x1b\[[0-9;?]*[ -/]*[@-~]|\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)|\x1b[@-Z\\-_]/g;
@@ -105,6 +106,8 @@ export function TerminalPane({
   onReconnect,
   transformInput,
 }: TerminalPaneProps) {
+  const { locale } = useI18n();
+  const isEn = locale === 'en';
   const paneRef = useRef<HTMLDivElement>(null);
   const containerRef = useRef<HTMLDivElement>(null);
   const touchOverlayRef = useRef<HTMLDivElement>(null);
@@ -1193,7 +1196,7 @@ export function TerminalPane({
                 closeSearch();
               }
             }}
-            placeholder="查找终端内容..."
+            placeholder={isEn ? 'Find in terminal...' : '查找终端内容...'}
             className="w-40 bg-transparent px-1 py-0.5 text-xs text-slate-100 outline-none placeholder:text-slate-500"
           />
           <span className="min-w-[38px] text-center font-mono text-[10px] text-slate-400">
@@ -1204,7 +1207,7 @@ export function TerminalPane({
             onClick={() => jumpSearch(-1)}
             disabled={searchMatches.length === 0}
             className="rounded p-0.5 text-slate-300 hover:bg-white/10 disabled:opacity-30"
-            title="上一处 (Shift+Enter)"
+            title={isEn ? 'Previous (Shift+Enter)' : '上一处 (Shift+Enter)'}
           >
             <ChevronUp className="h-3.5 w-3.5" />
           </button>
@@ -1213,7 +1216,7 @@ export function TerminalPane({
             onClick={() => jumpSearch(1)}
             disabled={searchMatches.length === 0}
             className="rounded p-0.5 text-slate-300 hover:bg-white/10 disabled:opacity-30"
-            title="下一处 (Enter)"
+            title={isEn ? 'Next (Enter)' : '下一处 (Enter)'}
           >
             <ChevronDown className="h-3.5 w-3.5" />
           </button>
@@ -1221,7 +1224,7 @@ export function TerminalPane({
             type="button"
             onClick={closeSearch}
             className="rounded p-0.5 text-slate-400 hover:bg-white/10 hover:text-white"
-            title="关闭 (Esc)"
+            title={isEn ? 'Close (Esc)' : '关闭 (Esc)'}
           >
             <X className="h-3.5 w-3.5" />
           </button>
@@ -1229,25 +1232,29 @@ export function TerminalPane({
       )}
       {copiedToast && (
         <div className="pointer-events-none absolute right-4 top-3 z-40 rounded-md border border-emerald-500/30 bg-emerald-500/20 px-2.5 py-1 text-[11px] font-medium text-emerald-300 shadow-lg backdrop-blur-sm">
-          ✓ 已复制
+          {isEn ? '✓ Copied' : '✓ 已复制'}
         </div>
       )}
       {fontSizeToast !== null && (
         <div className="pointer-events-none absolute left-1/2 top-3 z-40 -translate-x-1/2 rounded-full border border-sky-500/35 bg-[#111827]/90 px-3 py-1 font-mono text-[11px] font-medium text-sky-300 shadow-lg backdrop-blur-md">
-          字号 {fontSizeToast}px
+          {isEn ? `Font ${fontSizeToast}px` : `字号 ${fontSizeToast}px`}
         </div>
       )}
       {(status === 'disconnected' || status === 'error') && onReconnect && (
         <div className="absolute inset-0 z-30 flex flex-col items-center justify-center gap-3 bg-black/40 backdrop-blur-[1px]">
           <p className="max-w-[80%] text-center text-sm text-slate-300">
-            {status === 'error' ? error || '连接失败' : '会话已断开'}
+            {status === 'error'
+              ? error || (isEn ? 'Connection failed' : '连接失败')
+              : isEn
+                ? 'Session disconnected'
+                : '会话已断开'}
           </p>
           <button
             type="button"
             onClick={onReconnect}
             className="rounded-lg bg-sky-500 px-5 py-2 text-sm font-medium text-white shadow-lg transition hover:bg-sky-400 active:scale-95"
           >
-            重连
+            {isEn ? 'Reconnect' : '重连'}
           </button>
         </div>
       )}
@@ -1261,7 +1268,7 @@ export function TerminalPane({
             onClick={handleCopy}
             className="flex w-full items-center justify-between px-3 py-1.5 text-left hover:bg-white/10"
           >
-            <span>复制</span>
+            <span>{isEn ? 'Copy' : '复制'}</span>
             <span className="text-[10px] text-slate-500">Ctrl+Shift+C</span>
           </button>
           <button
@@ -1269,7 +1276,7 @@ export function TerminalPane({
             onClick={handlePaste}
             className="flex w-full items-center justify-between px-3 py-1.5 text-left hover:bg-white/10"
           >
-            <span>粘贴</span>
+            <span>{isEn ? 'Paste' : '粘贴'}</span>
             <span className="text-[10px] text-slate-500">Ctrl+Shift+V</span>
           </button>
           <div className="my-1 border-t border-white/10" />
@@ -1278,7 +1285,7 @@ export function TerminalPane({
             onClick={handleClear}
             className="flex w-full items-center justify-between px-3 py-1.5 text-left hover:bg-white/10"
           >
-            <span>清屏</span>
+            <span>{isEn ? 'Clear' : '清屏'}</span>
           </button>
         </div>
       )}

@@ -24,11 +24,13 @@ import type { AppSshTransport } from '../transport';
 import { FileEditorModal } from '../components/FileEditorModal';
 import { FileTypeIcon, FolderIcon } from '../components/FileIcons';
 import { useDialog } from '../components/DialogProvider';
+import { useI18n } from '../i18n';
 
 interface MobileFileManagerProps {
   sessionId: string | null;
   terminalCwd: string;
   transport: AppSshTransport;
+  active?: boolean;
 }
 
 function formatSize(bytes: number): string {
@@ -51,7 +53,10 @@ export function MobileFileManager({
   sessionId,
   terminalCwd,
   transport,
+  active = true,
 }: MobileFileManagerProps) {
+  const { locale } = useI18n();
+  const isEn = locale === 'en';
   const dialog = useDialog();
   const [currentPath, setCurrentPath] = useState('/');
   const [entries, setEntries] = useState<SftpEntry[]>([]);
@@ -65,6 +70,8 @@ export function MobileFileManager({
   const [selectedPaths, setSelectedPaths] = useState<Set<string>>(() => new Set());
   const homeDirRef = useRef<string | null>(null);
   const prevSessionIdRef = useRef<string | null>(null);
+  const hasLoadedSessionRef = useRef(false);
+  const lastFollowedCwdRef = useRef<string | null>(null);
   const loadSeqRef = useRef(0);
   const uploadRef = useRef<HTMLInputElement>(null);
   const rowLongPressTimerRef = useRef<number | null>(null);
@@ -303,6 +310,8 @@ export function MobileFileManager({
     const sessionChanged = prevSessionIdRef.current !== sessionId;
     if (sessionChanged) {
       prevSessionIdRef.current = sessionId;
+      hasLoadedSessionRef.current = false;
+      lastFollowedCwdRef.current = null;
       loadSeqRef.current += 1;
       homeDirRef.current = null;
       setEntries([]);
@@ -320,12 +329,23 @@ export function MobileFileManager({
       return;
     }
 
-    if (sessionChanged) {
+    if (!active) {
+      return;
+    }
+
+    if (!hasLoadedSessionRef.current) {
+      hasLoadedSessionRef.current = true;
+      lastFollowedCwdRef.current = terminalCwd || '~';
       void loadDir(terminalCwd || '~');
-    } else if (followTerminal && terminalCwd) {
+    } else if (
+      followTerminal &&
+      terminalCwd &&
+      terminalCwd !== lastFollowedCwdRef.current
+    ) {
+      lastFollowedCwdRef.current = terminalCwd;
       void loadDir(terminalCwd);
     }
-  }, [sessionId, terminalCwd, followTerminal, loadDir]);
+  }, [sessionId, terminalCwd, followTerminal, active, loadDir]);
 
   const handleOpen = async (entry: SftpEntry) => {
     if (!sessionId) return;
@@ -432,7 +452,7 @@ export function MobileFileManager({
   if (!sessionId) {
     return (
       <div className="flex h-full items-center justify-center bg-[#0b0f17] p-6 text-center text-sm text-slate-400">
-        未连接主机
+        {isEn ? 'Not connected to any host' : '未连接主机'}
       </div>
     );
   }
@@ -455,7 +475,7 @@ export function MobileFileManager({
                 void loadDir(parent);
               }}
               className="flex h-10 w-10 items-center justify-center rounded-xl border border-white/10 bg-white/5 text-slate-200 active:bg-white/15"
-              title="上级目录"
+              title={isEn ? 'Parent Directory' : '上级目录'}
             >
               <ArrowUp className="h-4 w-4" />
             </button>
@@ -469,7 +489,7 @@ export function MobileFileManager({
               }`}
             >
               <Link2 className="h-3.5 w-3.5" />
-              跟随终端
+              {isEn ? 'Follow CWD' : '跟随终端'}
             </button>
           </div>
 
@@ -487,7 +507,7 @@ export function MobileFileManager({
                   ? 'border-sky-500/50 bg-sky-500/20 text-sky-300'
                   : 'border-white/10 bg-white/5 text-slate-200 active:bg-white/15'
               }`}
-              title={selectMode ? '退出多选' : '多选'}
+              title={selectMode ? (isEn ? 'Exit multi-select' : '退出多选') : isEn ? 'Multi-select' : '多选'}
             >
               <CheckSquare className="h-4 w-4" />
             </button>
@@ -495,7 +515,7 @@ export function MobileFileManager({
               type="button"
               onClick={() => void handleMkdir()}
               className="flex h-10 w-10 items-center justify-center rounded-xl border border-white/10 bg-white/5 text-slate-200 active:bg-white/15"
-              title="新建文件夹"
+              title={isEn ? 'New Folder' : '新建文件夹'}
             >
               <FolderPlus className="h-4 w-4" />
             </button>
@@ -503,7 +523,7 @@ export function MobileFileManager({
               type="button"
               onClick={() => void handleNewFile()}
               className="flex h-10 w-10 items-center justify-center rounded-xl border border-white/10 bg-white/5 text-slate-200 active:bg-white/15"
-              title="新建文件"
+              title={isEn ? 'New File' : '新建文件'}
             >
               <FilePlus className="h-4 w-4" />
             </button>
@@ -511,7 +531,7 @@ export function MobileFileManager({
               type="button"
               onClick={() => uploadRef.current?.click()}
               className="flex h-10 w-10 items-center justify-center rounded-xl border border-white/10 bg-white/5 text-slate-200 active:bg-white/15"
-              title="上传文件"
+              title={isEn ? 'Upload Files' : '上传文件'}
             >
               <Upload className="h-4 w-4" />
             </button>
@@ -529,7 +549,7 @@ export function MobileFileManager({
               type="button"
               onClick={() => void loadDir(currentPath)}
               className="flex h-10 w-10 items-center justify-center rounded-xl border border-white/10 bg-white/5 text-slate-200 active:bg-white/15"
-              title="刷新"
+              title={isEn ? 'Refresh' : '刷新'}
             >
               <RefreshCw className={`h-4 w-4 ${loading ? 'animate-spin text-sky-400' : ''}`} />
             </button>

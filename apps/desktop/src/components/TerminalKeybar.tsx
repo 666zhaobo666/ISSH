@@ -13,6 +13,7 @@ import {
   Lock,
   TerminalSquare,
 } from 'lucide-react';
+import { useI18n } from '../i18n';
 
 export type ModifierMode = 'off' | 'sticky' | 'locked';
 
@@ -142,6 +143,8 @@ export function TerminalKeybar({
   onSendSequence,
   onOpenCommands,
 }: TerminalKeybarProps) {
+  const { locale } = useI18n();
+  const isEn = locale === 'en';
   const [innerCtrl, setInnerCtrl] = useState<ModifierMode>('off');
   const [innerAlt, setInnerAlt] = useState<ModifierMode>('off');
   const [innerCtrlHeld, setInnerCtrlHeld] = useState(false);
@@ -495,10 +498,10 @@ export function TerminalKeybar({
           onMouseDown={preventFocus}
           onClick={onOpenCommands}
           className={`${btnBase} border-sky-500/30 bg-sky-500/15 text-sky-300`}
-          title="常用命令"
+          title={isEn ? 'Snippets' : '常用命令'}
         >
           <TerminalSquare className="mr-1 h-3.5 w-3.5" />
-          命令
+          {isEn ? 'Cmds' : '命令'}
         </button>
       )}
     </div>

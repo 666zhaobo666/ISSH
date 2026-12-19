@@ -1,5 +1,7 @@
 import { useEffect, useMemo, useRef, useState, type ReactNode } from 'react';
 import { isTouchDevice } from '../utils/touchEnv';
+import { isLightHexColor } from '../themes/terminalThemes';
+import { useI18n } from '../i18n';
 import {
   ChevronDown,
   ChevronUp,
@@ -96,10 +98,19 @@ export function prepareCommandForPty(raw: string): string {
  * Lightweight, XSS-safe React shell syntax highlighter.
  * Renders identical character metrics to the overlaid transparent textarea.
  */
-function highlightShellLines(code: string): ReactNode[] {
+function highlightShellLines(code: string, isLightSurface = false): ReactNode[] {
   const lines = code.split('\n');
   const nodes: ReactNode[] = [];
   let keyIdx = 0;
+
+  const clsComment = isLightSurface ? 'italic text-slate-500' : 'italic text-slate-500';
+  const clsOp = isLightSurface ? 'font-semibold text-violet-700' : 'font-semibold text-violet-400';
+  const clsBackslash = isLightSurface ? 'font-bold text-violet-700' : 'font-bold text-violet-400';
+  const clsString = isLightSurface ? 'text-emerald-700' : 'text-emerald-400';
+  const clsVar = isLightSurface ? 'text-cyan-700' : 'text-cyan-300';
+  const clsCmd = isLightSurface ? 'font-semibold text-blue-700' : 'font-semibold text-sky-400';
+  const clsFlag = isLightSurface ? 'text-amber-700' : 'text-amber-300';
+  const clsToken = isLightSurface ? 'text-slate-900' : 'text-slate-200';
 
   for (let li = 0; li < lines.length; li += 1) {
     const line = lines[li];
@@ -121,7 +132,7 @@ function highlightShellLines(code: string): ReactNode[] {
       // Comment (# to end of line, when at start or preceded by whitespace)
       if (line[i] === '#' && (i === 0 || /\s/.test(line[i - 1]))) {
         nodes.push(
-          <span key={keyIdx++} className="italic text-slate-500">
+          <span key={keyIdx++} className={clsComment}>
             {line.slice(i)}
           </span>
         );
@@ -132,7 +143,7 @@ function highlightShellLines(code: string): ReactNode[] {
       // Line continuation backslash at end of line (with optional trailing spaces)
       if (line[i] === '\\' && /^[ \t]*$/.test(line.slice(i + 1))) {
         nodes.push(
-          <span key={keyIdx++} className="font-bold text-violet-400">
+          <span key={keyIdx++} className={clsBackslash}>
             {line.slice(i)}
           </span>
         );
@@ -156,7 +167,7 @@ function highlightShellLines(code: string): ReactNode[] {
           j += 1;
         }
         nodes.push(
-          <span key={keyIdx++} className="text-emerald-400">
+          <span key={keyIdx++} className={clsString}>
             {line.slice(i, j)}
           </span>
         );
@@ -169,7 +180,7 @@ function highlightShellLines(code: string): ReactNode[] {
       const two = line.slice(i, i + 2);
       if (two === '&&' || two === '||' || two === '>>' || two === '<<' || two === '2>') {
         nodes.push(
-          <span key={keyIdx++} className="font-semibold text-violet-400">
+          <span key={keyIdx++} className={clsOp}>
             {two}
           </span>
         );
@@ -179,7 +190,7 @@ function highlightShellLines(code: string): ReactNode[] {
       }
       if (line[i] === '|' || line[i] === ';' || line[i] === '>' || line[i] === '<') {
         nodes.push(
-          <span key={keyIdx++} className="font-semibold text-violet-400">
+          <span key={keyIdx++} className={clsOp}>
             {line[i]}
           </span>
         );
@@ -207,14 +218,14 @@ function highlightShellLines(code: string): ReactNode[] {
       const token = line.slice(i, j);
       if (token.startsWith('$')) {
         nodes.push(
-          <span key={keyIdx++} className="text-cyan-300">
+          <span key={keyIdx++} className={clsVar}>
             {token}
           </span>
         );
         expectCmd = false;
       } else if (expectCmd) {
         nodes.push(
-          <span key={keyIdx++} className="font-semibold text-sky-400">
+          <span key={keyIdx++} className={clsCmd}>
             {token}
           </span>
         );
@@ -226,13 +237,13 @@ function highlightShellLines(code: string): ReactNode[] {
           /^[A-Za-z_][A-Za-z0-9_]*=/.test(token);
       } else if (token.startsWith('-')) {
         nodes.push(
-          <span key={keyIdx++} className="text-amber-300">
+          <span key={keyIdx++} className={clsFlag}>
             {token}
           </span>
         );
       } else {
         nodes.push(
-          <span key={keyIdx++} className="text-slate-200">
+          <span key={keyIdx++} className={clsToken}>
             {token}
           </span>
         );
@@ -270,6 +281,9 @@ export function TerminalCommandInput({
   onToggleFullscreen,
   onExecute,
 }: TerminalCommandInputProps) {
+  const { locale } = useI18n();
+  const isEn = locale === 'en';
+  const isLightSurface = isLightHexColor(terminalBg);
   const [value, setValue] = useState('');
   const [focused, setFocused] = useState(false);
   const [collapsed, setCollapsed] = useState<boolean>(() => {
@@ -292,7 +306,10 @@ export function TerminalCommandInput({
     () => /\\[ \t]*\n/.test(value.replace(/\r\n/g, '\n')),
     [value]
   );
-  const highlighted = useMemo(() => highlightShellLines(value), [value]);
+  const highlighted = useMemo(
+    () => highlightShellLines(value, isLightSurface),
+    [value, isLightSurface]
+  );
 
   // Auto-resize textarea & highlight backdrop height smoothly (1 line 36px, max 156px ~6.5 lines)
   useEffect(() => {
@@ -398,27 +415,49 @@ export function TerminalCommandInput({
   const isConnecting = connectionStatus === 'connecting';
   const showDesktopToolbar = !isMobile && Boolean(terminalBg);
 
+  const iconBtnCls = isLightSurface
+    ? 'flex h-7 w-7 items-center justify-center rounded-md text-slate-600 transition hover:bg-black/10 hover:text-slate-950'
+    : 'flex h-7 w-7 items-center justify-center rounded-md text-slate-300 transition hover:bg-white/10 hover:text-white';
+
   const renderToolbarIcons = () => {
     if (!showDesktopToolbar) return null;
     return (
-      <div className="flex shrink-0 items-center gap-0.5 border-l border-white/10 pl-1.5">
+      <div
+        className={`flex shrink-0 items-center gap-0.5 border-l pl-1.5 ${
+          isLightSurface ? 'border-slate-900/15' : 'border-white/10'
+        }`}
+      >
         {onToggleConnection && (
           <button
             type="button"
             onClick={onToggleConnection}
             title={
               isConnected
-                ? '已连接（点击断开）'
+                ? isEn
+                  ? 'Connected (click to disconnect)'
+                  : '已连接（点击断开）'
                 : isConnecting
-                  ? '正在连接...'
-                  : '已断开（点击重连）'
+                  ? isEn
+                    ? 'Connecting...'
+                    : '正在连接...'
+                  : isEn
+                    ? 'Disconnected (click to reconnect)'
+                    : '已断开（点击重连）'
             }
-            className={`flex h-7 w-7 items-center justify-center rounded-md transition hover:bg-white/10 ${
+            className={`flex h-7 w-7 items-center justify-center rounded-md transition ${
+              isLightSurface ? 'hover:bg-black/10' : 'hover:bg-white/10'
+            } ${
               isConnected
-                ? 'text-emerald-400'
+                ? isLightSurface
+                  ? 'text-emerald-600'
+                  : 'text-emerald-400'
                 : isConnecting
-                  ? 'animate-pulse text-amber-300'
-                  : 'text-rose-400'
+                  ? isLightSurface
+                    ? 'animate-pulse text-amber-600'
+                    : 'animate-pulse text-amber-300'
+                  : isLightSurface
+                    ? 'text-rose-600'
+                    : 'text-rose-400'
             }`}
           >
             <Zap className="h-3.5 w-3.5 fill-current" />
@@ -428,8 +467,8 @@ export function TerminalCommandInput({
           <button
             type="button"
             onClick={onCopy}
-            title="复制"
-            className="flex h-7 w-7 items-center justify-center rounded-md text-slate-300 transition hover:bg-white/10 hover:text-white"
+            title={isEn ? 'Copy' : '复制'}
+            className={iconBtnCls}
           >
             <Copy className="h-3.5 w-3.5" />
           </button>
@@ -438,8 +477,8 @@ export function TerminalCommandInput({
           <button
             type="button"
             onClick={onPaste}
-            title="粘贴"
-            className="flex h-7 w-7 items-center justify-center rounded-md text-slate-300 transition hover:bg-white/10 hover:text-white"
+            title={isEn ? 'Paste' : '粘贴'}
+            className={iconBtnCls}
           >
             <ClipboardPaste className="h-3.5 w-3.5" />
           </button>
@@ -448,8 +487,8 @@ export function TerminalCommandInput({
           <button
             type="button"
             onClick={onSearch}
-            title="查找"
-            className="flex h-7 w-7 items-center justify-center rounded-md text-slate-300 transition hover:bg-white/10 hover:text-white"
+            title={isEn ? 'Find' : '查找'}
+            className={iconBtnCls}
           >
             <Search className="h-3.5 w-3.5" />
           </button>
@@ -458,8 +497,8 @@ export function TerminalCommandInput({
           <button
             type="button"
             onClick={onEditHost}
-            title="设置（编辑主机）"
-            className="flex h-7 w-7 items-center justify-center rounded-md text-slate-300 transition hover:bg-white/10 hover:text-white"
+            title={isEn ? 'Host Settings' : '设置（编辑主机）'}
+            className={iconBtnCls}
           >
             <Settings className="h-3.5 w-3.5" />
           </button>
@@ -468,9 +507,25 @@ export function TerminalCommandInput({
           <button
             type="button"
             onClick={onToggleBottom}
-            title={bottomVisible ? '隐藏底栏' : '显示底栏'}
-            className={`flex h-7 w-7 items-center justify-center rounded-md transition hover:bg-white/10 ${
-              bottomVisible ? 'text-slate-300 hover:text-white' : 'text-sky-400'
+            title={
+              bottomVisible
+                ? isEn
+                  ? 'Hide Bottom Bar'
+                  : '隐藏底栏'
+                : isEn
+                  ? 'Show Bottom Bar'
+                  : '显示底栏'
+            }
+            className={`flex h-7 w-7 items-center justify-center rounded-md transition ${
+              isLightSurface ? 'hover:bg-black/10' : 'hover:bg-white/10'
+            } ${
+              bottomVisible
+                ? isLightSurface
+                  ? 'text-slate-600 hover:text-slate-950'
+                  : 'text-slate-300 hover:text-white'
+                : isLightSurface
+                  ? 'text-sky-600'
+                  : 'text-sky-400'
             }`}
           >
             {bottomVisible ? (
@@ -484,9 +539,25 @@ export function TerminalCommandInput({
           <button
             type="button"
             onClick={onToggleFullscreen}
-            title={isFullscreen ? '退出全屏 (Esc)' : '全屏'}
-            className={`flex h-7 w-7 items-center justify-center rounded-md transition hover:bg-white/10 ${
-              isFullscreen ? 'text-sky-400' : 'text-slate-300 hover:text-white'
+            title={
+              isFullscreen
+                ? isEn
+                  ? 'Exit Fullscreen (Esc)'
+                  : '退出全屏 (Esc)'
+                : isEn
+                  ? 'Fullscreen'
+                  : '全屏'
+            }
+            className={`flex h-7 w-7 items-center justify-center rounded-md transition ${
+              isLightSurface ? 'hover:bg-black/10' : 'hover:bg-white/10'
+            } ${
+              isFullscreen
+                ? isLightSurface
+                  ? 'text-sky-600'
+                  : 'text-sky-400'
+                : isLightSurface
+                  ? 'text-slate-600 hover:text-slate-950'
+                  : 'text-slate-300 hover:text-white'
             }`}
           >
             {isFullscreen ? (
@@ -503,19 +574,23 @@ export function TerminalCommandInput({
   if (collapsed) {
     return (
       <div
-        data-terminal-surface={terminalBg ? 'true' : undefined}
+        data-terminal-surface={terminalBg ? (isLightSurface ? 'light' : 'true') : undefined}
         style={terminalBg ? { backgroundColor: terminalBg } : undefined}
-        className={`flex h-8 shrink-0 items-center justify-between border-t border-white/10 px-3 text-[11px] text-slate-400 ${
-          terminalBg ? '' : 'bg-[#0d121c]'
-        }`}
+        className={`flex h-8 shrink-0 items-center justify-between border-t px-3 text-[11px] ${
+          isLightSurface
+            ? 'border-slate-900/15 text-slate-600'
+            : 'border-white/10 text-slate-400'
+        } ${terminalBg ? '' : 'bg-[#0d121c]'}`}
       >
         <button
           type="button"
           onClick={toggleCollapsed}
-          className="flex items-center gap-1.5 transition hover:text-sky-300"
+          className={`flex items-center gap-1.5 transition ${
+            isLightSurface ? 'hover:text-sky-700' : 'hover:text-sky-300'
+          }`}
         >
-          <Terminal className="h-3 w-3 text-sky-400" />
-          <span>命令输入框</span>
+          <Terminal className={`h-3 w-3 ${isLightSurface ? 'text-sky-600' : 'text-sky-400'}`} />
+          <span>{isEn ? 'Command Input' : '命令输入框'}</span>
           <ChevronUp className="h-3 w-3" />
         </button>
         {renderToolbarIcons()}
@@ -525,22 +600,38 @@ export function TerminalCommandInput({
 
   return (
     <div
-      data-terminal-surface={terminalBg ? 'true' : undefined}
+      data-terminal-surface={terminalBg ? (isLightSurface ? 'light' : 'true') : undefined}
       style={terminalBg ? { backgroundColor: terminalBg } : undefined}
-      className={`shrink-0 border-t border-white/10 px-2.5 py-1.5 ${
-        terminalBg ? '' : 'bg-[#0d121c]'
-      }`}
+      className={`shrink-0 border-t px-2.5 py-1.5 ${
+        isLightSurface ? 'border-slate-900/15' : 'border-white/10'
+      } ${terminalBg ? '' : 'bg-[#0d121c]'}`}
     >
       {/* Compact meta bar when multi-line / continuation */}
       {lineCount > 1 && (
-        <div className="mb-1.5 flex items-center justify-between px-0.5 text-[10px] text-slate-400">
+        <div
+          className={`mb-1.5 flex items-center justify-between px-0.5 text-[10px] ${
+            isLightSurface ? 'text-slate-600' : 'text-slate-400'
+          }`}
+        >
           <div className="flex items-center gap-1.5">
-            <span className="rounded bg-sky-500/15 px-1.5 py-0.5 font-mono text-sky-300">
-              {lineCount} 行
+            <span
+              className={`rounded px-1.5 py-0.5 font-mono ${
+                isLightSurface
+                  ? 'bg-sky-600/12 text-sky-700'
+                  : 'bg-sky-500/15 text-sky-300'
+              }`}
+            >
+              {isEn ? `${lineCount} lines` : `${lineCount} 行`}
             </span>
             {hasContinuation && (
-              <span className="rounded bg-violet-500/15 px-1.5 py-0.5 text-violet-300">
-                自动解析 \ 续行
+              <span
+                className={`rounded px-1.5 py-0.5 ${
+                  isLightSurface
+                    ? 'bg-violet-600/12 text-violet-700'
+                    : 'bg-violet-500/15 text-violet-300'
+                }`}
+              >
+                {isEn ? 'Auto-join \\ lines' : '自动解析 \\ 续行'}
               </span>
             )}
           </div>
@@ -552,9 +643,13 @@ export function TerminalCommandInput({
               setValue('');
               keepInputFocusedOnMobile();
             }}
-            className="flex items-center gap-0.5 rounded px-1.5 py-0.5 text-slate-400 hover:bg-white/10 hover:text-white"
+            className={`flex items-center gap-0.5 rounded px-1.5 py-0.5 ${
+              isLightSurface
+                ? 'text-slate-600 hover:bg-black/10 hover:text-slate-950'
+                : 'text-slate-400 hover:bg-white/10 hover:text-white'
+            }`}
           >
-            <X className="h-3 w-3" /> 清空
+            <X className="h-3 w-3" /> {isEn ? 'Clear' : '清空'}
           </button>
         </div>
       )}
@@ -564,18 +659,24 @@ export function TerminalCommandInput({
         <button
           type="button"
           onClick={toggleCollapsed}
-          title="收起命令输入框"
-          className="flex h-9 w-7 shrink-0 items-center justify-center rounded-lg text-slate-500 transition hover:bg-white/10 hover:text-slate-200"
+          title={isEn ? 'Collapse Command Input' : '收起命令输入框'}
+          className={`flex h-9 w-7 shrink-0 items-center justify-center rounded-lg transition ${
+            isLightSurface
+              ? 'text-slate-500 hover:bg-black/10 hover:text-slate-900'
+              : 'text-slate-500 hover:bg-white/10 hover:text-slate-200'
+          }`}
         >
           <ChevronDown className="h-3.5 w-3.5" />
         </button>
 
         {/* Highlighted Shell Editor Overlay */}
         <div
-          className={`relative min-w-0 flex-1 overflow-hidden rounded-lg border transition focus-within:border-sky-400/70 ${
-            terminalBg
-              ? 'border-white/10 bg-white/[0.06]'
-              : 'border-white/10 bg-[#090d14]'
+          className={`relative min-w-0 flex-1 overflow-hidden rounded-lg border transition ${
+            isLightSurface
+              ? 'border-slate-900/20 bg-black/[0.045] shadow-inner focus-within:border-sky-600 focus-within:bg-black/[0.025] focus-within:ring-1 focus-within:ring-sky-600/25'
+              : terminalBg
+                ? 'border-white/15 bg-white/[0.06] focus-within:border-sky-400/70'
+                : 'border-white/10 bg-[#090d14] focus-within:border-sky-400/70'
           }`}
         >
           <pre
@@ -587,7 +688,9 @@ export function TerminalCommandInput({
             {value ? (
               highlighted
             ) : !focused ? (
-              <span className="text-slate-500">输入或粘贴命令</span>
+              <span className={isLightSurface ? 'text-slate-500' : 'text-slate-500'}>
+                {isEn ? 'Type or paste command' : '输入或粘贴命令'}
+              </span>
             ) : (
               ' '
             )}
@@ -614,8 +717,13 @@ export function TerminalCommandInput({
             autoCapitalize="off"
             autoCorrect="off"
             autoComplete="off"
-            className="issh-cmd-caret absolute inset-0 m-0 h-full w-full resize-none overflow-auto whitespace-pre-wrap break-words bg-transparent px-3 py-2 font-mono text-[13px] leading-[1.45] text-transparent outline-none selection:bg-sky-500/30 disabled:cursor-not-allowed disabled:opacity-50"
-            style={{ wordBreak: 'break-word' }}
+            className={`absolute inset-0 m-0 h-full w-full resize-none overflow-auto whitespace-pre-wrap break-words bg-transparent px-3 py-2 font-mono text-[13px] leading-[1.45] text-transparent outline-none selection:bg-sky-500/30 disabled:cursor-not-allowed disabled:opacity-50 ${
+              isLightSurface ? '' : 'issh-cmd-caret'
+            }`}
+            style={{
+              wordBreak: 'break-word',
+              caretColor: isLightSurface ? '#0f172a' : undefined,
+            }}
           />
         </div>
 
@@ -629,8 +737,12 @@ export function TerminalCommandInput({
               setValue('');
               keepInputFocusedOnMobile();
             }}
-            title="清空"
-            className="flex h-9 w-8 shrink-0 items-center justify-center rounded-lg text-slate-400 hover:bg-white/10 hover:text-white"
+            title={isEn ? 'Clear' : '清空'}
+            className={`flex h-9 w-8 shrink-0 items-center justify-center rounded-lg ${
+              isLightSurface
+                ? 'text-slate-500 hover:bg-black/10 hover:text-slate-900'
+                : 'text-slate-400 hover:bg-white/10 hover:text-white'
+            }`}
           >
             <X className="h-3.5 w-3.5" />
           </button>
@@ -643,11 +755,19 @@ export function TerminalCommandInput({
           onMouseDown={(e) => e.preventDefault()}
           onPointerDown={(e) => e.preventDefault()}
           onClick={handleSend}
-          title={isMobile ? '发送（空内容发送回车）' : '发送命令 / 空内容回车 (Enter)'}
+          title={
+            isMobile
+              ? isEn
+                ? 'Send (empty sends Enter)'
+                : '发送（空内容发送回车）'
+              : isEn
+                ? 'Send command / Enter when empty'
+                : '发送命令 / 空内容回车 (Enter)'
+          }
           className="flex h-8 shrink-0 items-center justify-center gap-1 rounded-lg bg-sky-500 px-2.5 text-xs font-medium text-white transition hover:bg-sky-400 active:scale-95 disabled:opacity-40"
         >
           <CornerDownLeft className="h-3.5 w-3.5" />
-          <span>发送</span>
+          <span>{isEn ? 'Send' : '发送'}</span>
         </button>
 
         {/* FinalShell-style quick terminal action icons */}

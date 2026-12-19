@@ -295,7 +295,7 @@ export function TerminalRightRail({
       >
         <div className="flex flex-col items-center gap-1.5">
           {/* Dynamic Workspace Controls */}
-          {!isLocalSession && (
+          {!isFullscreen && !isLocalSession && (
             <button
               type="button"
               onClick={onToggleMetrics}

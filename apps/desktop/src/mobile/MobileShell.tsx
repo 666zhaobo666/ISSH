@@ -76,6 +76,7 @@ import { MobileFileManager } from './MobileFileManager';
 import { MobileMonitorView } from './MobileMonitorView';
 import { pushBackHandler } from '../utils/backStack';
 import type { FeatureFlags } from '../utils/featureFlags';
+import { isLightHexColor } from '../themes/terminalThemes';
 import { useI18n } from '../i18n';
 
 export type MobileNavTab =
@@ -274,6 +275,8 @@ export function MobileShell({
   const [commandsOpen, setCommandsOpen] = useState(false);
   const [toolsOpen, setToolsOpen] = useState(false);
   const [toolboxOpen, setToolboxOpen] = useState(false);
+  const [newTabPickerOpen, setNewTabPickerOpen] = useState(false);
+  const [newTabQuery, setNewTabQuery] = useState('');
   const [ctrlMode, setCtrlMode] = useState<ModifierMode>('off');
   const [altMode, setAltMode] = useState<ModifierMode>('off');
   const [ctrlHeld, setCtrlHeld] = useState(false);
@@ -361,6 +364,14 @@ export function MobileShell({
       return true;
     });
   }, [toolboxOpen]);
+
+  useEffect(() => {
+    if (!newTabPickerOpen) return;
+    return pushBackHandler(() => {
+      setNewTabPickerOpen(false);
+      return true;
+    });
+  }, [newTabPickerOpen]);
 
   const visibleNavItems = NAV_ITEMS.filter((item) => {
     if (item.id === 'files' && !features.fileManager) return false;
@@ -671,9 +682,13 @@ export function MobileShell({
               })}
               <button
                 type="button"
-                onClick={onNewHost}
+                onClick={() => {
+                  setNewTabQuery('');
+                  setNewTabPickerOpen(true);
+                }}
                 className="flex h-8 w-8 shrink-0 items-center justify-center rounded-lg border border-dashed border-white/20 text-sky-300 active:bg-sky-500/15"
-                aria-label="新建主机"
+                title={isEn ? 'New tab (open saved connection)' : '新标签页（打开已有连接）'}
+                aria-label={isEn ? 'Open saved connection' : '打开已有连接'}
               >
                 <Plus className="h-3.5 w-3.5" />
               </button>
@@ -703,13 +718,23 @@ export function MobileShell({
               }`}
             >
               {/* Compact terminal-integrated action strip (connection status, search, fullscreen) */}
-              {currentSessionTab && !mobileFullscreen && (
+              {currentSessionTab && !mobileFullscreen && (() => {
+                const isLightTerm = isLightHexColor(terminalTheme.background);
+                return (
                 <div
-                  data-terminal-surface="true"
+                  data-terminal-surface={isLightTerm ? 'light' : 'true'}
                   style={{ backgroundColor: terminalTheme.background ?? '#090d14' }}
-                  className="flex h-8 shrink-0 items-center justify-between border-b border-white/10 px-2.5 text-[11px] text-slate-400"
+                  className={`flex h-8 shrink-0 items-center justify-between border-b px-2.5 text-[11px] ${
+                    isLightTerm
+                      ? 'border-slate-900/15 text-slate-600'
+                      : 'border-white/10 text-slate-400'
+                  }`}
                 >
-                  <span className="min-w-0 truncate font-mono text-slate-300">
+                  <span
+                    className={`min-w-0 truncate font-mono ${
+                      isLightTerm ? 'text-slate-800' : 'text-slate-300'
+                    }`}
+                  >
                     {currentSessionTab.host.username}@{currentSessionTab.host.host}
                   </span>
                   <div className="flex shrink-0 items-center gap-1">
@@ -724,17 +749,31 @@ export function MobileShell({
                       }}
                       title={
                         currentSessionTab.status === 'connected'
-                          ? '已连接（点击断开）'
+                          ? isEn
+                            ? 'Connected (tap to disconnect)'
+                            : '已连接（点击断开）'
                           : currentSessionTab.status === 'connecting'
-                            ? '正在连接...'
-                            : '已断开（点击重连）'
+                            ? isEn
+                              ? 'Connecting...'
+                              : '正在连接...'
+                            : isEn
+                              ? 'Disconnected (tap to reconnect)'
+                              : '已断开（点击重连）'
                       }
-                      className={`flex h-6 w-6 items-center justify-center rounded-md active:bg-white/15 ${
+                      className={`flex h-6 w-6 items-center justify-center rounded-md ${
+                        isLightTerm ? 'active:bg-black/10' : 'active:bg-white/15'
+                      } ${
                         currentSessionTab.status === 'connected'
-                          ? 'text-emerald-400'
+                          ? isLightTerm
+                            ? 'text-emerald-600'
+                            : 'text-emerald-400'
                           : currentSessionTab.status === 'connecting'
-                            ? 'animate-pulse text-amber-300'
-                            : 'text-rose-400'
+                            ? isLightTerm
+                              ? 'animate-pulse text-amber-600'
+                              : 'animate-pulse text-amber-300'
+                            : isLightTerm
+                              ? 'text-rose-600'
+                              : 'text-rose-400'
                       }`}
                     >
                       <Zap className="h-3.5 w-3.5 fill-current" />
@@ -746,8 +785,12 @@ export function MobileShell({
                           .get(currentSessionTab.tabId)
                           ?.openSearch()
                       }
-                      title="查找终端内容"
-                      className="flex h-6 w-6 items-center justify-center rounded-md text-slate-300 active:bg-white/15"
+                      title={isEn ? 'Find in terminal' : '查找终端内容'}
+                      className={`flex h-6 w-6 items-center justify-center rounded-md ${
+                        isLightTerm
+                          ? 'text-slate-600 active:bg-black/10'
+                          : 'text-slate-300 active:bg-white/15'
+                      }`}
                     >
                       <Search className="h-3.5 w-3.5" />
                     </button>
@@ -755,10 +798,16 @@ export function MobileShell({
                       type="button"
                       onClick={() => setToolsOpen(true)}
                       title={isEn ? 'Terminal Tools (Record / Save / Encoding)' : '终端工具箱（录屏 / 保存文本 / 编码）'}
-                      className={`relative flex h-6 w-6 items-center justify-center rounded-md active:bg-white/15 ${
+                      className={`relative flex h-6 w-6 items-center justify-center rounded-md ${
+                        isLightTerm ? 'active:bg-black/10' : 'active:bg-white/15'
+                      } ${
                         recordingByTab[currentSessionTab.tabId]
-                          ? 'text-rose-400'
-                          : 'text-slate-300'
+                          ? isLightTerm
+                            ? 'text-rose-600'
+                            : 'text-rose-400'
+                          : isLightTerm
+                            ? 'text-slate-600'
+                            : 'text-slate-300'
                       }`}
                     >
                       <Wrench className="h-3.5 w-3.5" />
@@ -769,14 +818,19 @@ export function MobileShell({
                     <button
                       type="button"
                       onClick={() => setMobileFullscreen(true)}
-                      title="全屏专注模式"
-                      className="flex h-6 w-6 items-center justify-center rounded-md text-slate-300 active:bg-white/15"
+                      title={isEn ? 'Fullscreen focus mode' : '全屏专注模式'}
+                      className={`flex h-6 w-6 items-center justify-center rounded-md ${
+                        isLightTerm
+                          ? 'text-slate-600 active:bg-black/10'
+                          : 'text-slate-300 active:bg-white/15'
+                      }`}
                     >
                       <Maximize2 className="h-3.5 w-3.5" />
                     </button>
                   </div>
                 </div>
-              )}
+                );
+              })()}
 
               <div className="relative min-h-0 flex-1 bg-[#0b0f17]">
                 {mobileFullscreen && currentSessionTab && (
@@ -853,13 +907,15 @@ export function MobileShell({
                     <div className="flex h-16 w-16 items-center justify-center rounded-2xl bg-white/5 text-sky-400">
                       <TerminalIcon className="h-8 w-8" />
                     </div>
-                    <p className="text-sm">尚未连接任何 SSH 会话</p>
+                    <p className="text-sm">
+                      {isEn ? 'No active SSH session' : '尚未连接任何 SSH 会话'}
+                    </p>
                     <button
                       type="button"
                       onClick={() => onChangeTab('hosts')}
                       className="h-11 rounded-xl bg-sky-500 px-6 text-sm font-medium text-white active:scale-95"
                     >
-                      选择主机连接
+                      {isEn ? 'Choose Host to Connect' : '选择主机连接'}
                     </button>
                   </div>
                 )}
@@ -900,12 +956,47 @@ export function MobileShell({
               )}
             </div>
 
-            {activeTab === 'files' && (
-              <MobileFileManager
-                sessionId={currentSessionTab?.sessionId ?? null}
-                terminalCwd={currentSessionTab?.cwd ?? '~'}
-                transport={transport}
-              />
+            {/* Keep File Managers mounted per SSH session tab so switching tabs never reloads SFTP */}
+            {features.fileManager && (
+              <div
+                className={`h-full w-full ${
+                  activeTab === 'files' ? 'block' : 'hidden'
+                }`}
+              >
+                {tabs
+                  .filter((tab) => (tab.host.protocol ?? 'ssh') === 'ssh')
+                  .map((tab) => {
+                    const isActiveFileTab =
+                      activeTab === 'files' && tab.tabId === activeSessionTabId;
+                    return (
+                      <div
+                        key={tab.tabId}
+                        className={`h-full w-full ${
+                          tab.tabId === activeSessionTabId ? 'block' : 'hidden'
+                        }`}
+                      >
+                        <MobileFileManager
+                          sessionId={tab.sessionId}
+                          terminalCwd={tab.cwd}
+                          transport={transport}
+                          active={isActiveFileTab}
+                        />
+                      </div>
+                    );
+                  })}
+                {(!currentSessionTab ||
+                  (currentSessionTab.host.protocol ?? 'ssh') !== 'ssh') && (
+                  <div className="flex h-full items-center justify-center bg-[#0b0f17] p-6 text-center text-sm text-slate-400">
+                    {currentSessionTab
+                      ? isEn
+                        ? 'File manager is not supported for this protocol'
+                        : '当前协议不支持文件管理'
+                      : isEn
+                        ? 'Not connected to any host'
+                        : '未连接主机'}
+                  </div>
+                )}
+              </div>
             )}
 
             {activeTab === 'metrics' && (
@@ -1043,6 +1134,118 @@ export function MobileShell({
         </div>
       </div>
 
+      {/* New Tab Existing-Host Picker Sheet (Mobile bottom sheet / Tablet centered modal) */}
+      {newTabPickerOpen && (
+        <div
+          onClick={() => setNewTabPickerOpen(false)}
+          className="fixed inset-0 z-50 flex flex-col justify-end bg-black/60 backdrop-blur-sm sm:items-center sm:justify-center sm:p-6"
+        >
+          <div
+            onClick={(e) => e.stopPropagation()}
+            className="jelly-modal-enter flex max-h-[72vh] w-full flex-col rounded-t-3xl border-t border-white/15 bg-[#121826] p-4 pb-[calc(1rem+env(safe-area-inset-bottom))] shadow-2xl sm:max-w-md sm:rounded-3xl sm:border sm:pb-4"
+          >
+            <div className="mx-auto mb-3 h-1 w-10 rounded-full bg-white/20 sm:hidden" />
+            <div className="mb-3 flex items-center justify-between px-1">
+              <span className="text-sm font-semibold text-white">
+                {isEn ? 'Open Saved Connection' : '选择已有连接'}
+              </span>
+              <button
+                type="button"
+                onClick={() => setNewTabPickerOpen(false)}
+                className="flex h-8 w-8 items-center justify-center rounded-xl text-slate-400 active:bg-white/10"
+              >
+                <X className="h-4 w-4" />
+              </button>
+            </div>
+            <div className="relative mb-2.5">
+              <Search className="pointer-events-none absolute left-3 top-1/2 h-3.5 w-3.5 -translate-y-1/2 text-slate-400" />
+              <input
+                type="text"
+                value={newTabQuery}
+                onChange={(e) => setNewTabQuery(e.target.value)}
+                placeholder={isEn ? 'Search saved hosts to open a new tab...' : '搜索已有主机以打开新标签页...'}
+                className="w-full rounded-xl border border-white/10 bg-black/25 py-2 pl-9 pr-3 text-xs text-slate-100 placeholder-slate-400 outline-none focus:border-emerald-500/50"
+              />
+            </div>
+            <div className="min-h-0 flex-1 space-y-1 overflow-y-auto py-1">
+              {(() => {
+                const q = newTabQuery.trim().toLowerCase();
+                const filtered = hosts.filter((h) => {
+                  if (!q) return true;
+                  return (
+                    h.name.toLowerCase().includes(q) ||
+                    h.host.toLowerCase().includes(q) ||
+                    (h.username ?? '').toLowerCase().includes(q) ||
+                    (h.group ?? '').toLowerCase().includes(q) ||
+                    (h.protocol ?? 'ssh').toLowerCase().includes(q)
+                  );
+                });
+                if (filtered.length === 0) {
+                  return (
+                    <div className="px-3 py-8 text-center text-xs text-slate-400">
+                      {hosts.length === 0
+                        ? isEn
+                          ? 'No saved hosts yet'
+                          : '暂无已保存主机'
+                        : isEn
+                          ? 'No matching hosts found'
+                          : '未找到匹配主机'}
+                    </div>
+                  );
+                }
+                return filtered.map((h) => {
+                  const proto = (h.protocol ?? 'ssh').toUpperCase();
+                  return (
+                    <button
+                      key={h.id}
+                      type="button"
+                      onClick={() => {
+                        setNewTabPickerOpen(false);
+                        onConnectHost(h);
+                      }}
+                      className="jelly-press flex w-full items-center justify-between gap-2.5 rounded-xl px-3 py-2.5 text-left transition active:bg-white/10 hover:bg-white/8"
+                    >
+                      <div className="min-w-0">
+                        <div className="truncate text-xs font-medium text-slate-100">
+                          {h.name}
+                        </div>
+                        <div className="truncate font-mono text-[10.5px] text-slate-400">
+                          {h.username ? `${h.username}@` : ''}
+                          {h.host}:{h.port}
+                        </div>
+                      </div>
+                      <span
+                        className={`shrink-0 rounded px-1.5 py-0.5 font-mono text-[10px] font-medium ${
+                          proto === 'RDP'
+                            ? 'bg-sky-500/20 text-sky-300'
+                            : proto === 'VNC'
+                              ? 'bg-violet-500/20 text-violet-300'
+                              : 'bg-emerald-500/20 text-emerald-300'
+                        }`}
+                      >
+                        {proto}
+                      </span>
+                    </button>
+                  );
+                });
+              })()}
+            </div>
+            <div className="mt-2 border-t border-white/10 pt-2">
+              <button
+                type="button"
+                onClick={() => {
+                  setNewTabPickerOpen(false);
+                  onChangeTab('hosts');
+                }}
+                className="jelly-press flex w-full items-center justify-center gap-1 rounded-xl px-3 py-2 text-xs text-slate-400 transition active:bg-white/10 hover:bg-white/10 hover:text-slate-100"
+              >
+                <span>{isEn ? 'Go to Hosts tab to manage / add hosts' : '前往主机列表管理 / 添加新主机'}</span>
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
       {/* Long-Press Session Tab Action Sheet */}
       {tabMenuTarget && (() => {
         const isDisconnected =
@@ -1147,7 +1350,9 @@ export function MobileShell({
           >
             <div className="mx-auto mt-2.5 h-1 w-10 rounded-full bg-white/20" />
             <div className="flex items-center justify-between border-b border-white/10 px-4 py-3 text-sm">
-              <span className="font-semibold text-white">常用快捷命令</span>
+              <span className="font-semibold text-white">
+                {isEn ? 'Quick Commands' : '常用快捷命令'}
+              </span>
               <button
                 type="button"
                 onClick={() => setCommandsOpen(false)}

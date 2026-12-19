@@ -1,5 +1,6 @@
 mod local_pty;
 mod local_utils;
+mod mosh;
 mod net_utils;
 mod desktop_shell;
 mod metrics;

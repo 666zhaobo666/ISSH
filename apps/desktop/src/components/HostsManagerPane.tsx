@@ -22,6 +22,7 @@ import {
 import type { HostConfig } from '@issh/core';
 import { useDialog } from './DialogProvider';
 import { HostBadgeIcon } from './HostBadges';
+import { useI18n } from '../i18n';
 
 const VIEW_MODE_KEY = 'issh.hosts_view_mode.v1';
 const MASK_IP_KEY = 'issh.hosts_mask_ip.v1';
@@ -81,6 +82,9 @@ export function HostsManagerPane({
   onDuplicateHost,
   onDeleteHost,
 }: HostsManagerPaneProps) {
+  const { locale } = useI18n();
+  const isEn = locale === 'en';
+  const ungroupedLabel = isEn ? 'Ungrouped' : '未分组';
   const { confirm } = useDialog();
   const [query, setQuery] = useState('');
   const [selectedGroup, setSelectedGroup] = useState<string>('__ALL__');
@@ -155,7 +159,7 @@ export function HostsManagerPane({
   const groups = useMemo(() => {
     const map = new Map<string, number>();
     for (const h of hosts) {
-      const g = h.group?.trim() || '未分组';
+      const g = h.group?.trim() || '__UNGROUPED__';
       map.set(g, (map.get(g) ?? 0) + 1);
     }
     return Array.from(map.entries()).sort((a, b) => a[0].localeCompare(b[0]));
@@ -175,15 +179,16 @@ export function HostsManagerPane({
   const filtered = useMemo(() => {
     const q = query.trim().toLowerCase();
     const list = hosts.filter((h) => {
-      const g = h.group?.trim() || '未分组';
+      const g = h.group?.trim() || '__UNGROUPED__';
       if (selectedGroup !== '__ALL__' && g !== selectedGroup) return false;
       if (selectedTag && !(h.tags ?? []).includes(selectedTag)) return false;
       if (!q) return true;
+      const gLabel = g === '__UNGROUPED__' ? ungroupedLabel : g;
       return (
         h.name.toLowerCase().includes(q) ||
         h.host.toLowerCase().includes(q) ||
         h.username.toLowerCase().includes(q) ||
-        g.toLowerCase().includes(q) ||
+        gLabel.toLowerCase().includes(q) ||
         (h.tags ?? []).some((t) => t.toLowerCase().includes(q))
       );
     });
@@ -192,11 +197,11 @@ export function HostsManagerPane({
     }
     if (sortBy === 'group') {
       return [...list].sort((a, b) =>
-        (a.group?.trim() || '未分组').localeCompare(b.group?.trim() || '未分组')
+        (a.group?.trim() || ungroupedLabel).localeCompare(b.group?.trim() || ungroupedLabel)
       );
     }
     return list;
-  }, [hosts, query, selectedGroup, selectedTag, sortBy]);
+  }, [hosts, query, selectedGroup, selectedTag, sortBy, ungroupedLabel]);
 
   return (
     <div className="flex h-full flex-col bg-[#090d14] p-4 text-xs text-slate-200">
@@ -214,7 +219,7 @@ export function HostsManagerPane({
                   onConnect(quickTarget);
                 }
               }}
-              placeholder="搜索主机或 ssh user@host"
+              placeholder={isEn ? 'Search hosts or ssh user@host' : '搜索主机或 ssh user@host'}
               className="w-full rounded-lg border border-white/10 bg-white/5 py-1.5 pl-9 pr-3 text-xs text-slate-200 outline-none focus:border-emerald-500/60"
             />
           </div>
@@ -225,7 +230,7 @@ export function HostsManagerPane({
               className="jelly-press flex shrink-0 items-center gap-1 rounded-lg bg-emerald-500/20 px-3 py-1.5 font-medium text-emerald-300 ring-1 ring-emerald-500/40 transition hover:bg-emerald-500 hover:text-white"
             >
               <Play className="h-3 w-3" />
-              <span>连接</span>
+              <span>{isEn ? 'Connect' : '连接'}</span>
             </button>
           )}
         </div>
@@ -236,10 +241,10 @@ export function HostsManagerPane({
               type="button"
               onClick={onImportHosts}
               className="jelly-press flex items-center gap-1.5 rounded-lg border border-white/10 bg-white/5 px-2.5 py-1.5 font-medium text-slate-200 transition hover:bg-white/10"
-              title="导入主机"
+              title={isEn ? 'Import Hosts' : '导入主机'}
             >
               <Upload className="h-3.5 w-3.5 text-emerald-400" />
-              <span>导入</span>
+              <span>{isEn ? 'Import' : '导入'}</span>
             </button>
           )}
           {hosts.length > 0 && (
@@ -247,10 +252,10 @@ export function HostsManagerPane({
               type="button"
               onClick={handleExportHosts}
               className="jelly-press flex items-center gap-1.5 rounded-lg border border-white/10 bg-white/5 px-2.5 py-1.5 font-medium text-slate-200 transition hover:bg-white/10"
-              title="导出主机 JSON"
+              title={isEn ? 'Export Hosts JSON' : '导出主机 JSON'}
             >
               <Download className="h-3.5 w-3.5 text-sky-400" />
-              <span>导出</span>
+              <span>{isEn ? 'Export' : '导出'}</span>
             </button>
           )}
           <button
@@ -259,7 +264,7 @@ export function HostsManagerPane({
             className="jelly-press flex items-center gap-1.5 rounded-lg bg-emerald-500 px-3.5 py-1.5 font-medium text-white transition hover:bg-emerald-400"
           >
             <Plus className="h-3.5 w-3.5" />
-            <span>新建主机</span>
+            <span>{isEn ? 'New Host' : '新建主机'}</span>
           </button>
         </div>
       </div>
@@ -270,7 +275,7 @@ export function HostsManagerPane({
           <div className="flex min-w-0 flex-1 items-center gap-1.5 overflow-x-auto pb-0.5">
             <span className="mr-1 flex shrink-0 items-center gap-1 text-[11px] font-medium text-slate-400">
               <FolderOpen className="h-3.5 w-3.5 text-amber-400" />
-              <span>分组</span>
+              <span>{isEn ? 'Groups' : '分组'}</span>
             </span>
             <button
               type="button"
@@ -281,7 +286,7 @@ export function HostsManagerPane({
                   : 'border-white/10 bg-white/5 text-slate-300 hover:bg-white/10'
               }`}
             >
-              <span>全部</span>
+              <span>{isEn ? 'All' : '全部'}</span>
               <span className="rounded-full bg-black/25 px-1.5 text-[10px] opacity-80">
                 {hosts.length}
               </span>
@@ -297,7 +302,9 @@ export function HostsManagerPane({
                     : 'border-white/10 bg-white/5 text-slate-300 hover:bg-white/10'
                 }`}
               >
-                <span className="max-w-[140px] truncate">{g}</span>
+                <span className="max-w-[140px] truncate">
+                  {g === '__UNGROUPED__' ? ungroupedLabel : g}
+                </span>
                 <span className="rounded-full bg-black/25 px-1.5 text-[10px] opacity-80">
                   {count}
                 </span>
@@ -315,7 +322,7 @@ export function HostsManagerPane({
                   ? 'bg-white/12 text-white'
                   : 'text-slate-400 hover:bg-white/6 hover:text-slate-200'
               }`}
-              title="列表视图"
+              title={isEn ? 'List View' : '列表视图'}
             >
               <List className="h-3.5 w-3.5" />
             </button>
@@ -327,7 +334,7 @@ export function HostsManagerPane({
                   ? 'bg-white/12 text-white'
                   : 'text-slate-400 hover:bg-white/6 hover:text-slate-200'
               }`}
-              title="卡片视图"
+              title={isEn ? 'Card View' : '卡片视图'}
             >
               <LayoutGrid className="h-3.5 w-3.5" />
             </button>
@@ -339,7 +346,7 @@ export function HostsManagerPane({
                   ? 'bg-amber-500/20 text-amber-300'
                   : 'text-slate-400 hover:bg-white/6 hover:text-slate-200'
               }`}
-              title={maskIp ? '显示 IP' : '隐藏 IP'}
+              title={maskIp ? (isEn ? 'Show IP' : '显示 IP') : isEn ? 'Hide IP' : '隐藏 IP'}
             >
               {maskIp ? <EyeOff className="h-3.5 w-3.5" /> : <Eye className="h-3.5 w-3.5" />}
             </button>
@@ -353,10 +360,16 @@ export function HostsManagerPane({
               }`}
               title={
                 sortBy === 'default'
-                  ? '排序：默认'
+                  ? isEn
+                    ? 'Sort: Default'
+                    : '排序：默认'
                   : sortBy === 'name'
-                    ? '排序：名称'
-                    : '排序：分组'
+                    ? isEn
+                      ? 'Sort: Name'
+                      : '排序：名称'
+                    : isEn
+                      ? 'Sort: Group'
+                      : '排序：分组'
               }
             >
               <ArrowUpDown className="h-3.5 w-3.5" />
@@ -368,7 +381,7 @@ export function HostsManagerPane({
           <div className="flex items-center gap-1.5 overflow-x-auto">
             <span className="mr-1 flex shrink-0 items-center gap-1 text-[11px] font-medium text-slate-400">
               <Tag className="h-3.5 w-3.5 text-violet-400" />
-              <span>标签</span>
+              <span>{isEn ? 'Tags' : '标签'}</span>
             </span>
             {allTags.map(([tag, count]) => {
               const active = selectedTag === tag;
@@ -395,7 +408,15 @@ export function HostsManagerPane({
       {filtered.length === 0 ? (
         <div className="flex flex-1 flex-col items-center justify-center gap-3 rounded-xl border border-dashed border-white/10 text-slate-500">
           <Server className="h-8 w-8 opacity-40" />
-          <p>{hosts.length === 0 ? '暂无主机' : '无匹配主机'}</p>
+          <p>
+            {hosts.length === 0
+              ? isEn
+                ? 'No hosts yet'
+                : '暂无主机'
+              : isEn
+                ? 'No matching hosts'
+                : '无匹配主机'}
+          </p>
         </div>
       ) : viewMode === 'list' ? (
         <div className="min-h-0 flex-1 space-y-1.5 overflow-y-auto">
@@ -431,7 +452,7 @@ export function HostsManagerPane({
                   {(h.protocol ?? 'ssh').toUpperCase()}
                 </span>
                 <span className="hidden shrink-0 rounded bg-white/5 px-1.5 py-0.5 text-[10px] text-slate-400 lg:inline-block">
-                  {h.group?.trim() || '未分组'}
+                  {h.group?.trim() || ungroupedLabel}
                 </span>
               </div>
 
@@ -440,7 +461,7 @@ export function HostsManagerPane({
                   type="button"
                   onClick={() => onEditHost(h)}
                   className="rounded p-1 text-slate-400 hover:bg-white/10 hover:text-white"
-                  title="编辑"
+                  title={isEn ? 'Edit' : '编辑'}
                 >
                   <Edit2 className="h-3.5 w-3.5" />
                 </button>
@@ -448,7 +469,7 @@ export function HostsManagerPane({
                   type="button"
                   onClick={() => onDuplicateHost(h)}
                   className="rounded p-1 text-slate-400 hover:bg-white/10 hover:text-white"
-                  title="复制"
+                  title={isEn ? 'Duplicate' : '复制'}
                 >
                   <Copy className="h-3.5 w-3.5" />
                 </button>
@@ -456,16 +477,18 @@ export function HostsManagerPane({
                   type="button"
                   onClick={() => {
                     void confirm({
-                      title: '删除主机',
-                      message: `确定删除主机「${h.name}」吗？`,
-                      confirmText: '删除',
+                      title: isEn ? 'Delete Host' : '删除主机',
+                      message: isEn
+                        ? `Are you sure you want to delete "${h.name}"?`
+                        : `确定删除主机「${h.name}」吗？`,
+                      confirmText: isEn ? 'Delete' : '删除',
                       danger: true,
                     }).then((ok) => {
                       if (ok) onDeleteHost(h.id);
                     });
                   }}
                   className="rounded p-1 text-slate-400 hover:bg-white/10 hover:text-rose-400"
-                  title="删除"
+                  title={isEn ? 'Delete' : '删除'}
                 >
                   <Trash2 className="h-3.5 w-3.5" />
                 </button>
@@ -475,7 +498,7 @@ export function HostsManagerPane({
                   className="jelly-press ml-1 flex shrink-0 items-center gap-1 whitespace-nowrap rounded-md border border-emerald-500/40 bg-emerald-500/20 px-2.5 py-1 text-[11px] font-medium text-emerald-300 transition hover:bg-emerald-500 hover:text-white"
                 >
                   <Play className="h-3 w-3 shrink-0" />
-                  连接
+                  {isEn ? 'Connect' : '连接'}
                 </button>
               </div>
             </div>
@@ -521,7 +544,7 @@ export function HostsManagerPane({
                   </div>
 
                   <span className="shrink-0 rounded bg-white/5 px-1.5 py-0.5 text-[10px] text-slate-400">
-                    {h.group?.trim() || '未分组'}
+                    {h.group?.trim() || ungroupedLabel}
                   </span>
                 </div>
 
@@ -545,15 +568,15 @@ export function HostsManagerPane({
                 <span className="flex min-w-0 items-center gap-1 truncate text-[10px] text-slate-500">
                   {h.auth.type === 'password' ? (
                     <>
-                      <Lock className="h-3 w-3 shrink-0" /> 密码
+                      <Lock className="h-3 w-3 shrink-0" /> {isEn ? 'Password' : '密码'}
                     </>
                   ) : h.auth.type === 'managedKey' ? (
                     <>
-                      <KeyRound className="h-3 w-3 shrink-0" /> 受管密钥
+                      <KeyRound className="h-3 w-3 shrink-0" /> {isEn ? 'Managed Key' : '受管密钥'}
                     </>
                   ) : (
                     <>
-                      <KeyRound className="h-3 w-3 shrink-0" /> 私钥
+                      <KeyRound className="h-3 w-3 shrink-0" /> {isEn ? 'Private Key' : '私钥'}
                     </>
                   )}
                 </span>
@@ -563,7 +586,7 @@ export function HostsManagerPane({
                     type="button"
                     onClick={() => onEditHost(h)}
                     className="rounded p-1 text-slate-400 hover:bg-white/10 hover:text-white"
-                    title="编辑"
+                    title={isEn ? 'Edit' : '编辑'}
                   >
                     <Edit2 className="h-3.5 w-3.5" />
                   </button>
@@ -571,7 +594,7 @@ export function HostsManagerPane({
                     type="button"
                     onClick={() => onDuplicateHost(h)}
                     className="rounded p-1 text-slate-400 hover:bg-white/10 hover:text-white"
-                    title="复制配置"
+                    title={isEn ? 'Duplicate' : '复制配置'}
                   >
                     <Copy className="h-3.5 w-3.5" />
                   </button>
@@ -579,16 +602,18 @@ export function HostsManagerPane({
                     type="button"
                     onClick={() => {
                       void confirm({
-                        title: '删除主机',
-                        message: `确定删除主机「${h.name}」吗？`,
-                        confirmText: '删除',
+                        title: isEn ? 'Delete Host' : '删除主机',
+                        message: isEn
+                          ? `Are you sure you want to delete "${h.name}"?`
+                          : `确定删除主机「${h.name}」吗？`,
+                        confirmText: isEn ? 'Delete' : '删除',
                         danger: true,
                       }).then((ok) => {
                         if (ok) onDeleteHost(h.id);
                       });
                     }}
                     className="rounded p-1 text-slate-400 hover:bg-white/10 hover:text-rose-400"
-                    title="删除"
+                    title={isEn ? 'Delete' : '删除'}
                   >
                     <Trash2 className="h-3.5 w-3.5" />
                   </button>
@@ -598,7 +623,7 @@ export function HostsManagerPane({
                     className="jelly-press ml-1 flex shrink-0 items-center gap-1 whitespace-nowrap rounded-md border border-emerald-500/40 bg-emerald-500/20 px-2.5 py-1 text-[11px] font-medium text-emerald-300 transition hover:bg-emerald-500 hover:text-white"
                   >
                     <Play className="h-3 w-3 shrink-0" />
-                    连接
+                    {isEn ? 'Connect' : '连接'}
                   </button>
                 </div>
               </div>

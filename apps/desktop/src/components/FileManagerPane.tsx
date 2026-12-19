@@ -30,6 +30,7 @@ import { FileEditorModal } from './FileEditorModal';
 import { FileTypeIcon, FolderIcon } from './FileIcons';
 import { RemoteFolderPicker } from './RemoteFolderPicker';
 import { useDialog } from './DialogProvider';
+import { useI18n } from '../i18n';
 
 function formatSize(bytes: number): string {
   if (bytes <= 0) return '0 B';
@@ -59,14 +60,16 @@ function formatSftpError(err: unknown): string {
   return msg;
 }
 
-function getEntryTypeLabel(entry: SftpEntry): string {
-  if (entry.type === 'directory') return '文件夹';
-  if (entry.type === 'symlink') return '软链接';
+function getEntryTypeLabel(entry: SftpEntry, isEn = false): string {
+  if (entry.type === 'directory') return isEn ? 'Folder' : '文件夹';
+  if (entry.type === 'symlink') return isEn ? 'Symlink' : '软链接';
   const dot = entry.name.lastIndexOf('.');
   if (dot > 0 && dot < entry.name.length - 1) {
-    return `${entry.name.slice(dot + 1).toUpperCase()} 文件`;
+    return isEn
+      ? `${entry.name.slice(dot + 1).toUpperCase()} File`
+      : `${entry.name.slice(dot + 1).toUpperCase()} 文件`;
   }
-  return '文件';
+  return isEn ? 'File' : '文件';
 }
 
 function shQuote(s: string): string {
@@ -190,27 +193,31 @@ function DirTreeNode({
 
 type FileColKey = 'name' | 'size' | 'type' | 'mtime' | 'perm' | 'owner' | 'actions';
 
-const FILE_COLUMNS: Array<{ key: FileColKey; label: string; defaultWidth: number }> = [
-  { key: 'name', label: '文件名', defaultWidth: 180 },
-  { key: 'size', label: '大小', defaultWidth: 68 },
-  { key: 'type', label: '类型', defaultWidth: 76 },
-  { key: 'mtime', label: '修改时间', defaultWidth: 124 },
-  { key: 'perm', label: '权限', defaultWidth: 92 },
-  { key: 'owner', label: '用户/组', defaultWidth: 88 },
-  { key: 'actions', label: '操作', defaultWidth: 132 },
+const FILE_COLUMNS: Array<{ key: FileColKey; label: string; enLabel: string; defaultWidth: number }> = [
+  { key: 'name', label: '文件名', enLabel: 'Name', defaultWidth: 180 },
+  { key: 'size', label: '大小', enLabel: 'Size', defaultWidth: 68 },
+  { key: 'type', label: '类型', enLabel: 'Type', defaultWidth: 76 },
+  { key: 'mtime', label: '修改时间', enLabel: 'Modified', defaultWidth: 124 },
+  { key: 'perm', label: '权限', enLabel: 'Permissions', defaultWidth: 92 },
+  { key: 'owner', label: '用户/组', enLabel: 'Owner/Group', defaultWidth: 88 },
+  { key: 'actions', label: '操作', enLabel: 'Actions', defaultWidth: 132 },
 ];
 
 interface FileManagerPaneProps {
   sessionId: string | null;
   terminalCwd: string;
   transport: AppSshTransport;
+  active?: boolean;
 }
 
 export function FileManagerPane({
   sessionId,
   terminalCwd,
   transport,
+  active = true,
 }: FileManagerPaneProps) {
+  const { locale } = useI18n();
+  const isEn = locale === 'en';
   const { confirm, prompt } = useDialog();
   const [currentPath, setCurrentPath] = useState<string>('~');
   const [pathInput, setPathInput] = useState<string>('~');
@@ -313,6 +320,8 @@ export function FileManagerPane({
   const homeDirRef = useRef<string | null>(null);
   const loadSeqRef = useRef(0);
   const prevSessionIdRef = useRef<string | null>(null);
+  const hasLoadedSessionRef = useRef(false);
+  const lastFollowedCwdRef = useRef<string | null>(null);
 
   const loadTreeNode = useCallback(
     async (dirPath: string) => {
@@ -426,6 +435,8 @@ export function FileManagerPane({
     const sessionChanged = prevSessionIdRef.current !== sessionId;
     if (sessionChanged) {
       prevSessionIdRef.current = sessionId;
+      hasLoadedSessionRef.current = false;
+      lastFollowedCwdRef.current = null;
       loadSeqRef.current += 1;
       homeDirRef.current = null;
       treeCacheRef.current.clear();
@@ -449,12 +460,23 @@ export function FileManagerPane({
       return;
     }
 
-    if (sessionChanged) {
+    if (!active) {
+      return;
+    }
+
+    if (!hasLoadedSessionRef.current) {
+      hasLoadedSessionRef.current = true;
+      lastFollowedCwdRef.current = terminalCwd || '~';
       void loadDir(terminalCwd || '~', true);
-    } else if (followTerminal && terminalCwd) {
+    } else if (
+      followTerminal &&
+      terminalCwd &&
+      terminalCwd !== lastFollowedCwdRef.current
+    ) {
+      lastFollowedCwdRef.current = terminalCwd;
       void loadDir(terminalCwd);
     }
-  }, [sessionId, terminalCwd, followTerminal, loadDir]);
+  }, [sessionId, terminalCwd, followTerminal, active, loadDir]);
 
   const handleToggleTree = (path: string) => {
     setExpandedDirs((prev) => {
@@ -617,7 +639,10 @@ export function FileManagerPane({
 
   // Tauri 2.0 native OS file drag-and-drop listener
   useEffect(() => {
-    if (!sessionId || !isTauriRuntime()) return;
+    if (!active || !sessionId || !isTauriRuntime()) {
+      setDraggingOver(false);
+      return;
+    }
     let unlisten: (() => void) | undefined;
     let cancelled = false;
 
@@ -662,7 +687,7 @@ export function FileManagerPane({
       cancelled = true;
       unlisten?.();
     };
-  }, [sessionId, currentPath, transport, loadDir]);
+  }, [active, sessionId, currentPath, transport, loadDir]);
 
   // Listen for external-editor auto-sync events from Rust watcher
   useEffect(() => {
@@ -1103,12 +1128,12 @@ export function FileManagerPane({
 
         {selectedPaths.size > 0 && (
           <div className="flex items-center gap-1 rounded border border-sky-500/35 bg-sky-500/15 px-2 py-0.5 text-[11px] text-sky-300">
-            <span>已选 {selectedPaths.size} 项</span>
+            <span>{isEn ? `${selectedPaths.size} selected` : `已选 ${selectedPaths.size} 项`}</span>
             <button
               type="button"
               onClick={() => void handleBatchDelete()}
               className="rounded p-0.5 text-rose-400 hover:bg-rose-500/20"
-              title="批量删除选中项"
+              title={isEn ? 'Delete selected' : '批量删除选中项'}
             >
               <Trash2 className="h-3 w-3" />
             </button>
@@ -1116,7 +1141,7 @@ export function FileManagerPane({
               type="button"
               onClick={() => setSelectedPaths(new Set())}
               className="rounded p-0.5 text-slate-400 hover:bg-white/10 hover:text-white"
-              title="取消选择"
+              title={isEn ? 'Clear selection' : '取消选择'}
             >
               <X className="h-3 w-3" />
             </button>
@@ -1131,17 +1156,17 @@ export function FileManagerPane({
               ? 'border-sky-500/40 bg-sky-500/15 text-sky-300'
               : 'border-white/10 bg-white/5 text-slate-400'
           }`}
-          title="跟随终端 cd 切换目录"
+          title={isEn ? 'Follow terminal working directory' : '跟随终端 cd 切换目录'}
         >
           <Link2 className="h-3 w-3" />
-          <span>跟随终端</span>
+          <span>{isEn ? 'Follow CWD' : '跟随终端'}</span>
         </button>
 
         <button
           type="button"
           onClick={() => void handleMkdir()}
           className="rounded p-1 text-slate-400 hover:bg-white/10 hover:text-white"
-          title="新建文件夹"
+          title={isEn ? 'New Folder' : '新建文件夹'}
         >
           <FolderPlus className="h-3.5 w-3.5" />
         </button>
@@ -1150,7 +1175,7 @@ export function FileManagerPane({
           type="button"
           onClick={() => fileInputRef.current?.click()}
           className="rounded p-1 text-slate-400 hover:bg-white/10 hover:text-white"
-          title="上传文件 (也支持直接拖拽)"
+          title={isEn ? 'Upload files (drag & drop supported)' : '上传文件 (也支持直接拖拽)'}
         >
           <Upload className="h-3.5 w-3.5" />
         </button>
@@ -1166,7 +1191,7 @@ export function FileManagerPane({
           type="button"
           onClick={() => void loadDir(currentPath, true)}
           className="rounded p-1 text-slate-400 hover:bg-white/10 hover:text-white"
-          title="刷新"
+          title={isEn ? 'Refresh' : '刷新'}
         >
           <RefreshCw className={`h-3.5 w-3.5 ${loading ? 'animate-spin' : ''}`} />
         </button>
@@ -1250,7 +1275,7 @@ export function FileManagerPane({
             <div className="absolute inset-0 z-10 flex items-center justify-center bg-[#0d121c]/70 backdrop-blur-[1px]">
               <div className="flex items-center gap-2 rounded-lg border border-white/15 bg-[#101622] px-4 py-2 text-xs text-slate-200 shadow-xl">
                 <RefreshCw className="h-3.5 w-3.5 animate-spin text-sky-400" />
-                <span>加载中...</span>
+                <span>{isEn ? 'Loading...' : '加载中...'}</span>
               </div>
             </div>
           )}
@@ -1274,11 +1299,11 @@ export function FileManagerPane({
                       idx < FILE_COLUMNS.length - 1 ? 'border-r border-white/15' : ''
                     }`}
                   >
-                    <span className="truncate">{col.label}</span>
+                    <span className="truncate">{isEn ? col.enLabel : col.label}</span>
                     <span
                       onMouseDown={(e) => startColResize(col.key, e)}
                       className="absolute -right-1 top-0 z-10 h-full w-2 cursor-col-resize hover:bg-sky-400/50"
-                      title="拖动调整列宽"
+                      title={isEn ? 'Drag to resize column' : '拖动调整列宽'}
                     />
                   </th>
                 ))}
@@ -1356,7 +1381,7 @@ export function FileManagerPane({
                       {isDir ? '-' : formatSize(entry.size)}
                     </td>
                     <td className="truncate px-2 py-[3px] text-[11.5px] text-slate-300">
-                      {getEntryTypeLabel(entry)}
+                      {getEntryTypeLabel(entry, isEn)}
                     </td>
                     <td className="truncate px-2 py-[3px] font-mono text-[11.5px] tabular-nums text-slate-300">
                       {formatDateTime(entry.modifiedAt)}

@@ -70,35 +70,12 @@ const CMD_RESTORE_30HZ =
 export function Rdp60HzGuideTooltip() {
   const triggerRef = useRef<HTMLButtonElement>(null);
   const popoverRef = useRef<HTMLDivElement>(null);
-  const closeTimerRef = useRef<number | null>(null);
   const [open, setOpen] = useState(false);
-  const [pinned, setPinned] = useState(false);
-
-  const clearCloseTimer = () => {
-    if (closeTimerRef.current !== null) {
-      window.clearTimeout(closeTimerRef.current);
-      closeTimerRef.current = null;
-    }
-  };
-
-  const openHover = () => {
-    clearCloseTimer();
-    setOpen(true);
-  };
-
-  const scheduleClose = () => {
-    if (pinned) return;
-    clearCloseTimer();
-    closeTimerRef.current = window.setTimeout(() => {
-      setOpen(false);
-    }, 180);
-  };
 
   useEffect(() => {
     if (!open) return;
     const onKey = (e: KeyboardEvent) => {
       if (e.key === 'Escape') {
-        setPinned(false);
         setOpen(false);
       }
     };
@@ -109,7 +86,6 @@ export function Rdp60HzGuideTooltip() {
         !triggerRef.current?.contains(target) &&
         !popoverRef.current?.contains(target)
       ) {
-        setPinned(false);
         setOpen(false);
       }
     };
@@ -121,29 +97,18 @@ export function Rdp60HzGuideTooltip() {
     };
   }, [open]);
 
-  useEffect(() => () => clearCloseTimer(), []);
-
   return (
     <>
       <button
         ref={triggerRef}
         type="button"
-        onMouseEnter={openHover}
-        onMouseLeave={scheduleClose}
         onClick={(e) => {
           e.preventDefault();
           e.stopPropagation();
-          clearCloseTimer();
-          if (open && pinned) {
-            setPinned(false);
-            setOpen(false);
-          } else {
-            setPinned(true);
-            setOpen(true);
-          }
+          setOpen((v) => !v);
         }}
         className="inline-flex items-center gap-1 rounded-full border border-sky-500/30 bg-sky-500/10 px-2 py-0.5 text-[10.5px] font-medium text-sky-300 transition hover:bg-sky-500/20"
-        title="查看如何解锁目标电脑 RDP 60Hz"
+        title="点击查看如何解锁目标电脑 RDP 60Hz"
       >
         <HelpCircle className="h-3 w-3" />
         <span>如何解锁 60Hz？</span>
@@ -152,17 +117,12 @@ export function Rdp60HzGuideTooltip() {
       {open &&
         createPortal(
           <div
-            onClick={() => {
-              setPinned(false);
-              setOpen(false);
-            }}
+            onClick={() => setOpen(false)}
             className="fixed inset-0 z-[120] flex items-center justify-center bg-black/50 p-4 backdrop-blur-sm"
           >
             <div
               ref={popoverRef}
               onClick={(e) => e.stopPropagation()}
-              onMouseEnter={clearCloseTimer}
-              onMouseLeave={scheduleClose}
               className="jelly-modal-enter flex max-h-[82dvh] w-full max-w-md flex-col overflow-hidden rounded-2xl border border-[var(--issh-line)] bg-[var(--issh-surface)] text-xs text-[var(--issh-text)] shadow-2xl"
             >
               {/* Header */}
@@ -173,10 +133,7 @@ export function Rdp60HzGuideTooltip() {
                 </div>
                 <button
                   type="button"
-                  onClick={() => {
-                    setPinned(false);
-                    setOpen(false);
-                  }}
+                  onClick={() => setOpen(false)}
                   className="rounded p-1 text-[var(--issh-muted)] hover:bg-white/10 hover:text-[var(--issh-text)]"
                   aria-label="关闭提示"
                 >

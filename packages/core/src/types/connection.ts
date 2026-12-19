@@ -53,6 +53,15 @@ export interface SerialConfig {
   parity?: 'none' | 'odd' | 'even';
 }
 
+export interface MoshConfig {
+  /** Enable Mosh (UDP weak-network terminal with automatic SSH fallback) */
+  enabled: boolean;
+  /** Optional UDP port or range passed to `mosh-server -p` (e.g. "60000:61000") */
+  portRange?: string;
+  /** Optional explicit path to remote `mosh-server` binary */
+  serverPath?: string;
+}
+
 export type AuthMethod =
   | { type: 'auto'; password?: string }
   | { type: 'password'; password: string }
@@ -80,6 +89,8 @@ export interface HostConfig {
   rdp?: RdpConfig;
   /** Optional jump host ID */
   jumpHostId?: string;
+  /** Optional Mosh weak-network terminal acceleration config (SSH only) */
+  mosh?: MoshConfig;
   /** Enable OSC 7 shell hook injection for accurate directory tracking */
   enableOsc7Hook?: boolean;
   /** Detected or user-chosen OS type (e.g. debian, ubuntu, centos, alpine, arch, rocky, linux) */

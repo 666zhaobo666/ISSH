@@ -56,6 +56,10 @@ pub struct ConnectConfigInput {
     pub username: String,
     pub auth: AuthMethodInput,
     pub jump_host: Option<Box<ConnectConfigInput>>,
+    #[serde(default)]
+    pub enable_mosh: bool,
+    pub mosh_port_range: Option<String>,
+    pub mosh_server_path: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -90,20 +94,20 @@ pub struct ExecResult {
 
 #[derive(Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
-struct PtyDataPayload {
-    session_id: String,
-    data_b64: String,
+pub(crate) struct PtyDataPayload {
+    pub(crate) session_id: String,
+    pub(crate) data_b64: String,
 }
 
 #[derive(Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
-struct StatusPayload {
-    session_id: String,
-    status: String,
-    error: Option<String>,
+pub(crate) struct StatusPayload {
+    pub(crate) session_id: String,
+    pub(crate) status: String,
+    pub(crate) error: Option<String>,
 }
 
-enum PtyCmd {
+pub(crate) enum PtyCmd {
     Write(Vec<u8>),
     Resize(u32, u32),
     Close,
@@ -776,30 +780,98 @@ pub async fn ssh_connect(
     )
     .await?;
 
-    let mut channel = handle
-        .channel_open_session()
-        .await
-        .map_err(|e| format!("Failed to open session channel: {e}"))?;
+    let (pty_tx, pty_rx) = mpsc::unbounded_channel::<PtyCmd>();
+    let mut pty_rx_opt = Some(pty_rx);
+    let mut mosh_active = false;
+    let mut mosh_status_event: Option<crate::mosh::MoshStatusPayload> = None;
 
-    channel
-        .request_pty(
-            true,
-            "xterm-256color",
-            cols,
-            rows,
-            0,
-            0,
-            &[],
+    if config.enable_mosh {
+        match crate::mosh::mosh_ssh_handshake(
+            &handle,
+            config.mosh_port_range.as_deref(),
+            config.mosh_server_path.as_deref(),
         )
         .await
-        .map_err(|e| format!("Failed to request PTY: {e}"))?;
+        {
+            Ok(params) => {
+                let rx = pty_rx_opt.take().expect("pty_rx available");
+                match crate::mosh::spawn_mosh_udp_session(
+                    app.clone(),
+                    session_id.clone(),
+                    config.host.clone(),
+                    params,
+                    cols,
+                    rows,
+                    rx,
+                )
+                .await
+                {
+                    Ok(()) => {
+                        mosh_active = true;
+                        mosh_status_event = Some(crate::mosh::MoshStatusPayload {
+                            session_id: session_id.clone(),
+                            active: true,
+                            fallback_reason: None,
+                            log_message: None,
+                        });
+                    }
+                    Err((udp_err, returned_rx)) => {
+                        pty_rx_opt = Some(returned_rx);
+                        eprintln!("[issh][mosh] {udp_err}");
+                        mosh_status_event = Some(crate::mosh::MoshStatusPayload {
+                            session_id: session_id.clone(),
+                            active: false,
+                            fallback_reason: Some("udp_timeout".to_string()),
+                            log_message: Some(udp_err),
+                        });
+                    }
+                }
+            }
+            Err(raw_out) => {
+                eprintln!(
+                    "[issh][mosh] {} (remote: {})",
+                    crate::mosh::MOSH_NO_CONNECT_LOG,
+                    raw_out.trim()
+                );
+                mosh_status_event = Some(crate::mosh::MoshStatusPayload {
+                    session_id: session_id.clone(),
+                    active: false,
+                    fallback_reason: Some("not_installed".to_string()),
+                    log_message: Some(crate::mosh::MOSH_NO_CONNECT_LOG.to_string()),
+                });
+            }
+        }
+    }
 
-    channel
-        .request_shell(true)
-        .await
-        .map_err(|e| format!("Failed to start shell: {e}"))?;
+    let ssh_channel_opt = if !mosh_active {
+        let mut channel = handle
+            .channel_open_session()
+            .await
+            .map_err(|e| format!("Failed to open session channel: {e}"))?;
 
-    let (pty_tx, mut pty_rx) = mpsc::unbounded_channel::<PtyCmd>();
+        channel
+            .request_pty(
+                true,
+                "xterm-256color",
+                cols,
+                rows,
+                0,
+                0,
+                &[],
+            )
+            .await
+            .map_err(|e| format!("Failed to request PTY: {e}"))?;
+
+        channel
+            .request_shell(true)
+            .await
+            .map_err(|e| format!("Failed to start shell: {e}"))?;
+
+        Some(channel)
+    } else {
+        None
+    };
+
     let handle_arc = Arc::new(Mutex::new(handle));
 
     let session = Arc::new(SshSession {
@@ -829,69 +901,76 @@ pub async fn ssh_connect(
         eprintln!("[issh] emit ssh-status failed: {e}");
     }
 
-    let sid = session_id.clone();
-    let app_clone = app.clone();
-    tokio::spawn(async move {
-        loop {
-            tokio::select! {
-                cmd = pty_rx.recv() => {
-                    match cmd {
-                        Some(PtyCmd::Write(bytes)) => {
-                            if channel.data(&bytes[..]).await.is_err() {
+    if let Some(mosh_ev) = mosh_status_event {
+        let _ = app.emit("ssh-mosh-status", mosh_ev);
+    }
+
+    if let Some(mut channel) = ssh_channel_opt {
+        let mut pty_rx = pty_rx_opt.expect("pty_rx available for SSH fallback");
+        let sid = session_id.clone();
+        let app_clone = app.clone();
+        tokio::spawn(async move {
+            loop {
+                tokio::select! {
+                    cmd = pty_rx.recv() => {
+                        match cmd {
+                            Some(PtyCmd::Write(bytes)) => {
+                                if channel.data(&bytes[..]).await.is_err() {
+                                    break;
+                                }
+                            }
+                            Some(PtyCmd::Resize(c, r)) => {
+                                let _ = channel.window_change(c, r, 0, 0).await;
+                            }
+                            Some(PtyCmd::Close) | None => {
+                                let _ = channel.eof().await;
+                                let _ = channel.close().await;
                                 break;
                             }
                         }
-                        Some(PtyCmd::Resize(c, r)) => {
-                            let _ = channel.window_change(c, r, 0, 0).await;
-                        }
-                        Some(PtyCmd::Close) | None => {
-                            let _ = channel.eof().await;
-                            let _ = channel.close().await;
-                            break;
-                        }
                     }
-                }
-                msg = channel.wait() => {
-                    match msg {
-                        Some(ChannelMsg::Data { data }) => {
-                            if let Err(e) = app_clone.emit(
-                                "ssh-pty-data",
-                                PtyDataPayload {
-                                    session_id: sid.clone(),
-                                    data_b64: B64.encode(&data),
-                                },
-                            ) {
-                                eprintln!("[issh] emit ssh-pty-data failed: {e}");
+                    msg = channel.wait() => {
+                        match msg {
+                            Some(ChannelMsg::Data { data }) => {
+                                if let Err(e) = app_clone.emit(
+                                    "ssh-pty-data",
+                                    PtyDataPayload {
+                                        session_id: sid.clone(),
+                                        data_b64: B64.encode(&data),
+                                    },
+                                ) {
+                                    eprintln!("[issh] emit ssh-pty-data failed: {e}");
+                                }
                             }
-                        }
-                        Some(ChannelMsg::ExtendedData { data, .. }) => {
-                            if let Err(e) = app_clone.emit(
-                                "ssh-pty-data",
-                                PtyDataPayload {
-                                    session_id: sid.clone(),
-                                    data_b64: B64.encode(&data),
-                                },
-                            ) {
-                                eprintln!("[issh] emit ssh-pty-data ext failed: {e}");
+                            Some(ChannelMsg::ExtendedData { data, .. }) => {
+                                if let Err(e) = app_clone.emit(
+                                    "ssh-pty-data",
+                                    PtyDataPayload {
+                                        session_id: sid.clone(),
+                                        data_b64: B64.encode(&data),
+                                    },
+                                ) {
+                                    eprintln!("[issh] emit ssh-pty-data ext failed: {e}");
+                                }
                             }
+                            Some(ChannelMsg::Eof) | Some(ChannelMsg::Close) | None => {
+                                let _ = app_clone.emit(
+                                    "ssh-status",
+                                    StatusPayload {
+                                        session_id: sid.clone(),
+                                        status: "disconnected".to_string(),
+                                        error: None,
+                                    },
+                                );
+                                break;
+                            }
+                            _ => {}
                         }
-                        Some(ChannelMsg::Eof) | Some(ChannelMsg::Close) | None => {
-                            let _ = app_clone.emit(
-                                "ssh-status",
-                                StatusPayload {
-                                    session_id: sid.clone(),
-                                    status: "disconnected".to_string(),
-                                    error: None,
-                                },
-                            );
-                            break;
-                        }
-                        _ => {}
                     }
                 }
             }
-        }
-    });
+        });
+    }
 
     Ok(session_id)
 }
