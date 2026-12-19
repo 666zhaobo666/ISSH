@@ -458,10 +458,18 @@ ${cmdPrefix} compose ls -a --format json 2>/dev/null || echo "[]"`;
       const status = p.Status ?? '';
       const runningMatch = status.match(/running\((\d+)\)/i);
       const exitedMatch = status.match(/exited\((\d+)\)/i);
+      const pausedMatch = status.match(/paused\((\d+)\)/i);
+      const restartingMatch = status.match(/restarting\((\d+)\)/i);
+      const createdMatch = status.match(/created\((\d+)\)/i);
+      const runningCount = runningMatch ? Number(runningMatch[1]) : 0;
+      const restartingCount = restartingMatch ? Number(restartingMatch[1]) : 0;
       const count =
-        (runningMatch ? Number(runningMatch[1]) : 0) +
-        (exitedMatch ? Number(exitedMatch[1]) : 0);
-      const running = /running/i.test(status) && !/exited|dead/i.test(status);
+        runningCount +
+        (exitedMatch ? Number(exitedMatch[1]) : 0) +
+        (pausedMatch ? Number(pausedMatch[1]) : 0) +
+        restartingCount +
+        (createdMatch ? Number(createdMatch[1]) : 0);
+      const running = runningCount > 0 || restartingCount > 0;
       const failed = /dead|error|restarting/i.test(status);
       return {
         name: p.Name ?? 'unknown',
@@ -707,6 +715,42 @@ export function buildSafeRebuildCommand(
   ].join('\n');
 }
 
+function parsePullCountValue(raw: unknown): number | undefined {
+  if (typeof raw === 'number' && Number.isFinite(raw)) return raw;
+  if (typeof raw !== 'string') return undefined;
+  const s = raw.trim().toUpperCase().replace(/\+$/, '');
+  if (!s) return undefined;
+  const match = s.match(/^(\d+(?:\.\d+)?)([KMB]?)$/);
+  if (!match) return undefined;
+  const num = Number(match[1]);
+  if (!Number.isFinite(num)) return undefined;
+  switch (match[2]) {
+    case 'B':
+      return Math.round(num * 1_000_000_000);
+    case 'M':
+      return Math.round(num * 1_000_000);
+    case 'K':
+      return Math.round(num * 1_000);
+    default:
+      return Math.round(num);
+  }
+}
+
+function sanitizeLogoUrl(raw: unknown): string | undefined {
+  const url =
+    typeof raw === 'string'
+      ? raw.trim()
+      : raw && typeof raw === 'object'
+        ? ((raw as { small?: string; large?: string }).small ||
+            (raw as { small?: string; large?: string }).large ||
+            '').trim()
+        : '';
+  if (!url) return undefined;
+  // Docker Hub returns generic gravatar placeholders when a repo has no custom icon
+  if (/gravatar\.com\/avatar/i.test(url)) return undefined;
+  return url;
+}
+
 export async function searchDockerRegistry(
   transport: AppSshTransport,
   sessionId: string,
@@ -718,23 +762,97 @@ export async function searchDockerRegistry(
   const q = query.trim();
   const safePage = Math.max(1, Math.floor(page));
   const safeSize = Math.max(10, Math.min(100, Math.floor(pageSize)));
+  const fromOffset = (safePage - 1) * safeSize;
 
-  // 1. Prefer Docker Hub v2 Search API executed via the target SSH host (no browser CORS,
-  //    returns full total count for pagination, pull_count, full description, and icons).
+  const execHttpGet = async (url: string): Promise<string> => {
+    const fetchCmd = `
+if command -v curl >/dev/null 2>&1; then
+  curl -fsSL --max-time 12 ${shQuote(url)} 2>/dev/null
+elif command -v wget >/dev/null 2>&1; then
+  wget -qO- --timeout=12 ${shQuote(url)} 2>/dev/null
+fi`;
+    const apiRes = await transport.exec(sessionId, fetchCmd, { timeoutMs: 16_000 });
+    return apiRes.stdout.trim();
+  };
+
+  // 1. Prefer Docker Hub v3 Catalog Search API (returns real official logos & popularity ordering)
+  const v3Url = q
+    ? `https://hub.docker.com/api/search/v3/catalog/search?query=${encodeURIComponent(q)}&from=${fromOffset}&size=${safeSize}&type=image`
+    : `https://hub.docker.com/api/search/v3/catalog/search?query=&from=${fromOffset}&size=${safeSize}&type=image&official=true`;
+
+  try {
+    const rawV3 = await execHttpGet(v3Url);
+    if (rawV3.startsWith('{')) {
+      const parsedV3 = JSON.parse(rawV3) as {
+        total?: number;
+        results?: Array<{
+          id?: string;
+          name?: string;
+          slug?: string;
+          short_description?: string;
+          star_count?: number;
+          pull_count?: number | string | null;
+          publisher?: { name?: string };
+          logo_url?: { small?: string; large?: string } | string | null;
+          rate_plans?: Array<{
+            repositories?: Array<{
+              name?: string;
+              namespace?: string;
+              pull_count?: number | string | null;
+              is_official?: boolean;
+            }>;
+          }>;
+        }>;
+      };
+      if (Array.isArray(parsedV3.results)) {
+        const results: DockerRegistrySearchItem[] = parsedV3.results
+          .map((r) => {
+            const firstRepo = r.rate_plans?.[0]?.repositories?.[0];
+            const isOfficial =
+              Boolean(firstRepo?.is_official) ||
+              firstRepo?.namespace === 'library' ||
+              r.publisher?.name === 'library' ||
+              Boolean(r.id?.startsWith('library/'));
+            const name =
+              r.slug ||
+              r.name ||
+              (firstRepo?.namespace && firstRepo.namespace !== 'library'
+                ? `${firstRepo.namespace}/${firstRepo.name ?? ''}`
+                : firstRepo?.name) ||
+              '';
+            const pullCount =
+              parsePullCountValue(r.pull_count) ??
+              parsePullCountValue(firstRepo?.pull_count);
+            return {
+              name,
+              description: r.short_description || '',
+              starCount: Number(r.star_count) || 0,
+              pullCount,
+              isOfficial,
+              logoUrl: sanitizeLogoUrl(r.logo_url),
+              hubUrl: getDockerHubUrl(name, isOfficial),
+            };
+          })
+          .filter((item) => Boolean(item.name));
+        return {
+          count: typeof parsedV3.total === 'number' ? parsedV3.total : results.length,
+          page: safePage,
+          pageSize: safeSize,
+          results,
+        };
+      }
+    }
+  } catch {
+    // Fall back to v2 API below
+  }
+
+  // 2. Fallback: Docker Hub v2 Search API
   const apiUrl = q
     ? `https://hub.docker.com/v2/search/repositories/?query=${encodeURIComponent(q)}&page=${safePage}&page_size=${safeSize}`
     : `https://hub.docker.com/v2/repositories/library/?page=${safePage}&page_size=${safeSize}&ordering=-pull_count`;
 
-  const fetchCmd = `
-if command -v curl >/dev/null 2>&1; then
-  curl -fsSL --max-time 12 ${shQuote(apiUrl)} 2>/dev/null
-elif command -v wget >/dev/null 2>&1; then
-  wget -qO- --timeout=12 ${shQuote(apiUrl)} 2>/dev/null
-fi`;
-
   try {
-    const apiRes = await transport.exec(sessionId, fetchCmd, { timeoutMs: 16_000 });
-    const raw = apiRes.stdout.trim();
+    const raw = await execHttpGet(apiUrl);
     if (raw.startsWith('{')) {
       const parsed = JSON.parse(raw) as {
         count?: number;
@@ -757,17 +875,13 @@ fi`;
             r.repo_name ||
             (r.namespace && r.namespace !== 'library' ? `${r.namespace}/${r.name}` : r.name) ||
             '';
-          const logoUrl =
-            typeof r.logo_url === 'string'
-              ? r.logo_url
-              : r.logo_url?.small || r.logo_url?.large || undefined;
           return {
             name,
             description: r.short_description || r.description || '',
             starCount: Number(r.star_count) || 0,
             pullCount: typeof r.pull_count === 'number' ? r.pull_count : undefined,
             isOfficial,
-            logoUrl,
+            logoUrl: sanitizeLogoUrl(r.logo_url),
             hubUrl: getDockerHubUrl(name, isOfficial),
           };
         });

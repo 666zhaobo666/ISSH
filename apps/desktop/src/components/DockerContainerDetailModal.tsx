@@ -587,19 +587,12 @@ export function DockerContainerDetailModal({
         </div>
 
         {/* Footer */}
-        <div className="flex shrink-0 items-center justify-between border-t border-white/10 bg-[#0e1420] px-5 py-3">
-          <span className="text-[11px] text-slate-400">
-            {tab === 'settings'
-              ? isEn
-                ? 'Saving rebuilds the container safely (auto-rollback on error).'
-                : '保存将安全重建容器（自动备份旧容器，失败自动回滚）。'
-              : ''}
-          </span>
+        <div className="flex shrink-0 items-center justify-end border-t border-white/10 bg-[#0e1420] px-4 py-3 pb-[max(0.75rem,env(safe-area-inset-bottom))] sm:px-5 sm:pb-3">
           <div className="flex items-center gap-2">
             <button
               type="button"
               onClick={onClose}
-              className="rounded-lg border border-white/10 px-4 py-1.5 text-xs text-slate-300 hover:bg-white/5"
+              className="shrink-0 whitespace-nowrap rounded-lg border border-white/10 px-4 py-1.5 text-xs text-slate-300 hover:bg-white/5"
             >
               {isEn ? 'Close' : '关闭'}
             </button>
@@ -607,9 +600,9 @@ export function DockerContainerDetailModal({
               <button
                 type="button"
                 onClick={handleSaveAndRebuild}
-                className="jelly-press inline-flex items-center gap-1.5 rounded-lg bg-sky-500 px-4 py-1.5 text-xs font-medium text-white hover:bg-sky-400"
+                className="jelly-press inline-flex shrink-0 items-center gap-1.5 whitespace-nowrap rounded-lg bg-sky-500 px-4 py-1.5 text-xs font-medium text-white hover:bg-sky-400"
               >
-                <Save className="h-3.5 w-3.5" />
+                <Save className="h-3.5 w-3.5 shrink-0" />
                 <span>{isEn ? 'Save & Rebuild' : '保存并重建容器'}</span>
               </button>
             )}

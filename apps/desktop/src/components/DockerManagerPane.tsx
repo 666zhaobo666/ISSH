@@ -12,6 +12,7 @@ import {
   Download,
   ExternalLink,
   FileCode2,
+  FolderOpen,
   FolderOutput,
   Globe,
   HardDrive,
@@ -37,7 +38,7 @@ import {
   UploadCloud,
   X,
 } from 'lucide-react';
-import type { ConnectionStatus, HostConfig } from '@issh/core';
+import type { ConnectionStatus, HostConfig, SftpEntry } from '@issh/core';
 import type { AppSshTransport } from '../transport';
 import {
   formatPullCount,
@@ -62,8 +63,10 @@ import { DockerCommandModal } from './DockerCommandModal';
 import { DockerContainerDetailModal } from './DockerContainerDetailModal';
 import { DockerRegistrySettingsModal } from './DockerRegistrySettingsModal';
 import { DockerAppIcon, DockerSmoothChart, DockerTagPickerModal } from './DockerVisuals';
+import { RemoteFolderPicker } from './RemoteFolderPicker';
 import { useDialog } from './DialogProvider';
 import { useI18n } from '../i18n';
+import { useDeviceLayout } from '../hooks/useDeviceLayout';
 
 export interface DockerHostTabRef {
   tabId: string;
@@ -81,6 +84,7 @@ interface DockerManagerPaneProps {
   savedHosts: HostConfig[];
   transport: AppSshTransport;
   onConnectHost: (host: HostConfig) => Promise<string> | void;
+  onCloseTab?: (tabId: string) => void;
   onOpenContainerTerminal: (tabId: string, command: string) => void;
 }
 
@@ -157,6 +161,7 @@ export function DockerManagerPane({
   savedHosts,
   transport,
   onConnectHost,
+  onCloseTab,
   onOpenContainerTerminal,
 }: DockerManagerPaneProps) {
   const { locale } = useI18n();
@@ -179,6 +184,10 @@ export function DockerManagerPane({
     [savedHosts]
   );
 
+  const { mode: deviceMode, isTouch } = useDeviceLayout();
+  const isPhone = deviceMode === 'phone';
+  const swipeStartRef = useRef<{ x: number; y: number; at: number } | null>(null);
+  const subTabContentRef = useRef<HTMLDivElement | null>(null);
   const [selectedTabId, setSelectedTabId] = useState<string | null>(null);
   const pendingSelectTabIdRef = useRef<string | null>(null);
   const [subTab, setSubTab] = useState<DockerSubTab>('overview');
@@ -220,7 +229,7 @@ export function DockerManagerPane({
   } | null>(null);
   const [expandedNetworks, setExpandedNetworks] = useState<Set<string>>(() => new Set());
 
-  // Compose YAML editor modal
+  // Compose YAML editor modal & remote folder picker
   const [composeEditor, setComposeEditor] = useState<{
     mode: 'edit' | 'create';
     projectName: string;
@@ -228,6 +237,12 @@ export function DockerManagerPane({
     content: string;
     loading: boolean;
   } | null>(null);
+  const [composeFolderPicker, setComposeFolderPicker] = useState<{
+    initialPath: string;
+    currentPath: string;
+  } | null>(null);
+  const folderCacheBySessionRef = useRef<Map<string, Map<string, SftpEntry[]>>>(new Map());
+  const homeDirBySessionRef = useRef<Map<string, string>>(new Map());
 
   // Quick Add Container modal
   const [addContainerModal, setAddContainerModal] = useState<{
@@ -683,9 +698,15 @@ export function DockerManagerPane({
     void handleSearchRegistry(1, registryPageSize, registryQuery);
   }, [subTab, currentSessionId, currentCache.env?.installed, handleSearchRegistry, registryPageSize, registryQuery]);
 
+  const parseComposeFiles = (configFiles: string): string[] =>
+    configFiles
+      .split(',')
+      .map((s) => s.trim())
+      .filter(Boolean);
+
   const handleOpenComposeEditor = async (project: DockerComposeProject) => {
     if (!currentSessionId) return;
-    const firstFile = project.configFiles.split(',')[0]?.trim();
+    const firstFile = parseComposeFiles(project.configFiles)[0];
     if (!firstFile) return;
     setComposeEditor({
       mode: 'edit',
@@ -706,6 +727,117 @@ export function DockerManagerPane({
       content: res.stdout,
       loading: false,
     });
+  };
+
+  const handleToggleComposeProject = (project: DockerComposeProject) => {
+    const cfgFiles = parseComposeFiles(project.configFiles);
+    const firstFile = cfgFiles[0];
+    const dir = firstFile && firstFile.includes('/') ? firstFile.slice(0, firstFile.lastIndexOf('/')) || '/' : '';
+    const fArgs = cfgFiles.map((f) => `-f ${shQuote(f)}`).join(' ');
+    const projFlag = `-p ${shQuote(project.name)}`;
+
+    if (project.running) {
+      // Stop ALL containers belonging to this compose project (by compose project + label fallback)
+      const parts = [
+        'export PATH="/usr/local/bin:/usr/sbin:/sbin:$PATH"',
+        firstFile
+          ? `(if [ -f ${shQuote(firstFile)} ]; then cd ${shQuote(dir)} && ${cmdPrefix} compose ${projFlag} ${fArgs} stop; else ${cmdPrefix} compose ${projFlag} stop; fi) || true`
+          : `${cmdPrefix} compose ${projFlag} stop || true`,
+        `IDS=$(${cmdPrefix} ps -q --filter label=com.docker.compose.project=${shQuote(project.name)})`,
+        `if [ -n "$IDS" ]; then ${cmdPrefix} stop $IDS; fi`,
+      ];
+      openCommandModal(
+        isEn ? `Stop Project: ${project.name}` : `停止项目: ${project.name}`,
+        parts.join('\n')
+      );
+    } else {
+      // Start ALL containers belonging to this compose project
+      const parts = [
+        'export PATH="/usr/local/bin:/usr/sbin:/sbin:$PATH"',
+        firstFile
+          ? `if [ -f ${shQuote(firstFile)} ]; then cd ${shQuote(dir)} && ${cmdPrefix} compose ${projFlag} ${fArgs} up -d; else ${cmdPrefix} compose ${projFlag} start || (${cmdPrefix} ps -aq --filter label=com.docker.compose.project=${shQuote(project.name)} | xargs -r ${cmdPrefix} start); fi`
+          : `${cmdPrefix} compose ${projFlag} start || (${cmdPrefix} ps -aq --filter label=com.docker.compose.project=${shQuote(project.name)} | xargs -r ${cmdPrefix} start)`,
+      ];
+      openCommandModal(
+        isEn ? `Start Project: ${project.name}` : `启动项目: ${project.name}`,
+        parts.join('\n')
+      );
+    }
+  };
+
+  const handleDeleteComposeProject = async (project: DockerComposeProject) => {
+    const cfgFiles = parseComposeFiles(project.configFiles);
+    const firstFile = cfgFiles[0];
+    const dir = firstFile && firstFile.includes('/') ? firstFile.slice(0, firstFile.lastIndexOf('/')) || '/' : '';
+    const filesNote =
+      cfgFiles.length > 0
+        ? isEn
+          ? `\nYAML file(s) to remove:\n${cfgFiles.join('\n')}`
+          : `\n同时将删除以下配置文件：\n${cfgFiles.join('\n')}`
+        : '';
+
+    const ok = await dialog.confirm({
+      title: isEn ? 'Delete Compose Project' : '彻底删除 Compose 项目',
+      message: isEn
+        ? `Permanently delete Compose project "${project.name}" and ALL its containers (${project.containerCount}), networks, volumes, and YAML files?${filesNote}`
+        : `确定彻底删除 Compose 项目「${project.name}」吗？\n将停止并删除全部关联容器（${project.containerCount} 个）、网络、数据卷以及 YAML 配置文件，此操作不可恢复！${filesNote}`,
+      confirmText: isEn ? 'Delete Completely' : '彻底删除',
+      danger: true,
+    });
+    if (!ok) return;
+
+    const fArgs = cfgFiles.map((f) => `-f ${shQuote(f)}`).join(' ');
+    const projFlag = `-p ${shQuote(project.name)}`;
+    const lines: string[] = [
+      'export PATH="/usr/local/bin:/usr/sbin:/sbin:$PATH"',
+      firstFile
+        ? `(if [ -f ${shQuote(firstFile)} ]; then cd ${shQuote(dir)} && ${cmdPrefix} compose ${projFlag} ${fArgs} down -v --remove-orphans; else ${cmdPrefix} compose ${projFlag} down -v --remove-orphans; fi) || true`
+        : `${cmdPrefix} compose ${projFlag} down -v --remove-orphans || true`,
+      `IDS=$(${cmdPrefix} ps -aq --filter label=com.docker.compose.project=${shQuote(project.name)})`,
+      `if [ -n "$IDS" ]; then ${cmdPrefix} rm -f -v $IDS || true; fi`,
+      `NETS=$(${cmdPrefix} network ls -q --filter label=com.docker.compose.project=${shQuote(project.name)})`,
+      `if [ -n "$NETS" ]; then ${cmdPrefix} network rm $NETS || true; fi`,
+    ];
+
+    for (const f of cfgFiles) {
+      lines.push(`rm -f ${shQuote(f)} 2>/dev/null || sudo -n rm -f ${shQuote(f)} 2>/dev/null || true`);
+      const parentDir = f.includes('/') ? f.slice(0, f.lastIndexOf('/')) || '/' : '';
+      if (parentDir && parentDir !== '/' && parentDir !== '/root' && parentDir !== '/home' && parentDir !== '/opt') {
+        lines.push(
+          `if [ -d ${shQuote(parentDir)} ] && [ ${shQuote(parentDir)} != "$HOME" ]; then rmdir ${shQuote(parentDir)} 2>/dev/null || sudo -n rmdir ${shQuote(parentDir)} 2>/dev/null || true; fi`
+        );
+      }
+    }
+
+    openCommandModal(
+      isEn ? `Delete Project: ${project.name}` : `彻底删除项目: ${project.name}`,
+      lines.join('\n')
+    );
+  };
+
+  const handleOpenComposeFolderPicker = async () => {
+    if (!currentSessionId) return;
+    let initialDir = '';
+    if (composeEditor?.filePath) {
+      initialDir = composeEditor.filePath.replace(/\/[^/]+$/, '') || '/';
+    } else {
+      const cachedHome = homeDirBySessionRef.current.get(currentSessionId);
+      if (cachedHome) {
+        initialDir = cachedHome;
+      } else {
+        try {
+          const res = await transport.exec(currentSessionId, 'printf "%s" "$HOME"', {
+            timeoutMs: 8_000,
+          });
+          const home = res.stdout.trim();
+          initialDir = home.startsWith('/') ? home : '/';
+          homeDirBySessionRef.current.set(currentSessionId, initialDir);
+        } catch {
+          initialDir = '/';
+        }
+      }
+    }
+    setComposeFolderPicker({ initialPath: initialDir, currentPath: initialDir });
   };
 
   const handleSaveComposeAndDeploy = () => {
@@ -748,6 +880,60 @@ export function DockerManagerPane({
     { id: 'networks', zh: '网络', en: 'Networks', icon: Network },
   ];
 
+  const handleSubTabTouchStart = (e: React.TouchEvent<HTMLDivElement>) => {
+    if (!isTouch || e.touches.length !== 1) {
+      swipeStartRef.current = null;
+      return;
+    }
+    const touch = e.touches[0];
+    // Preserve OS edge-back gestures on Android/iOS
+    if (touch.clientX < 24 || touch.clientX > window.innerWidth - 24) {
+      swipeStartRef.current = null;
+      return;
+    }
+    // Don't hijack gestures starting inside form inputs or horizontally scrollable containers
+    let el = e.target as HTMLElement | null;
+    while (el && el !== e.currentTarget) {
+      const tag = el.tagName;
+      if (tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT') {
+        swipeStartRef.current = null;
+        return;
+      }
+      if (el.scrollWidth > el.clientWidth + 4) {
+        const ox = window.getComputedStyle(el).overflowX;
+        if (ox === 'auto' || ox === 'scroll') {
+          swipeStartRef.current = null;
+          return;
+        }
+      }
+      el = el.parentElement;
+    }
+    swipeStartRef.current = { x: touch.clientX, y: touch.clientY, at: Date.now() };
+  };
+
+  const handleSubTabTouchEnd = (e: React.TouchEvent<HTMLDivElement>) => {
+    const start = swipeStartRef.current;
+    swipeStartRef.current = null;
+    if (!start || !isTouch || e.changedTouches.length !== 1) return;
+    const touch = e.changedTouches[0];
+    const dx = touch.clientX - start.x;
+    const dy = touch.clientY - start.y;
+    const dt = Date.now() - start.at;
+    if (dt > 600 || Math.abs(dx) < 56 || Math.abs(dx) < Math.abs(dy) * 1.5) return;
+
+    const currentIdx = navItems.findIndex((item) => item.id === subTab);
+    if (currentIdx === -1) return;
+    const nextIdx = dx < 0 ? currentIdx + 1 : currentIdx - 1;
+    if (nextIdx >= 0 && nextIdx < navItems.length) {
+      setSubTab(navItems[nextIdx].id);
+      subTabContentRef.current?.scrollTo({ top: 0 });
+    }
+  };
+
+  const handleSubTabTouchCancel = () => {
+    swipeStartRef.current = null;
+  };
+
   const isContainerErrorExit = (c: DockerContainerInfo) =>
     c.state === 'dead' ||
     (c.state === 'exited' && !/Exited \(0\)/.test(c.status)) ||
@@ -766,34 +952,69 @@ export function DockerManagerPane({
   return (
     <div className="flex h-full min-h-0 w-full flex-col bg-[#090d14] text-xs text-slate-200">
       {/* Top Multi-Host Switcher Bar */}
-      <div className="flex shrink-0 flex-wrap items-center justify-between gap-2 border-b border-white/10 bg-[#0d121c] px-3 py-2 sm:px-4 sm:py-2.5">
-        <div className="flex min-w-0 flex-1 items-center gap-2 overflow-x-auto">
-          <div className="flex shrink-0 items-center gap-1.5 pr-1 text-sm font-semibold text-white">
+      <div className="flex shrink-0 flex-col gap-2 border-b border-white/10 bg-[#0d121c] px-3 py-2 sm:flex-row sm:flex-wrap sm:items-center sm:justify-between sm:px-4 sm:py-2.5">
+        <div className="flex items-center justify-between gap-2 sm:hidden">
+          <div className="flex items-center gap-1.5 text-sm font-semibold text-white">
             <Container className="h-4 w-4 text-sky-400" />
             <span>Docker</span>
           </div>
-          <div className="h-4 w-px shrink-0 bg-white/10" />
+          {currentTab && currentTab.status === 'connected' && currentCache.env?.installed && (
+            <button
+              type="button"
+              onClick={() => void refreshHostDocker(currentTab, true)}
+              className="jelly-press inline-flex shrink-0 items-center gap-1.5 rounded-lg border border-white/10 bg-white/5 px-2.5 py-1 text-slate-300 hover:bg-white/10 hover:text-white"
+            >
+              <RefreshCw className={`h-3.5 w-3.5 ${manualRefreshing ? 'animate-spin text-sky-400' : ''}`} />
+              <span>{isEn ? 'Refresh' : '刷新'}</span>
+            </button>
+          )}
+        </div>
+
+        <div className="flex min-w-0 flex-1 flex-wrap items-center gap-1.5 sm:flex-nowrap sm:gap-2 sm:overflow-x-auto">
+          <div className="hidden shrink-0 items-center gap-1.5 pr-1 text-sm font-semibold text-white sm:flex">
+            <Container className="h-4 w-4 text-sky-400" />
+            <span>Docker</span>
+          </div>
+          <div className="hidden h-4 w-px shrink-0 bg-white/10 sm:block" />
           {sshTabs.map((tab) => {
             const isTabActive = tab.tabId === selectedTabId;
             const isConnecting = tab.status === 'connecting';
             return (
-              <button
+              <div
                 key={tab.tabId}
-                type="button"
-                onClick={() => setSelectedTabId(tab.tabId)}
-                className={`jelly-press flex shrink-0 items-center gap-1.5 rounded-lg border px-2.5 py-1 text-xs font-medium transition ${
+                className={`flex shrink-0 items-center gap-1 rounded-lg border px-2.5 py-1 text-xs font-medium transition ${
                   isTabActive
                     ? 'border-sky-500/50 bg-sky-500/18 text-sky-200'
                     : 'border-white/10 bg-white/[0.04] text-slate-400 hover:bg-white/8 hover:text-slate-200'
                 }`}
               >
-                <span
-                  className={`h-2 w-2 rounded-full ${
-                    isConnecting ? 'animate-pulse bg-amber-400' : 'bg-emerald-400'
-                  }`}
-                />
-                <span className="max-w-[160px] truncate">{tab.displayName ?? tab.host.name}</span>
-              </button>
+                <button
+                  type="button"
+                  onClick={() => setSelectedTabId(tab.tabId)}
+                  className="flex min-w-0 items-center gap-1.5"
+                >
+                  <span
+                    className={`h-2 w-2 shrink-0 rounded-full ${
+                      isConnecting ? 'animate-pulse bg-amber-400' : 'bg-emerald-400'
+                    }`}
+                  />
+                  <span className="max-w-[160px] truncate">{tab.displayName ?? tab.host.name}</span>
+                </button>
+                {onCloseTab && (
+                  <button
+                    type="button"
+                    onClick={(e) => {
+                      e.stopPropagation();
+                      onCloseTab(tab.tabId);
+                    }}
+                    className="-mr-1 flex h-4 w-4 shrink-0 items-center justify-center rounded-full text-slate-400 transition hover:bg-white/15 hover:text-white"
+                    title={isEn ? 'Disconnect host' : '断开并关闭主机'}
+                    aria-label={isEn ? 'Disconnect host' : '断开并关闭主机'}
+                  >
+                    <X className="h-3 w-3" />
+                  </button>
+                )}
+              </div>
             );
           })}
 
@@ -823,7 +1044,7 @@ export function DockerManagerPane({
           <button
             type="button"
             onClick={() => void refreshHostDocker(currentTab, true)}
-            className="jelly-press inline-flex shrink-0 items-center gap-1.5 rounded-lg border border-white/10 bg-white/5 px-2.5 py-1 text-slate-300 hover:bg-white/10 hover:text-white"
+            className="jelly-press hidden shrink-0 items-center gap-1.5 rounded-lg border border-white/10 bg-white/5 px-2.5 py-1 text-slate-300 hover:bg-white/10 hover:text-white sm:inline-flex"
           >
             <RefreshCw className={`h-3.5 w-3.5 ${manualRefreshing ? 'animate-spin text-sky-400' : ''}`} />
             <span>{isEn ? 'Refresh' : '刷新'}</span>
@@ -839,13 +1060,8 @@ export function DockerManagerPane({
           </div>
           <div>
             <h2 className="text-sm font-semibold text-white">
-              {isEn ? 'Select an SSH Host to Manage Docker' : '选择一个 SSH / Mosh 主机以管理 Docker'}
+              {isEn ? 'Select a host to connect' : '选择一个主机连接'}
             </h2>
-            <p className="mt-1 text-xs text-slate-400">
-              {isEn
-                ? 'Docker management works over your existing SSH / Mosh connection with zero agent installation.'
-                : '直接通过 SSH / Mosh 通道管理目标主机 Docker，无需安装任何第三方客户端。'}
-            </p>
           </div>
           {savedSshHosts.length > 0 && (
             <div className="mt-2 grid w-full max-w-2xl grid-cols-1 gap-2 sm:grid-cols-2">
@@ -918,8 +1134,8 @@ export function DockerManagerPane({
         </div>
       ) : (
         <div className="flex min-h-0 flex-1 flex-col overflow-hidden md:flex-row">
-          {/* Left Secondary Sidebar (horizontal scrollable pills on phone, left sidebar on tablet/PC) */}
-          <aside className="flex shrink-0 gap-1 overflow-x-auto border-b border-white/10 bg-[#0c111b] px-2.5 py-2 md:w-44 md:flex-col md:border-b-0 md:border-r md:p-2">
+          {/* Left Secondary Sidebar (wrapped pills on phone so no tab is clipped, left sidebar on tablet/PC) */}
+          <aside className="flex shrink-0 flex-wrap gap-1.5 border-b border-white/10 bg-[#0c111b] px-3 py-2 md:w-44 md:flex-col md:flex-nowrap md:gap-1 md:border-b-0 md:border-r md:p-2">
             {navItems.map((item) => {
               const Icon = item.icon;
               const active = subTab === item.id;
@@ -928,13 +1144,13 @@ export function DockerManagerPane({
                   key={item.id}
                   type="button"
                   onClick={() => setSubTab(item.id)}
-                  className={`jelly-press flex shrink-0 items-center gap-2 whitespace-nowrap rounded-xl px-3 py-2 text-xs font-medium transition md:gap-2.5 ${
+                  className={`jelly-press flex shrink-0 items-center gap-1.5 whitespace-nowrap rounded-xl px-2.5 py-1.5 text-xs font-medium transition md:gap-2.5 md:px-3 md:py-2 ${
                     active
                       ? 'bg-sky-500/18 text-sky-300 ring-1 ring-sky-500/35'
-                      : 'text-slate-400 hover:bg-white/5 hover:text-slate-100'
+                      : 'bg-white/[0.03] text-slate-400 hover:bg-white/5 hover:text-slate-100 md:bg-transparent'
                   }`}
                 >
-                  <Icon className={`h-4 w-4 shrink-0 ${active ? 'text-sky-400' : 'text-slate-400'}`} />
+                  <Icon className={`h-3.5 w-3.5 shrink-0 md:h-4 md:w-4 ${active ? 'text-sky-400' : 'text-slate-400'}`} />
                   <span>{isEn ? item.en : item.zh}</span>
                 </button>
               );
@@ -942,7 +1158,13 @@ export function DockerManagerPane({
           </aside>
 
           {/* Right Sub-Tab Content */}
-          <div className="min-h-0 flex-1 overflow-y-auto p-3 pb-6 sm:p-4">
+          <div
+            ref={subTabContentRef}
+            onTouchStart={handleSubTabTouchStart}
+            onTouchEnd={handleSubTabTouchEnd}
+            onTouchCancel={handleSubTabTouchCancel}
+            className="min-h-0 flex-1 overflow-y-auto p-3 pb-6 sm:p-4"
+          >
             {/* 1. OVERVIEW */}
             {subTab === 'overview' && (
               <div className="space-y-4">
@@ -1028,7 +1250,7 @@ export function DockerManagerPane({
                           {isEn ? 'Docker Service' : 'Docker 服务'}
                         </div>
                         <div className="mt-0.5 text-[11px] text-slate-400">
-                          {isEn ? 'Start or stop the Docker daemon on this host' : '可以启动或者关闭 Docker 服务'}
+                          {isEn ? 'Start or stop the Docker daemon on this host' : '启动或关闭Docker服务'}
                         </div>
                       </div>
                       <button
@@ -1085,9 +1307,6 @@ export function DockerManagerPane({
                     <div className="text-sm font-semibold text-white">
                       {isEn ? 'Container Resource Monitor' : '信息监控'}
                     </div>
-                    <span className="text-[10.5px] text-slate-500">
-                      {isEn ? 'Updates every 2s' : '每 2 秒自动刷新'}
-                    </span>
                   </div>
                   <div className="grid grid-cols-1 gap-4 md:grid-cols-2">
                     <DockerSmoothChart
@@ -1194,6 +1413,165 @@ export function DockerManagerPane({
                       const running = c.state === 'running';
                       const isErrExit = isContainerErrorExit(c);
                       const menuOpen = containerMenu?.container.id === c.id;
+                      if (isPhone) {
+                        return (
+                          <div
+                            key={c.id}
+                            className={`space-y-2.5 rounded-2xl border bg-[#0e1420] p-3.5 transition ${
+                              isErrExit
+                                ? 'border-rose-500/35'
+                                : 'border-white/10'
+                            }`}
+                          >
+                            {/* Top: Icon + Full Name + Status Badge */}
+                            <div className="flex items-start justify-between gap-2.5">
+                              <div className="flex min-w-0 flex-1 items-center gap-2.5">
+                                <DockerAppIcon
+                                  name={c.name}
+                                  image={c.image}
+                                  statusDot={running ? 'running' : isErrExit ? 'error' : 'stopped'}
+                                />
+                                <div className="min-w-0 flex-1">
+                                  <div className="break-all text-[13px] font-semibold leading-snug text-white">
+                                    {c.name}
+                                  </div>
+                                  <div className="mt-0.5 break-all font-mono text-[11px] text-slate-400">
+                                    {c.image}
+                                  </div>
+                                </div>
+                              </div>
+                              <span
+                                className={`shrink-0 rounded-full px-2 py-0.5 text-[10px] font-medium ${
+                                  running
+                                    ? 'bg-emerald-500/15 text-emerald-400'
+                                    : isErrExit
+                                      ? 'bg-rose-500/15 text-rose-400'
+                                      : 'bg-slate-500/15 text-slate-400'
+                                }`}
+                              >
+                                {running
+                                  ? isEn
+                                    ? 'Running'
+                                    : '运行中'
+                                  : isErrExit
+                                    ? isEn
+                                      ? 'Error Exit'
+                                      : '错误退出'
+                                    : c.state === 'created'
+                                      ? isEn
+                                        ? 'Not Started'
+                                        : '未启动'
+                                      : isEn
+                                        ? 'Stopped'
+                                        : '已停止'}
+                              </span>
+                            </div>
+
+                            {/* Middle: Project + Metrics Grid or Status */}
+                            <div className="space-y-1.5 text-[11px]">
+                              {c.project && (
+                                <div className="flex items-center gap-1.5 text-slate-400">
+                                  <span className="shrink-0 text-slate-500">
+                                    {isEn ? 'Project:' : '项目:'}
+                                  </span>
+                                  <span className="break-all text-slate-200">{c.project}</span>
+                                </div>
+                              )}
+                              {running ? (
+                                <div className="grid grid-cols-2 gap-1.5 rounded-xl border border-white/8 bg-white/[0.02] p-2">
+                                  <div className="flex items-center justify-between gap-1">
+                                    <span className="text-slate-400">CPU</span>
+                                    <span className="font-mono text-slate-200">
+                                      {c.cpuPercent.toFixed(2)}%
+                                    </span>
+                                  </div>
+                                  <div className="flex items-center justify-between gap-1">
+                                    <span className="text-slate-400">
+                                      {isEn ? 'Mem' : '内存'}
+                                    </span>
+                                    <span className="truncate font-mono text-slate-200">
+                                      {c.memUsage || '--'}
+                                    </span>
+                                  </div>
+                                  <div className="flex items-center justify-between gap-1">
+                                    <span className="text-slate-400">{isEn ? 'Up' : '上传'}</span>
+                                    <span className="font-mono text-sky-400">
+                                      ↑ {formatKBps(c.netTxBytesPerSec)}
+                                    </span>
+                                  </div>
+                                  <div className="flex items-center justify-between gap-1">
+                                    <span className="text-slate-400">{isEn ? 'Down' : '下载'}</span>
+                                    <span className="font-mono text-emerald-400">
+                                      ↓ {formatKBps(c.netRxBytesPerSec)}
+                                    </span>
+                                  </div>
+                                </div>
+                              ) : (
+                                <div
+                                  className={`rounded-lg bg-white/[0.02] px-2.5 py-1.5 ${
+                                    isErrExit ? 'text-rose-400' : 'text-slate-400'
+                                  }`}
+                                >
+                                  {c.status || c.state}
+                                </div>
+                              )}
+                            </div>
+
+                            {/* Bottom: Action Bar */}
+                            <div className="flex items-center justify-end gap-2 border-t border-white/8 pt-2.5">
+                              <button
+                                type="button"
+                                onClick={() => void handleToggleContainer(c)}
+                                className={`inline-flex items-center gap-1.5 rounded-lg border px-3 py-1.5 text-xs font-medium transition ${
+                                  running
+                                    ? 'border-emerald-500/30 bg-emerald-500/10 text-emerald-300'
+                                    : 'border-white/10 bg-white/5 text-slate-200'
+                                }`}
+                              >
+                                {running ? (
+                                  <Power className="h-3.5 w-3.5" />
+                                ) : (
+                                  <Play className="h-3.5 w-3.5" />
+                                )}
+                                <span>{running ? (isEn ? 'Stop' : '停止') : isEn ? 'Start' : '启动'}</span>
+                              </button>
+                              <button
+                                type="button"
+                                onClick={() => setDetailContainer(c)}
+                                className="inline-flex items-center gap-1 rounded-lg border border-white/10 bg-white/5 px-3 py-1.5 text-xs text-slate-200 hover:bg-white/10"
+                              >
+                                <span>{isEn ? 'Details' : '详情'}</span>
+                              </button>
+                              <button
+                                type="button"
+                                onClick={(e) => {
+                                  e.stopPropagation();
+                                  if (menuOpen) {
+                                    setContainerMenu(null);
+                                    return;
+                                  }
+                                  const rect = e.currentTarget.getBoundingClientRect();
+                                  const menuHeight = 256;
+                                  const left = Math.max(
+                                    8,
+                                    Math.min(rect.right - 164, window.innerWidth - 172)
+                                  );
+                                  const top =
+                                    rect.bottom + menuHeight > window.innerHeight
+                                      ? Math.max(8, rect.top - menuHeight - 4)
+                                      : rect.bottom + 4;
+                                  setContainerMenu({ container: c, left, top });
+                                }}
+                                className="inline-flex items-center justify-center rounded-lg border border-white/10 bg-white/5 p-1.5 text-slate-300 hover:bg-white/10"
+                                title={isEn ? 'More' : '更多'}
+                              >
+                                <MoreHorizontal className="h-4 w-4" />
+                              </button>
+                            </div>
+                          </div>
+                        );
+                      }
+
                       return (
                         <div
                           key={c.id}
@@ -1334,8 +1712,8 @@ export function DockerManagerPane({
                       onClick={() =>
                         setComposeEditor({
                           mode: 'create',
-                          projectName: 'my-app',
-                          filePath: '/opt/docker/my-app/docker-compose.yml',
+                          projectName: '',
+                          filePath: '',
                           content:
                             "services:\n  app:\n    image: nginx:alpine\n    restart: unless-stopped\n    ports:\n      - '8080:80'\n",
                           loading: false,
@@ -1356,7 +1734,99 @@ export function DockerManagerPane({
                       return !q || p.name.toLowerCase().includes(q);
                     })
                     .map((p) => {
-                      const cfgFile = p.configFiles.split(',')[0]?.trim();
+                      const cfgFiles = parseComposeFiles(p.configFiles);
+                      const cfgFile = cfgFiles[0];
+                      const fArgs = cfgFiles.map((f) => `-f ${shQuote(f)}`).join(' ');
+                      if (isPhone) {
+                        return (
+                          <div
+                            key={p.name}
+                            className="space-y-2.5 rounded-2xl border border-white/10 bg-[#0e1420] p-3.5"
+                          >
+                            <div className="flex items-start justify-between gap-2">
+                              <div className="flex min-w-0 flex-1 items-center gap-2">
+                                <span
+                                  className={`h-2.5 w-2.5 shrink-0 rounded-full ${
+                                    p.running
+                                      ? 'bg-emerald-400'
+                                      : p.failed
+                                        ? 'bg-rose-400'
+                                        : 'bg-slate-500'
+                                  }`}
+                                />
+                                <span className="break-all text-[13px] font-semibold text-white">
+                                  {p.name}
+                                </span>
+                              </div>
+                              <span className="shrink-0 rounded-full bg-white/8 px-2 py-0.5 text-[10px] text-slate-300">
+                                {isEn ? `${p.containerCount} containers` : `${p.containerCount} 个容器`}
+                              </span>
+                            </div>
+
+                            <div className="space-y-1 text-[11px] text-slate-400">
+                              <div>{p.status}</div>
+                              {cfgFile && (
+                                <div className="break-all rounded-lg bg-white/[0.02] px-2.5 py-1.5 font-mono text-[11px] text-slate-300">
+                                  {cfgFile}
+                                </div>
+                              )}
+                            </div>
+
+                            <div className="flex flex-wrap items-center justify-end gap-2 border-t border-white/8 pt-2.5">
+                              <button
+                                type="button"
+                                onClick={() => handleToggleComposeProject(p)}
+                                className={`inline-flex items-center gap-1 rounded-lg border px-2.5 py-1.5 text-xs font-medium ${
+                                  p.running
+                                    ? 'border-emerald-500/30 bg-emerald-500/10 text-emerald-300'
+                                    : 'border-white/10 bg-white/5 text-slate-200'
+                                }`}
+                              >
+                                {p.running ? (
+                                  <Power className="h-3.5 w-3.5" />
+                                ) : (
+                                  <Play className="h-3.5 w-3.5" />
+                                )}
+                                <span>{p.running ? (isEn ? 'Stop' : '停止') : isEn ? 'Start' : '启动'}</span>
+                              </button>
+                              {cfgFile && (
+                                <>
+                                  <button
+                                    type="button"
+                                    onClick={() => void handleOpenComposeEditor(p)}
+                                    className="inline-flex items-center gap-1 rounded-lg border border-white/10 bg-white/5 px-2.5 py-1.5 text-xs text-slate-200 hover:bg-white/10"
+                                  >
+                                    <FileCode2 className="h-3.5 w-3.5" />
+                                    <span>YAML</span>
+                                  </button>
+                                  <button
+                                    type="button"
+                                    onClick={() =>
+                                      openCommandModal(
+                                        isEn ? `Update Project: ${p.name}` : `拉取并更新项目: ${p.name}`,
+                                        `${cmdPrefix} compose -p ${shQuote(p.name)} ${fArgs} pull && ${cmdPrefix} compose -p ${shQuote(p.name)} ${fArgs} up -d`
+                                      )
+                                    }
+                                    className="inline-flex items-center gap-1 rounded-lg border border-sky-500/30 bg-sky-500/10 px-2.5 py-1.5 text-xs text-sky-300 hover:bg-sky-500/20"
+                                  >
+                                    <UploadCloud className="h-3.5 w-3.5" />
+                                    <span>{isEn ? 'Update' : '更新'}</span>
+                                  </button>
+                                </>
+                              )}
+                              <button
+                                type="button"
+                                onClick={() => void handleDeleteComposeProject(p)}
+                                className="inline-flex items-center gap-1 rounded-lg border border-white/10 bg-white/5 px-2.5 py-1.5 text-xs text-slate-300 hover:border-rose-500/40 hover:bg-rose-500/15 hover:text-rose-300"
+                              >
+                                <Trash2 className="h-3.5 w-3.5" />
+                                <span>{isEn ? 'Delete' : '删除'}</span>
+                              </button>
+                            </div>
+                          </div>
+                        );
+                      }
+
                       return (
                         <div
                           key={p.name}
@@ -1384,6 +1854,16 @@ export function DockerManagerPane({
                             </div>
                           </div>
                           <div className="flex shrink-0 items-center gap-1">
+                            <button
+                              type="button"
+                              onClick={() => handleToggleComposeProject(p)}
+                              className={`rounded-lg p-2 hover:bg-white/10 ${
+                                p.running ? 'text-emerald-400' : 'text-slate-400 hover:text-white'
+                              }`}
+                              title={p.running ? (isEn ? 'Stop all containers' : '停止全部容器') : isEn ? 'Start all containers' : '启动全部容器'}
+                            >
+                              {p.running ? <Power className="h-4 w-4" /> : <Play className="h-4 w-4" />}
+                            </button>
                             {cfgFile && (
                               <>
                                 <button
@@ -1399,7 +1879,7 @@ export function DockerManagerPane({
                                   onClick={() =>
                                     openCommandModal(
                                       isEn ? `Update Project: ${p.name}` : `拉取并更新项目: ${p.name}`,
-                                      `${cmdPrefix} compose -f ${shQuote(cfgFile)} pull && ${cmdPrefix} compose -f ${shQuote(cfgFile)} up -d`
+                                      `${cmdPrefix} compose -p ${shQuote(p.name)} ${fArgs} pull && ${cmdPrefix} compose -p ${shQuote(p.name)} ${fArgs} up -d`
                                     )
                                   }
                                   className="rounded-lg p-2 text-sky-400 hover:bg-white/10"
@@ -1407,29 +1887,16 @@ export function DockerManagerPane({
                                 >
                                   <UploadCloud className="h-4 w-4" />
                                 </button>
-                                <button
-                                  type="button"
-                                  onClick={() =>
-                                    openCommandModal(
-                                      p.running
-                                        ? isEn
-                                          ? `Stop Project: ${p.name}`
-                                          : `停止项目: ${p.name}`
-                                        : isEn
-                                          ? `Start Project: ${p.name}`
-                                          : `启动项目: ${p.name}`,
-                                      `${cmdPrefix} compose -f ${shQuote(cfgFile)} ${p.running ? 'stop' : 'up -d'}`
-                                    )
-                                  }
-                                  className={`rounded-lg p-2 hover:bg-white/10 ${
-                                    p.running ? 'text-emerald-400' : 'text-slate-400 hover:text-white'
-                                  }`}
-                                  title={p.running ? (isEn ? 'Stop' : '停止') : isEn ? 'Start' : '启动'}
-                                >
-                                  {p.running ? <Square className="h-3.5 w-3.5" /> : <Play className="h-4 w-4" />}
-                                </button>
                               </>
                             )}
+                            <button
+                              type="button"
+                              onClick={() => void handleDeleteComposeProject(p)}
+                              className="rounded-lg p-2 text-slate-400 hover:bg-rose-500/15 hover:text-rose-400"
+                              title={isEn ? 'Delete project & files' : '彻底删除项目及文件'}
+                            >
+                              <Trash2 className="h-4 w-4" />
+                            </button>
                           </div>
                         </div>
                       );
@@ -1505,6 +1972,105 @@ export function DockerManagerPane({
                         img.tag && img.tag !== '<none>'
                           ? `${img.repository}:${img.tag}`
                           : img.repository;
+                      if (isPhone) {
+                        return (
+                          <div
+                            key={`${img.id}-${img.tag}`}
+                            className="space-y-2.5 rounded-2xl border border-white/10 bg-[#0e1420] p-3.5"
+                          >
+                            <div className="flex items-start justify-between gap-2.5">
+                              <div className="flex min-w-0 flex-1 items-center gap-2.5">
+                                <DockerAppIcon
+                                  name={img.repository}
+                                  image={img.repository}
+                                  statusDot={img.inUse ? 'inUse' : 'unused'}
+                                />
+                                <div className="min-w-0 flex-1">
+                                  <div className="break-all text-[13px] font-semibold leading-snug text-white">
+                                    {img.repository}
+                                  </div>
+                                  <div className="mt-1 flex flex-wrap items-center gap-1.5 text-[11px] text-slate-400">
+                                    <span className="rounded bg-white/8 px-1.5 py-0.5 font-mono text-[10px] text-sky-300">
+                                      {img.tag}
+                                    </span>
+                                    <span>{img.size}</span>
+                                    <span>·</span>
+                                    <span>{img.createdSince}</span>
+                                  </div>
+                                </div>
+                              </div>
+                              <span
+                                className={`shrink-0 rounded-full px-2 py-0.5 text-[10px] font-medium ${
+                                  img.inUse
+                                    ? 'bg-sky-500/15 text-sky-300'
+                                    : 'bg-slate-500/15 text-slate-400'
+                                }`}
+                              >
+                                {img.inUse ? (isEn ? 'In Use' : '使用中') : isEn ? 'Unused' : '未使用'}
+                              </span>
+                            </div>
+
+                            <div className="flex flex-wrap items-center justify-end gap-2 border-t border-white/8 pt-2.5">
+                              {img.repository !== '<none>' && (
+                                <button
+                                  type="button"
+                                  onClick={() =>
+                                    openCommandModal(
+                                      isEn ? `Update Image: ${fullRef}` : `一键更新镜像: ${fullRef}`,
+                                      `${cmdPrefix} pull ${shQuote(fullRef)}`
+                                    )
+                                  }
+                                  className="inline-flex items-center gap-1 rounded-lg border border-sky-500/30 bg-sky-500/10 px-2.5 py-1.5 text-xs text-sky-300 hover:bg-sky-500/20"
+                                >
+                                  <UploadCloud className="h-3.5 w-3.5" />
+                                  <span>{isEn ? 'Update' : '更新'}</span>
+                                </button>
+                              )}
+                              <button
+                                type="button"
+                                onClick={() =>
+                                  setAddContainerModal({
+                                    name: '',
+                                    image: fullRef,
+                                    ports: '',
+                                    volumes: '',
+                                    env: '',
+                                    restart: 'unless-stopped',
+                                  })
+                                }
+                                className="inline-flex items-center gap-1 rounded-lg border border-emerald-500/30 bg-emerald-500/10 px-2.5 py-1.5 text-xs text-emerald-300 hover:bg-emerald-500/20"
+                              >
+                                <Play className="h-3.5 w-3.5" />
+                                <span>{isEn ? 'Run' : '创建容器'}</span>
+                              </button>
+                              <button
+                                type="button"
+                                onClick={async () => {
+                                  const ok = await dialog.confirm({
+                                    title: isEn ? 'Delete Image' : '删除镜像',
+                                    message: isEn
+                                      ? `Delete image "${fullRef}"?`
+                                      : `确定删除镜像「${fullRef}」吗？`,
+                                    confirmText: isEn ? 'Delete' : '删除',
+                                    danger: true,
+                                  });
+                                  if (ok && currentSessionId) {
+                                    openCommandModal(
+                                      isEn ? `Delete Image: ${fullRef}` : `删除镜像: ${fullRef}`,
+                                      `${cmdPrefix} rmi ${shQuote(img.id)}`
+                                    );
+                                  }
+                                }}
+                                className="inline-flex items-center gap-1 rounded-lg border border-white/10 bg-white/5 px-2.5 py-1.5 text-xs text-slate-300 hover:border-rose-500/40 hover:bg-rose-500/15 hover:text-rose-300"
+                              >
+                                <Trash2 className="h-3.5 w-3.5" />
+                                <span>{isEn ? 'Delete' : '删除'}</span>
+                              </button>
+                            </div>
+                          </div>
+                        );
+                      }
+
                       return (
                         <div
                           key={`${img.id}-${img.tag}`}
@@ -1685,8 +2251,8 @@ export function DockerManagerPane({
                       <Terminal className="h-3.5 w-3.5 text-emerald-400" />
                       <span>
                         {isEn
-                          ? 'One-Click Command Parse & Install (supports multi-line \\ continuations)'
-                          : '一键命令解析并安装（兼容多行复制与 \\ 续行）'}
+                          ? 'Command Parse'
+                          : '命令解析'}
                       </span>
                     </div>
                     {installCmdInput.trim() && (
@@ -1705,17 +2271,12 @@ export function DockerManagerPane({
                     onChange={(e) => setInstallCmdInput(e.target.value)}
                     placeholder={
                       isEn
-                        ? 'Paste docker run / docker pull / docker compose command here (multi-line supported)...'
-                        : '粘贴教程中的 docker run / docker pull 等安装命令（支持跨行与 \\ 续行）...'
+                        ? 'Enter docker command'
+                        : '输入docker命令'
                     }
                     className="w-full resize-y rounded-xl border border-white/10 bg-[#080c13] p-2.5 font-mono text-xs text-slate-100 placeholder-slate-500 outline-none focus:border-sky-500"
                   />
-                  <div className="mt-2 flex items-center justify-between gap-2">
-                    <span className="text-[11px] text-slate-400">
-                      {isEn
-                        ? 'Opens a windowed terminal showing real-time pull & installation progress.'
-                        : '点击后将弹出窗口化命令终端，实时展示镜像拉取与容器安装进度。'}
-                    </span>
+                  <div className="mt-2 flex items-center justify-end gap-2">
                     <button
                       type="button"
                       disabled={!installCmdInput.trim()}
@@ -1743,6 +2304,73 @@ export function DockerManagerPane({
                     {registryResults.map((item) => {
                       const hubUrl = item.hubUrl || getDockerHubUrl(item.name, item.isOfficial);
                       const pullLabel = formatPullCount(item.pullCount);
+                      if (isPhone) {
+                        return (
+                          <div
+                            key={item.name}
+                            className="space-y-2.5 rounded-2xl border border-white/10 bg-[#0e1420] p-3.5"
+                          >
+                            <div className="flex items-start justify-between gap-2.5">
+                              <div className="flex min-w-0 flex-1 items-center gap-2.5">
+                                <DockerAppIcon
+                                  name={item.name}
+                                  image={item.name}
+                                  logoUrl={item.logoUrl}
+                                />
+                                <div className="min-w-0 flex-1">
+                                  <div className="flex flex-wrap items-center gap-1.5">
+                                    <span className="break-all text-[13px] font-semibold text-white">
+                                      {item.name}
+                                    </span>
+                                    {item.isOfficial && (
+                                      <span className="shrink-0 rounded bg-emerald-500/15 px-1.5 py-0.5 text-[10px] font-medium text-emerald-300">
+                                        Official
+                                      </span>
+                                    )}
+                                  </div>
+                                  <div className="mt-1 flex flex-wrap items-center gap-x-3 gap-y-0.5 text-[11px] text-slate-400">
+                                    {pullLabel && (
+                                      <span className="inline-flex items-center gap-1 font-mono text-slate-300">
+                                        <Download className="h-3 w-3 text-slate-400" />
+                                        {pullLabel}
+                                      </span>
+                                    )}
+                                    <span className="font-mono text-slate-300">
+                                      ★ {item.starCount}
+                                    </span>
+                                  </div>
+                                </div>
+                              </div>
+                            </div>
+
+                            {item.description && (
+                              <p className="line-clamp-3 text-[11px] leading-relaxed text-slate-400">
+                                {item.description}
+                              </p>
+                            )}
+
+                            <div className="flex items-center justify-end gap-2 border-t border-white/8 pt-2.5">
+                              <button
+                                type="button"
+                                onClick={() => setTagPickerImage(item.name)}
+                                className="jelly-press inline-flex items-center gap-1.5 rounded-lg border border-sky-500/30 bg-sky-500/10 px-3 py-1.5 text-xs font-medium text-sky-300 hover:bg-sky-500/20"
+                              >
+                                <Download className="h-3.5 w-3.5" />
+                                <span>{isEn ? 'Select Tag & Pull' : '选择标签下载'}</span>
+                              </button>
+                              <button
+                                type="button"
+                                onClick={() => window.open(hubUrl, '_blank', 'noopener,noreferrer')}
+                                className="jelly-press inline-flex items-center gap-1 rounded-lg border border-white/10 bg-white/5 px-3 py-1.5 text-xs text-slate-300 hover:bg-white/10 hover:text-white"
+                              >
+                                <ExternalLink className="h-3.5 w-3.5" />
+                                <span>{isEn ? 'Hub' : '主页'}</span>
+                              </button>
+                            </div>
+                          </div>
+                        );
+                      }
+
                       return (
                         <div
                           key={item.name}
@@ -1926,31 +2554,60 @@ export function DockerManagerPane({
                               return next;
                             })
                           }
-                          className="flex cursor-pointer items-center justify-between gap-3 px-4 py-3 hover:bg-white/[0.03]"
+                          className={`cursor-pointer px-4 py-3 hover:bg-white/[0.03] ${
+                            isPhone
+                              ? 'space-y-1.5'
+                              : 'flex items-center justify-between gap-3'
+                          }`}
                         >
-                          <div className="flex min-w-0 flex-1 items-center gap-2">
-                            {expanded ? (
-                              <ChevronDown className="h-4 w-4 text-slate-400" />
-                            ) : (
-                              <ChevronRight className="h-4 w-4 text-slate-400" />
-                            )}
-                            <span className="truncate font-semibold text-white">{net.name}</span>
-                            <span className="rounded bg-white/8 px-1.5 py-0.5 font-mono text-[10px] text-slate-400">
-                              {net.driver}
-                            </span>
-                            {net.subnet && (
-                              <span className="hidden font-mono text-[11px] text-slate-500 sm:inline">
-                                {net.subnet}
+                          <div className="flex min-w-0 flex-1 items-center justify-between gap-2">
+                            <div className="flex min-w-0 flex-1 items-center gap-2">
+                              {expanded ? (
+                                <ChevronDown className="h-4 w-4 shrink-0 text-slate-400" />
+                              ) : (
+                                <ChevronRight className="h-4 w-4 shrink-0 text-slate-400" />
+                              )}
+                              <span className="break-all font-semibold text-white">{net.name}</span>
+                              <span className="shrink-0 rounded bg-white/8 px-1.5 py-0.5 font-mono text-[10px] text-slate-400">
+                                {net.driver}
                               </span>
+                              {!isPhone && net.subnet && (
+                                <span className="font-mono text-[11px] text-slate-500">
+                                  {net.subnet}
+                                </span>
+                              )}
+                            </div>
+                            {isPhone && !isBuiltin && (
+                              <button
+                                type="button"
+                                onClick={(e) => {
+                                  e.stopPropagation();
+                                  openCommandModal(
+                                    isEn ? `Remove Network: ${net.name}` : `删除网络: ${net.name}`,
+                                    `${cmdPrefix} network rm ${shQuote(net.id)}`
+                                  );
+                                }}
+                                className="shrink-0 rounded p-1 text-slate-400 hover:bg-rose-500/15 hover:text-rose-400"
+                                title={isEn ? 'Remove Network' : '删除网络'}
+                              >
+                                <Trash2 className="h-3.5 w-3.5" />
+                              </button>
                             )}
                           </div>
-                          <div className="flex shrink-0 items-center gap-3">
+                          <div
+                            className={`flex shrink-0 items-center gap-3 ${
+                              isPhone ? 'pl-6 text-[11px] text-slate-400' : ''
+                            }`}
+                          >
+                            {isPhone && net.subnet && (
+                              <span className="font-mono text-slate-400">{net.subnet}</span>
+                            )}
                             <span className="text-[11px] text-slate-400">
                               {isEn
                                 ? `${net.containers.length} containers`
                                 : `关联容器: ${net.containers.length}`}
                             </span>
-                            {!isBuiltin && (
+                            {!isPhone && !isBuiltin && (
                               <button
                                 type="button"
                                 onClick={(e) => {
@@ -2307,15 +2964,18 @@ export function DockerManagerPane({
       {/* Compose YAML Editor Modal */}
       {composeEditor && (
         <div
-          onClick={() => setComposeEditor(null)}
-          className="fixed inset-0 z-[125] flex items-center justify-center bg-black/65 p-4 backdrop-blur-sm"
+          onClick={() => {
+            setComposeFolderPicker(null);
+            setComposeEditor(null);
+          }}
+          className="fixed inset-0 z-[125] flex items-end justify-center bg-black/65 p-0 backdrop-blur-sm sm:items-center sm:p-4"
         >
           <div
             onClick={(e) => e.stopPropagation()}
-            className="jelly-modal-enter flex h-[78vh] w-full max-w-2xl flex-col overflow-hidden rounded-2xl border border-white/15 bg-[#111827] text-xs text-slate-200 shadow-2xl"
+            className="jelly-modal-enter flex h-[86dvh] w-full flex-col overflow-hidden rounded-t-2xl border-t border-white/15 bg-[#111827] pb-[env(safe-area-inset-bottom)] text-xs text-slate-200 shadow-2xl sm:h-[78vh] sm:max-w-2xl sm:rounded-2xl sm:border sm:pb-0"
           >
-            <div className="flex items-center justify-between border-b border-white/10 px-4 py-3">
-              <span className="text-sm font-semibold text-white">
+            <div className="flex shrink-0 items-center justify-between border-b border-white/10 px-4 py-3">
+              <span className="truncate text-sm font-semibold text-white">
                 {composeEditor.mode === 'create'
                   ? isEn
                     ? 'New Compose Project'
@@ -2324,22 +2984,49 @@ export function DockerManagerPane({
               </span>
               <button
                 type="button"
-                onClick={() => setComposeEditor(null)}
+                onClick={() => {
+                  setComposeFolderPicker(null);
+                  setComposeEditor(null);
+                }}
                 className="rounded-lg p-1 text-slate-400 hover:bg-white/10 hover:text-white"
               >
                 <X className="h-4 w-4" />
               </button>
             </div>
-            <div className="flex min-h-0 flex-1 flex-col gap-2.5 p-4">
+            <div className="flex min-h-0 flex-1 flex-col gap-3 p-4">
               <div>
-                <label className="mb-1 block text-[11px] text-slate-400">
+                <label className="mb-1.5 block text-[11px] text-slate-400">
                   {isEn ? 'Compose File Path' : 'docker-compose.yml 路径'}
+                  {composeEditor.mode === 'create' && (
+                    <span className="ml-1 text-rose-400">*</span>
+                  )}
                 </label>
-                <input
-                  value={composeEditor.filePath}
-                  onChange={(e) => setComposeEditor({ ...composeEditor, filePath: e.target.value })}
-                  className="w-full rounded-lg border border-white/10 bg-black/25 px-3 py-1.5 font-mono text-xs outline-none focus:border-sky-500"
-                />
+                <div className="flex flex-col gap-2 sm:flex-row sm:items-center">
+                  <div
+                    className={`flex min-h-[34px] min-w-0 flex-1 items-center rounded-lg border px-3 py-1.5 font-mono text-xs ${
+                      composeEditor.filePath
+                        ? 'border-white/10 bg-black/25 text-slate-200'
+                        : 'border-amber-500/35 bg-amber-500/5 text-amber-300/90'
+                    }`}
+                  >
+                    <span className="break-all">
+                      {composeEditor.filePath ||
+                        (isEn
+                          ? 'Please select a target folder...'
+                          : '请先选择目标文件夹...')}
+                    </span>
+                  </div>
+                  {composeEditor.mode === 'create' && (
+                    <button
+                      type="button"
+                      onClick={() => void handleOpenComposeFolderPicker()}
+                      className="jelly-press inline-flex shrink-0 items-center justify-center gap-1.5 whitespace-nowrap rounded-lg border border-sky-500/40 bg-sky-500/15 px-3 py-1.5 text-xs font-medium text-sky-300 hover:bg-sky-500/25"
+                    >
+                      <FolderOpen className="h-3.5 w-3.5 shrink-0" />
+                      <span>{isEn ? 'Select Path' : '选择路径'}</span>
+                    </button>
+                  )}
+                </div>
               </div>
               <textarea
                 value={composeEditor.content}
@@ -2348,20 +3035,121 @@ export function DockerManagerPane({
                 spellCheck={false}
               />
             </div>
-            <div className="flex justify-end gap-2 border-t border-white/10 bg-[#0e1420] px-4 py-3">
+            <div className="flex shrink-0 justify-end gap-2 border-t border-white/10 bg-[#0e1420] px-4 py-3">
               <button
                 type="button"
-                onClick={() => setComposeEditor(null)}
-                className="rounded-lg border border-white/10 px-4 py-1.5 text-slate-300 hover:bg-white/5"
+                onClick={() => {
+                  setComposeFolderPicker(null);
+                  setComposeEditor(null);
+                }}
+                className="shrink-0 whitespace-nowrap rounded-lg border border-white/10 px-4 py-1.5 text-slate-300 hover:bg-white/5"
               >
                 {isEn ? 'Cancel' : '取消'}
               </button>
               <button
                 type="button"
+                disabled={!composeEditor.filePath.trim() || composeEditor.loading}
                 onClick={handleSaveComposeAndDeploy}
-                className="jelly-press rounded-lg bg-emerald-500 px-4 py-1.5 font-medium text-white hover:bg-emerald-400"
+                className="jelly-press shrink-0 whitespace-nowrap rounded-lg bg-emerald-500 px-4 py-1.5 font-medium text-white hover:bg-emerald-400 disabled:cursor-not-allowed disabled:opacity-40"
               >
                 {isEn ? 'Save & Deploy (up -d)' : '保存并部署 (up -d)'}
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* Remote Folder Picker Modal for New Compose Project */}
+      {composeFolderPicker && currentSessionId && (
+        <div
+          onClick={() => setComposeFolderPicker(null)}
+          className="fixed inset-0 z-[135] flex items-end justify-center bg-black/70 p-0 backdrop-blur-sm sm:items-center sm:p-4"
+        >
+          <div
+            onClick={(e) => e.stopPropagation()}
+            className="jelly-modal-enter flex max-h-[82dvh] w-full flex-col overflow-hidden rounded-t-2xl border-t border-white/15 bg-[#111827] pb-[env(safe-area-inset-bottom)] text-xs text-slate-200 shadow-2xl sm:max-w-lg sm:rounded-2xl sm:border sm:pb-0"
+          >
+            <div className="flex shrink-0 items-center justify-between border-b border-white/10 px-4 py-3">
+              <div className="flex items-center gap-2 text-sm font-semibold text-white">
+                <FolderOpen className="h-4 w-4 text-sky-400" />
+                <span>{isEn ? 'Select Target Folder' : '选择目标文件夹'}</span>
+              </div>
+              <button
+                type="button"
+                onClick={() => setComposeFolderPicker(null)}
+                className="rounded-lg p-1 text-slate-400 hover:bg-white/10 hover:text-white"
+              >
+                <X className="h-4 w-4" />
+              </button>
+            </div>
+
+            <div className="min-h-0 flex-1 overflow-y-auto px-4 pb-3 pt-2">
+              <RemoteFolderPicker
+                sessionId={currentSessionId}
+                initialPath={composeFolderPicker.initialPath}
+                transport={transport}
+                cache={(() => {
+                  let map = folderCacheBySessionRef.current.get(currentSessionId);
+                  if (!map) {
+                    map = new Map<string, SftpEntry[]>();
+                    folderCacheBySessionRef.current.set(currentSessionId, map);
+                  }
+                  return map;
+                })()}
+                listHeightClass="h-60 sm:h-64"
+                onSelectPath={(path) => {
+                  setComposeFolderPicker((prev) => (prev ? { ...prev, currentPath: path } : null));
+                }}
+                onCreateFolder={async (parentPath) => {
+                  const name = await dialog.prompt({
+                    title: isEn ? 'New Folder' : '新建文件夹',
+                    placeholder: isEn ? 'Folder name (e.g. my-app)' : '输入文件夹名称（如 my-app）',
+                    confirmText: isEn ? 'Create' : '创建',
+                  });
+                  const clean = name?.trim().replace(/^\/+|\/+$/g, '');
+                  if (!clean || clean.includes('/')) return null;
+                  const target =
+                    parentPath === '/' ? `/${clean}` : `${parentPath.replace(/\/+$/, '')}/${clean}`;
+                  await transport.sftpMkdir(currentSessionId, target);
+                  return target;
+                }}
+              />
+              <div className="mt-2.5 rounded-lg border border-white/10 bg-white/[0.03] px-3 py-2 font-mono text-[11px] text-slate-300">
+                <span className="text-slate-500">
+                  {isEn ? 'Target file: ' : '生成路径：'}
+                </span>
+                <span className="break-all text-sky-300">
+                  {composeFolderPicker.currentPath === '/'
+                    ? '/docker-compose.yml'
+                    : `${composeFolderPicker.currentPath.replace(/\/+$/, '')}/docker-compose.yml`}
+                </span>
+              </div>
+            </div>
+
+            <div className="flex shrink-0 justify-end gap-2 border-t border-white/10 bg-[#0e1420] px-4 py-3">
+              <button
+                type="button"
+                onClick={() => setComposeFolderPicker(null)}
+                className="shrink-0 whitespace-nowrap rounded-lg border border-white/10 px-4 py-1.5 text-slate-300 hover:bg-white/5"
+              >
+                {isEn ? 'Cancel' : '取消'}
+              </button>
+              <button
+                type="button"
+                onClick={() => {
+                  const cleanDir = composeFolderPicker.currentPath.replace(/\/+$/, '') || '/';
+                  const fullYaml =
+                    cleanDir === '/' ? '/docker-compose.yml' : `${cleanDir}/docker-compose.yml`;
+                  const folderName =
+                    cleanDir === '/' ? 'compose' : cleanDir.split('/').filter(Boolean).pop() || 'compose';
+                  setComposeEditor((prev) =>
+                    prev ? { ...prev, filePath: fullYaml, projectName: folderName } : null
+                  );
+                  setComposeFolderPicker(null);
+                }}
+                className="jelly-press shrink-0 whitespace-nowrap rounded-lg bg-sky-500 px-4 py-1.5 font-medium text-white hover:bg-sky-400"
+              >
+                {isEn ? 'Confirm Folder' : '确认选择此文件夹'}
               </button>
             </div>
           </div>

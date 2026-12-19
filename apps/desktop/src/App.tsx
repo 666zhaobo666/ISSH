@@ -1518,7 +1518,7 @@ export function App() {
         const fallback = remaining[remaining.length - 1]?.tabId ?? null;
         setActiveTabId(fallback);
         if (!fallback) {
-          setActiveView('hosts');
+          setActiveView((cur) => (cur === 'docker' ? 'docker' : 'hosts'));
           setTerminalFullscreen(false);
         }
       }
@@ -2147,110 +2147,114 @@ export function App() {
       {!terminalFullscreen && (
       <header className="flex h-10 shrink-0 items-center justify-between border-b border-white/10 bg-[#101622]/90 px-3 backdrop-blur-md">
         <div className="flex min-w-0 items-center gap-1.5 overflow-x-auto">
-          {isRemoteDesktopActive && (
-            <button
-              type="button"
-              onClick={() => setActiveView('hosts')}
-              className="jelly-press flex h-7 w-7 shrink-0 items-center justify-center rounded-md border border-white/10 bg-white/5 text-slate-300 transition hover:border-white/20 hover:bg-white/10 hover:text-white"
-              title="返回主机列表"
-            >
-              <LayoutGrid className="h-3.5 w-3.5" />
-            </button>
-          )}
-          {tabs.map((tab) => {
-            const isActive = tab.tabId === activeTabId && activeView === 'terminal';
-            const dotColor =
-              tab.status === 'connected'
-                ? 'bg-emerald-400'
-                : tab.status === 'connecting'
-                  ? 'bg-amber-400 animate-pulse'
-                  : 'bg-rose-400';
-
-            return (
-              <div key={tab.tabId} className="flex shrink-0 items-center gap-1.5">
-                <div
-                  className={`flex shrink-0 items-center gap-1.5 rounded-md border px-2.5 py-1 text-xs transition ${
-                    isActive
-                      ? 'border-sky-500/40 bg-white/10 text-white'
-                      : 'border-white/10 bg-white/5 text-slate-400 hover:text-slate-200'
-                  }`}
+          {activeView !== 'docker' && (
+            <>
+              {isRemoteDesktopActive && (
+                <button
+                  type="button"
+                  onClick={() => setActiveView('hosts')}
+                  className="jelly-press flex h-7 w-7 shrink-0 items-center justify-center rounded-md border border-white/10 bg-white/5 text-slate-300 transition hover:border-white/20 hover:bg-white/10 hover:text-white"
+                  title="返回主机列表"
                 >
-                  <button
-                    type="button"
-                    onClick={() => {
-                      if (tab.status === 'disconnected' || tab.status === 'error') {
-                        handleReconnect(tab);
-                      }
-                      setActiveTabId(tab.tabId);
-                      setActiveView('terminal');
-                    }}
-                    className="flex items-center gap-1.5"
-                  >
-                    <span className={`h-2 w-2 rounded-full ${dotColor}`} />
-                    <span className="max-w-[140px] truncate">{tab.displayName ?? tab.host.name}</span>
-                  </button>
-                  <button
-                    type="button"
-                    onClick={() => void handleCloseTab(tab)}
-                    className="rounded p-0.5 text-slate-400 hover:bg-white/10 hover:text-white"
-                  >
-                    <X className="h-3 w-3" />
-                  </button>
-                </div>
+                  <LayoutGrid className="h-3.5 w-3.5" />
+                </button>
+              )}
+              {tabs.map((tab) => {
+                const isActive = tab.tabId === activeTabId && activeView === 'terminal';
+                const dotColor =
+                  tab.status === 'connected'
+                    ? 'bg-emerald-400'
+                    : tab.status === 'connecting'
+                      ? 'bg-amber-400 animate-pulse'
+                      : 'bg-rose-400';
 
-                {processTabIds.includes(tab.tabId) && (
-                  <div
-                    className={`flex shrink-0 items-center gap-1.5 rounded-md border px-2.5 py-1 text-xs transition ${
-                      tab.tabId === activeTabId && activeView === 'process'
-                        ? 'border-rose-500/40 bg-rose-500/15 text-rose-200'
-                        : 'border-white/10 bg-white/5 text-slate-400 hover:text-slate-200'
-                    }`}
-                  >
-                    <button
-                      type="button"
-                      onClick={() => {
-                        setActiveTabId(tab.tabId);
-                        setActiveView('process');
-                      }}
+                return (
+                  <div key={tab.tabId} className="flex shrink-0 items-center gap-1.5">
+                    <div
+                      className={`flex shrink-0 items-center gap-1.5 rounded-md border px-2.5 py-1 text-xs transition ${
+                        isActive
+                          ? 'border-sky-500/40 bg-white/10 text-white'
+                          : 'border-white/10 bg-white/5 text-slate-400 hover:text-slate-200'
+                      }`}
                     >
-                      进程-{tab.displayName ?? tab.host.name}
-                    </button>
-                    <button
-                      type="button"
-                      onClick={() => handleCloseProcessTab(tab.tabId)}
-                      className="rounded p-0.5 text-slate-400 hover:bg-white/10 hover:text-white"
-                    >
-                      <X className="h-3 w-3" />
-                    </button>
+                      <button
+                        type="button"
+                        onClick={() => {
+                          if (tab.status === 'disconnected' || tab.status === 'error') {
+                            handleReconnect(tab);
+                          }
+                          setActiveTabId(tab.tabId);
+                          setActiveView('terminal');
+                        }}
+                        className="flex items-center gap-1.5"
+                      >
+                        <span className={`h-2 w-2 rounded-full ${dotColor}`} />
+                        <span className="max-w-[140px] truncate">{tab.displayName ?? tab.host.name}</span>
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => void handleCloseTab(tab)}
+                        className="rounded p-0.5 text-slate-400 hover:bg-white/10 hover:text-white"
+                      >
+                        <X className="h-3 w-3" />
+                      </button>
+                    </div>
+
+                    {processTabIds.includes(tab.tabId) && (
+                      <div
+                        className={`flex shrink-0 items-center gap-1.5 rounded-md border px-2.5 py-1 text-xs transition ${
+                          tab.tabId === activeTabId && activeView === 'process'
+                            ? 'border-rose-500/40 bg-rose-500/15 text-rose-200'
+                            : 'border-white/10 bg-white/5 text-slate-400 hover:text-slate-200'
+                        }`}
+                      >
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setActiveTabId(tab.tabId);
+                            setActiveView('process');
+                          }}
+                        >
+                          进程-{tab.displayName ?? tab.host.name}
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => handleCloseProcessTab(tab.tabId)}
+                          className="rounded p-0.5 text-slate-400 hover:bg-white/10 hover:text-white"
+                        >
+                          <X className="h-3 w-3" />
+                        </button>
+                      </div>
+                    )}
                   </div>
-                )}
-              </div>
-            );
-          })}
+                );
+              })}
 
-          <button
-            type="button"
-            onClick={(e) => {
-              if (newTabMenuPos) {
-                setNewTabMenuPos(null);
-                return;
-              }
-              const r = e.currentTarget.getBoundingClientRect();
-              setNewTabQuery('');
-              setNewTabMenuPos({
-                left: Math.min(r.left, Math.max(12, window.innerWidth - 296)),
-                top: r.bottom + 6,
-              });
-            }}
-            className={`jelly-press flex h-7 w-7 shrink-0 items-center justify-center rounded-md border transition ${
-              newTabMenuPos
-                ? 'border-white/25 bg-white/15 text-white'
-                : 'border-white/10 bg-white/5 text-slate-300 hover:border-white/20 hover:bg-white/10 hover:text-white'
-            }`}
-            title={locale === 'en' ? 'New Tab' : '新标签页'}
-          >
-            <Plus className="h-3.5 w-3.5" />
-          </button>
+              <button
+                type="button"
+                onClick={(e) => {
+                  if (newTabMenuPos) {
+                    setNewTabMenuPos(null);
+                    return;
+                  }
+                  const r = e.currentTarget.getBoundingClientRect();
+                  setNewTabQuery('');
+                  setNewTabMenuPos({
+                    left: Math.min(r.left, Math.max(12, window.innerWidth - 296)),
+                    top: r.bottom + 6,
+                  });
+                }}
+                className={`jelly-press flex h-7 w-7 shrink-0 items-center justify-center rounded-md border transition ${
+                  newTabMenuPos
+                    ? 'border-white/25 bg-white/15 text-white'
+                    : 'border-white/10 bg-white/5 text-slate-300 hover:border-white/20 hover:bg-white/10 hover:text-white'
+                }`}
+                title={locale === 'en' ? 'New Tab' : '新标签页'}
+              >
+                <Plus className="h-3.5 w-3.5" />
+              </button>
+            </>
+          )}
         </div>
 
         <div className="flex shrink-0 items-center gap-2 text-xs text-slate-400">
@@ -3011,6 +3015,10 @@ export function App() {
             savedHosts={hosts}
             transport={appTransport}
             onConnectHost={(h) => handleConnect(h, { silent: true })}
+            onCloseTab={(tabId) => {
+              const target = tabs.find((t) => t.tabId === tabId);
+              if (target) void handleCloseTab(target);
+            }}
             onOpenContainerTerminal={(tabId, cmd) => {
               const target = tabs.find((t) => t.tabId === tabId);
               if (target?.sessionId) {

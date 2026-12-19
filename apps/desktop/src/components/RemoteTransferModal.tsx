@@ -206,9 +206,10 @@ export function RemoteTransferModal({
               ref={folderInputRef}
               type="file"
               multiple
-              // @ts-expect-error webkitdirectory is supported in Chromium/WebView2
-              webkitdirectory=""
-              directory=""
+              {...({
+                webkitdirectory: '',
+                directory: '',
+              } as Record<string, string>)}
               className="hidden"
               onChange={(e) => {
                 appendBrowserFiles(e.target.files);

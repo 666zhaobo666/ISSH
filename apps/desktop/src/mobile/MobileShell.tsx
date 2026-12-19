@@ -633,8 +633,8 @@ export function MobileShell({
 
         {/* RIGHT / MAIN CONTENT COLUMN */}
         <div className="flex min-w-0 flex-1 flex-col overflow-hidden">
-          {/* Top Session Tab Strip: ONLY shown when at least 1 host session is open (full width for tabs) */}
-          {!mobileFullscreen && tabs.length > 0 && (
+          {/* Top Session Tab Strip: ONLY shown when at least 1 host session is open and not in Docker view */}
+          {!mobileFullscreen && activeTab !== 'docker' && tabs.length > 0 && (
           <header className="flex h-11 shrink-0 items-center gap-1.5 border-b border-white/10 bg-[#101622] px-2.5">
             <div className="flex min-w-0 flex-1 items-center gap-1.5 overflow-x-auto">
               {tabs.map((tab) => {
@@ -1066,6 +1066,7 @@ export function MobileShell({
                 savedHosts={hosts}
                 transport={transport}
                 onConnectHost={(h) => onConnectHost(h, { silent: true })}
+                onCloseTab={onCloseSessionTab}
                 onOpenContainerTerminal={(tabId, cmd) => {
                   const target = tabs.find((t) => t.tabId === tabId);
                   if (target?.sessionId) {

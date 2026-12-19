@@ -844,7 +844,7 @@ pub async fn ssh_connect(
     }
 
     let ssh_channel_opt = if !mosh_active {
-        let mut channel = handle
+        let channel = handle
             .channel_open_session()
             .await
             .map_err(|e| format!("Failed to open session channel: {e}"))?;

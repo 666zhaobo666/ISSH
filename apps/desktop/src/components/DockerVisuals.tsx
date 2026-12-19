@@ -48,6 +48,9 @@ export function DockerAppIcon({
   statusDot?: 'running' | 'stopped' | 'error' | 'inUse' | 'unused';
 }) {
   const [imgFailed, setImgFailed] = useState(false);
+  useEffect(() => {
+    setImgFailed(false);
+  }, [logoUrl]);
   const key = `${image ?? ''} ${name}`;
   const brand = useMemo(() => DOCKER_BRANDS.find((b) => b.match.test(key)), [key]);
 
