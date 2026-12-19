@@ -263,14 +263,16 @@ export function DockerCommandModal({
         </div>
 
         {/* Concise Status Footer */}
-        <div className="flex shrink-0 items-center justify-between border-t border-white/10 bg-[#101622] px-4 py-2.5">
+        <div className="flex shrink-0 items-center justify-between gap-2.5 border-t border-white/10 bg-[#101622] px-4 py-2.5">
           <div className="min-w-0 text-[11.5px]">
             {status === 'error' ? (
               <span className="flex items-center gap-1.5 font-medium text-rose-300">
                 <AlertTriangle className="h-3.5 w-3.5 shrink-0" />
-                {isEn
-                  ? 'Execution encountered an error. Please inspect the terminal output above for details.'
-                  : '执行发生错误，请查看上方终端输出了解详细原因。'}
+                <span>
+                  {isEn
+                    ? 'Execution encountered an error. Please inspect the terminal output above for details.'
+                    : '执行发生错误，请查看上方终端输出了解详细原因。'}
+                </span>
               </span>
             ) : status === 'success' ? (
               <span className="text-emerald-300">
@@ -285,7 +287,7 @@ export function DockerCommandModal({
           <button
             type="button"
             onClick={onClose}
-            className="jelly-press shrink-0 rounded-lg border border-white/15 bg-white/8 px-4 py-1.5 text-xs font-medium text-slate-100 hover:bg-white/15"
+            className="jelly-press shrink-0 whitespace-nowrap rounded-lg border border-white/15 bg-white/8 px-4 py-1.5 text-xs font-medium text-slate-100 hover:bg-white/15"
           >
             {status === 'running' ? (isEn ? 'Run in Background' : '后台运行并关闭') : isEn ? 'Close' : '关闭'}
           </button>

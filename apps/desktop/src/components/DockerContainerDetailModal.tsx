@@ -29,6 +29,7 @@ interface DockerContainerDetailModalProps {
   sessionId: string;
   cmdPrefix: string;
   transport: AppSshTransport;
+  powerBusy?: boolean;
   onClose: () => void;
   onTogglePower: (c: DockerContainerInfo) => void;
   onRunCommand: (title: string, command: string) => void;
@@ -43,6 +44,7 @@ export function DockerContainerDetailModal({
   sessionId,
   cmdPrefix,
   transport,
+  powerBusy = false,
   onClose,
   onTogglePower,
   onRunCommand,
@@ -112,7 +114,7 @@ export function DockerContainerDetailModal({
         className="jelly-modal-enter flex max-h-[88dvh] w-full flex-col overflow-hidden rounded-t-2xl border-t border-white/15 bg-[#111827] pb-[env(safe-area-inset-bottom)] text-xs text-slate-200 shadow-2xl sm:max-h-[85vh] sm:max-w-2xl sm:rounded-2xl sm:border sm:pb-0"
       >
         {/* Header */}
-        <div className="flex shrink-0 items-center justify-between border-b border-white/10 px-5 py-3.5">
+        <div className="flex shrink-0 items-center justify-between border-b border-white/10 px-4 py-3 sm:px-5 sm:py-3.5">
           <span className="text-sm font-semibold text-white">
             {isEn ? 'Container Details' : '详情'}
           </span>
@@ -126,34 +128,41 @@ export function DockerContainerDetailModal({
         </div>
 
         {/* Container Banner Card */}
-        <div className="shrink-0 px-5 pt-4">
-          <div className="flex items-center justify-between rounded-xl border border-white/10 bg-white/[0.03] px-4 py-3">
-            <div className="min-w-0">
+        <div className="shrink-0 px-4 pt-3.5 sm:px-5 sm:pt-4">
+          <div className="flex items-center justify-between gap-3 rounded-xl border border-white/10 bg-white/[0.03] px-3.5 py-3 sm:px-4">
+            <div className="min-w-0 flex-1">
               <div className="flex items-center gap-2">
                 <span
                   className={`h-2.5 w-2.5 shrink-0 rounded-full ${
                     isRunning ? 'bg-emerald-400' : 'bg-slate-500'
                   }`}
                 />
-                <span className="truncate text-sm font-semibold text-white">
+                <span className="break-all text-sm font-semibold text-white sm:truncate">
                   {container.name}
                 </span>
               </div>
-              <div className="mt-0.5 truncate text-[11px] text-slate-400">
+              <div className="mt-0.5 break-all text-[11px] text-slate-400 sm:truncate">
                 {container.status || container.state} · {container.image}
               </div>
             </div>
             <button
               type="button"
+              disabled={powerBusy}
               onClick={() => onTogglePower(container)}
-              className={`jelly-press flex h-9 w-9 shrink-0 items-center justify-center rounded-xl border transition ${
+              className={`jelly-press flex h-9 w-9 shrink-0 items-center justify-center rounded-xl border transition disabled:opacity-50 ${
                 isRunning
                   ? 'border-rose-500/35 bg-rose-500/15 text-rose-300 hover:bg-rose-500/25'
                   : 'border-emerald-500/35 bg-emerald-500/15 text-emerald-300 hover:bg-emerald-500/25'
               }`}
               title={isRunning ? (isEn ? 'Stop' : '停止') : isEn ? 'Start' : '启动'}
             >
-              {isRunning ? <Square className="h-3.5 w-3.5" /> : <Play className="h-3.5 w-3.5" />}
+              {powerBusy ? (
+                <Loader2 className="h-3.5 w-3.5 animate-spin" />
+              ) : isRunning ? (
+                <Square className="h-3.5 w-3.5" />
+              ) : (
+                <Play className="h-3.5 w-3.5" />
+              )}
             </button>
           </div>
 
@@ -303,53 +312,71 @@ export function DockerContainerDetailModal({
                   <span className="text-[11px] text-slate-400">{draft.ports.length}</span>
                 </button>
                 {openSections.ports && (
-                  <div className="space-y-2 border-t border-white/8 p-3.5">
+                  <div className="space-y-2.5 border-t border-white/8 p-3 sm:p-3.5">
                     {draft.ports.map((p, idx) => (
-                      <div key={idx} className="grid grid-cols-12 items-center gap-1.5">
-                        <input
-                          value={p.hostPort}
-                          onChange={(e) => {
-                            const next = [...draft.ports];
-                            next[idx] = { ...p, hostPort: e.target.value };
-                            setDraft({ ...draft, ports: next });
-                          }}
-                          placeholder={isEn ? 'Host port' : '本地端口'}
-                          className="col-span-4 rounded-lg border border-white/10 bg-black/25 px-2 py-1.5 font-mono text-xs outline-none"
-                        />
-                        <input
-                          value={p.containerPort}
-                          onChange={(e) => {
-                            const next = [...draft.ports];
-                            next[idx] = { ...p, containerPort: e.target.value };
-                            setDraft({ ...draft, ports: next });
-                          }}
-                          placeholder={isEn ? 'Container port' : '容器端口'}
-                          className="col-span-4 rounded-lg border border-white/10 bg-black/25 px-2 py-1.5 font-mono text-xs outline-none"
-                        />
-                        <select
-                          value={p.protocol}
-                          onChange={(e) => {
-                            const next = [...draft.ports];
-                            next[idx] = { ...p, protocol: e.target.value as 'tcp' | 'udp' };
-                            setDraft({ ...draft, ports: next });
-                          }}
-                          className="col-span-3 rounded-lg border border-white/10 bg-[#0d121c] px-2 py-1.5 font-mono text-xs outline-none"
-                        >
-                          <option value="tcp">TCP</option>
-                          <option value="udp">UDP</option>
-                        </select>
-                        <button
-                          type="button"
-                          onClick={() =>
-                            setDraft({
-                              ...draft,
-                              ports: draft.ports.filter((_, i) => i !== idx),
-                            })
-                          }
-                          className="col-span-1 flex justify-center text-slate-400 hover:text-rose-400"
-                        >
-                          <Trash2 className="h-3.5 w-3.5" />
-                        </button>
+                      <div
+                        key={idx}
+                        className="space-y-2 rounded-xl border border-white/10 bg-[#0b1019] p-2.5 sm:grid sm:grid-cols-12 sm:items-center sm:gap-1.5 sm:space-y-0 sm:rounded-none sm:border-0 sm:bg-transparent sm:p-0"
+                      >
+                        <div className="grid grid-cols-2 gap-2 sm:contents">
+                          <div className="sm:col-span-4">
+                            <label className="mb-1 block text-[10px] text-slate-500 sm:hidden">
+                              {isEn ? 'Host Port' : '宿主机端口'}
+                            </label>
+                            <input
+                              value={p.hostPort}
+                              onChange={(e) => {
+                                const next = [...draft.ports];
+                                next[idx] = { ...p, hostPort: e.target.value };
+                                setDraft({ ...draft, ports: next });
+                              }}
+                              placeholder={isEn ? 'Host port' : '本地端口'}
+                              className="w-full rounded-lg border border-white/10 bg-black/25 px-2.5 py-1.5 font-mono text-xs outline-none focus:border-sky-500 sm:px-2"
+                            />
+                          </div>
+                          <div className="sm:col-span-4">
+                            <label className="mb-1 block text-[10px] text-slate-500 sm:hidden">
+                              {isEn ? 'Container Port' : '容器端口'}
+                            </label>
+                            <input
+                              value={p.containerPort}
+                              onChange={(e) => {
+                                const next = [...draft.ports];
+                                next[idx] = { ...p, containerPort: e.target.value };
+                                setDraft({ ...draft, ports: next });
+                              }}
+                              placeholder={isEn ? 'Container port' : '容器端口'}
+                              className="w-full rounded-lg border border-white/10 bg-black/25 px-2.5 py-1.5 font-mono text-xs outline-none focus:border-sky-500 sm:px-2"
+                            />
+                          </div>
+                        </div>
+                        <div className="flex items-center justify-between gap-2 sm:contents">
+                          <select
+                            value={p.protocol}
+                            onChange={(e) => {
+                              const next = [...draft.ports];
+                              next[idx] = { ...p, protocol: e.target.value as 'tcp' | 'udp' };
+                              setDraft({ ...draft, ports: next });
+                            }}
+                            className="rounded-lg border border-white/10 bg-[#0d121c] px-2.5 py-1.5 font-mono text-xs outline-none sm:col-span-3 sm:px-2"
+                          >
+                            <option value="tcp">TCP</option>
+                            <option value="udp">UDP</option>
+                          </select>
+                          <button
+                            type="button"
+                            onClick={() =>
+                              setDraft({
+                                ...draft,
+                                ports: draft.ports.filter((_, i) => i !== idx),
+                              })
+                            }
+                            className="inline-flex items-center gap-1 rounded-lg px-2 py-1 text-[11px] text-slate-400 hover:bg-rose-500/10 hover:text-rose-400 sm:col-span-1 sm:justify-center sm:p-0"
+                          >
+                            <Trash2 className="h-3.5 w-3.5" />
+                            <span className="sm:hidden">{isEn ? 'Remove' : '删除'}</span>
+                          </button>
+                        </div>
                       </div>
                     ))}
                     <button
@@ -390,53 +417,74 @@ export function DockerContainerDetailModal({
                   <span className="text-[11px] text-slate-400">{draft.mounts.length}</span>
                 </button>
                 {openSections.mounts && (
-                  <div className="space-y-2 border-t border-white/8 p-3.5">
+                  <div className="space-y-2.5 border-t border-white/8 p-3 sm:p-3.5">
                     {draft.mounts.map((m, idx) => (
-                      <div key={idx} className="grid grid-cols-12 items-center gap-1.5">
-                        <input
-                          value={m.source}
-                          onChange={(e) => {
-                            const next = [...draft.mounts];
-                            next[idx] = { ...m, source: e.target.value };
-                            setDraft({ ...draft, mounts: next });
-                          }}
-                          placeholder={isEn ? 'Host path' : '宿主机路径'}
-                          className="col-span-5 rounded-lg border border-white/10 bg-black/25 px-2 py-1.5 font-mono text-xs outline-none"
-                        />
-                        <input
-                          value={m.destination}
-                          onChange={(e) => {
-                            const next = [...draft.mounts];
-                            next[idx] = { ...m, destination: e.target.value };
-                            setDraft({ ...draft, mounts: next });
-                          }}
-                          placeholder={isEn ? 'Container path' : '容器内路径'}
-                          className="col-span-5 rounded-lg border border-white/10 bg-black/25 px-2 py-1.5 font-mono text-xs outline-none"
-                        />
-                        <label className="col-span-1 flex items-center justify-center gap-1 text-[10px] text-slate-400" title="Read-only">
+                      <div
+                        key={idx}
+                        className="space-y-2 rounded-xl border border-white/10 bg-[#0b1019] p-3 sm:grid sm:grid-cols-12 sm:items-center sm:gap-1.5 sm:space-y-0 sm:rounded-none sm:border-0 sm:bg-transparent sm:p-0"
+                      >
+                        <div className="sm:col-span-5">
+                          <label className="mb-1 block text-[10px] text-slate-500 sm:hidden">
+                            {isEn ? 'Host Path' : '宿主机路径'}
+                          </label>
                           <input
-                            type="checkbox"
-                            checked={m.readOnly}
+                            value={m.source}
                             onChange={(e) => {
                               const next = [...draft.mounts];
-                              next[idx] = { ...m, readOnly: e.target.checked };
+                              next[idx] = { ...m, source: e.target.value };
                               setDraft({ ...draft, mounts: next });
                             }}
+                            placeholder={isEn ? 'Host path' : '宿主机路径'}
+                            className="w-full rounded-lg border border-white/10 bg-black/25 px-2.5 py-1.5 font-mono text-xs text-slate-100 outline-none focus:border-sky-500 sm:px-2"
                           />
-                          RO
-                        </label>
-                        <button
-                          type="button"
-                          onClick={() =>
-                            setDraft({
-                              ...draft,
-                              mounts: draft.mounts.filter((_, i) => i !== idx),
-                            })
-                          }
-                          className="col-span-1 flex justify-center text-slate-400 hover:text-rose-400"
-                        >
-                          <Trash2 className="h-3.5 w-3.5" />
-                        </button>
+                        </div>
+                        <div className="sm:col-span-5">
+                          <label className="mb-1 block text-[10px] text-slate-500 sm:hidden">
+                            {isEn ? 'Container Path' : '容器内路径'}
+                          </label>
+                          <input
+                            value={m.destination}
+                            onChange={(e) => {
+                              const next = [...draft.mounts];
+                              next[idx] = { ...m, destination: e.target.value };
+                              setDraft({ ...draft, mounts: next });
+                            }}
+                            placeholder={isEn ? 'Container path' : '容器内路径'}
+                            className="w-full rounded-lg border border-white/10 bg-black/25 px-2.5 py-1.5 font-mono text-xs text-slate-100 outline-none focus:border-sky-500 sm:px-2"
+                          />
+                        </div>
+                        <div className="flex items-center justify-between pt-0.5 sm:contents">
+                          <label
+                            className="flex cursor-pointer items-center gap-1.5 text-[11px] text-slate-400 sm:col-span-1 sm:justify-center sm:gap-1 sm:text-[10px]"
+                            title="Read-only"
+                          >
+                            <input
+                              type="checkbox"
+                              checked={m.readOnly}
+                              onChange={(e) => {
+                                const next = [...draft.mounts];
+                                next[idx] = { ...m, readOnly: e.target.checked };
+                                setDraft({ ...draft, mounts: next });
+                              }}
+                              className="accent-sky-500"
+                            />
+                            <span className="sm:hidden">{isEn ? 'Read-only (RO)' : '只读挂载 (RO)'}</span>
+                            <span className="hidden sm:inline">RO</span>
+                          </label>
+                          <button
+                            type="button"
+                            onClick={() =>
+                              setDraft({
+                                ...draft,
+                                mounts: draft.mounts.filter((_, i) => i !== idx),
+                              })
+                            }
+                            className="inline-flex items-center gap-1 rounded-lg px-2 py-1 text-[11px] text-slate-400 hover:bg-rose-500/10 hover:text-rose-400 sm:col-span-1 sm:justify-center sm:p-0"
+                          >
+                            <Trash2 className="h-3.5 w-3.5" />
+                            <span className="sm:hidden">{isEn ? 'Remove' : '删除'}</span>
+                          </button>
+                        </div>
                       </div>
                     ))}
                     <button
@@ -476,41 +524,57 @@ export function DockerContainerDetailModal({
                   <span className="text-[11px] text-slate-400">{draft.env.length}</span>
                 </button>
                 {openSections.env && (
-                  <div className="space-y-2 border-t border-white/8 p-3.5">
+                  <div className="space-y-2.5 border-t border-white/8 p-3 sm:p-3.5">
                     {draft.env.map((ev, idx) => (
-                      <div key={idx} className="grid grid-cols-12 items-center gap-1.5">
-                        <input
-                          value={ev.key}
-                          onChange={(e) => {
-                            const next = [...draft.env];
-                            next[idx] = { ...ev, key: e.target.value };
-                            setDraft({ ...draft, env: next });
-                          }}
-                          placeholder="KEY"
-                          className="col-span-5 rounded-lg border border-white/10 bg-black/25 px-2 py-1.5 font-mono text-xs outline-none"
-                        />
-                        <input
-                          value={ev.value}
-                          onChange={(e) => {
-                            const next = [...draft.env];
-                            next[idx] = { ...ev, value: e.target.value };
-                            setDraft({ ...draft, env: next });
-                          }}
-                          placeholder="VALUE"
-                          className="col-span-6 rounded-lg border border-white/10 bg-black/25 px-2 py-1.5 font-mono text-xs outline-none"
-                        />
-                        <button
-                          type="button"
-                          onClick={() =>
-                            setDraft({
-                              ...draft,
-                              env: draft.env.filter((_, i) => i !== idx),
-                            })
-                          }
-                          className="col-span-1 flex justify-center text-slate-400 hover:text-rose-400"
-                        >
-                          <Trash2 className="h-3.5 w-3.5" />
-                        </button>
+                      <div
+                        key={idx}
+                        className="space-y-2 rounded-xl border border-white/10 bg-[#0b1019] p-3 sm:grid sm:grid-cols-12 sm:items-center sm:gap-1.5 sm:space-y-0 sm:rounded-none sm:border-0 sm:bg-transparent sm:p-0"
+                      >
+                        <div className="sm:col-span-5">
+                          <label className="mb-1 block text-[10px] text-slate-500 sm:hidden">
+                            KEY
+                          </label>
+                          <input
+                            value={ev.key}
+                            onChange={(e) => {
+                              const next = [...draft.env];
+                              next[idx] = { ...ev, key: e.target.value };
+                              setDraft({ ...draft, env: next });
+                            }}
+                            placeholder="KEY"
+                            className="w-full rounded-lg border border-white/10 bg-black/25 px-2.5 py-1.5 font-mono text-xs text-slate-100 outline-none focus:border-sky-500 sm:px-2"
+                          />
+                        </div>
+                        <div className="sm:col-span-6">
+                          <label className="mb-1 block text-[10px] text-slate-500 sm:hidden">
+                            VALUE
+                          </label>
+                          <input
+                            value={ev.value}
+                            onChange={(e) => {
+                              const next = [...draft.env];
+                              next[idx] = { ...ev, value: e.target.value };
+                              setDraft({ ...draft, env: next });
+                            }}
+                            placeholder="VALUE"
+                            className="w-full rounded-lg border border-white/10 bg-black/25 px-2.5 py-1.5 font-mono text-xs text-slate-100 outline-none focus:border-sky-500 sm:px-2"
+                          />
+                        </div>
+                        <div className="flex justify-end sm:contents">
+                          <button
+                            type="button"
+                            onClick={() =>
+                              setDraft({
+                                ...draft,
+                                env: draft.env.filter((_, i) => i !== idx),
+                              })
+                            }
+                            className="inline-flex items-center gap-1 rounded-lg px-2 py-1 text-[11px] text-slate-400 hover:bg-rose-500/10 hover:text-rose-400 sm:col-span-1 sm:justify-center sm:p-0"
+                          >
+                            <Trash2 className="h-3.5 w-3.5" />
+                            <span className="sm:hidden">{isEn ? 'Remove' : '删除'}</span>
+                          </button>
+                        </div>
                       </div>
                     ))}
                     <button

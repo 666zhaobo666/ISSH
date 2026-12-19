@@ -248,16 +248,20 @@ html.light body {
 
 html.light .bg-\[\#0b0f17\],
 html.light .bg-\[\#090d14\],
-html.light .bg-\[\#0a0e17\] {
+html.light .bg-\[\#0a0e17\],
+html.light .bg-\[\#0b1019\] {
   background-color: #f1f5f9 !important;
 }
 
+html.light .bg-\[\#080c13\],
 html.light .bg-\[\#0e1420\],
 html.light .bg-\[\#0e1420\]\/95,
 html.light .bg-\[\#0c111b\],
 html.light .bg-\[\#0d121c\],
 html.light .bg-\[\#0d121c\]\/60,
-html.light .bg-\[\#121826\] {
+html.light .bg-\[\#121826\],
+html.light .bg-black\/20,
+html.light .bg-black\/25 {
   background-color: #ffffff !important;
 }
 
@@ -273,22 +277,27 @@ html.light .bg-\[\#141c2b\] {
 }
 
 html.light .bg-white\/5,
+html.light .bg-white\/8,
 html.light .bg-white\/\[0\.02\],
 html.light .bg-white\/\[0\.03\],
 html.light .bg-white\/\[0\.04\] {
-  background-color: rgba(15, 23, 42, 0.04) !important;
+  background-color: rgba(15, 23, 42, 0.05) !important;
 }
 
-html.light .bg-white\/10 {
-  background-color: rgba(15, 23, 42, 0.08) !important;
+html.light .bg-white\/10,
+html.light .bg-white\/15 {
+  background-color: rgba(15, 23, 42, 0.12) !important;
 }
 
 html.light .hover\:bg-white\/5:hover,
+html.light .hover\:bg-white\/8:hover,
 html.light .hover\:bg-white\/10:hover,
+html.light .hover\:bg-white\/15:hover,
+html.light .hover\:bg-white\/\[0\.03\]:hover,
 html.light .hover\:bg-white\/\[0\.04\]:hover,
 html.light .hover\:bg-white\/\[0\.05\]:hover,
 html.light .hover\:bg-white\/\[0\.06\]:hover {
-  background-color: rgba(15, 23, 42, 0.08) !important;
+  background-color: rgba(15, 23, 42, 0.09) !important;
 }
 
 html.light .hover\:bg-\[\#111827\]:hover {
@@ -296,8 +305,10 @@ html.light .hover\:bg-\[\#111827\]:hover {
 }
 
 html.light .border-white\/5,
+html.light .border-white\/8,
 html.light .border-white\/10,
-html.light .border-white\/15 {
+html.light .border-white\/15,
+html.light .border-white\/20 {
   border-color: #cbd5e1 !important;
 }
 

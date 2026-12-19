@@ -260,8 +260,9 @@ export function DockerManagerPane({
     command: string;
   } | null>(null);
 
-  // Service toggle busy indicator
+  // Service & container power toggle busy indicators
   const [serviceBusy, setServiceBusy] = useState(false);
+  const [togglingContainerIds, setTogglingContainerIds] = useState<Set<string>>(() => new Set());
 
   // Auto-select a connected/connecting SSH tab, prioritizing newly connected host
   useEffect(() => {
@@ -498,24 +499,42 @@ export function DockerManagerPane({
   };
 
   const handleToggleContainer = async (c: DockerContainerInfo) => {
-    if (!currentTab || !currentSessionId) return;
-    const action = c.state === 'running' ? 'stop' : 'start';
-    await transport.exec(
-      currentSessionId,
-      `export PATH="/usr/local/bin:/usr/sbin:/sbin:$PATH"; ${cmdPrefix} ${action} ${shQuote(c.id)}`,
-      { timeoutMs: 25_000 }
-    );
-    await refreshHostDocker(currentTab, false);
+    if (!currentTab || !currentSessionId || togglingContainerIds.has(c.id)) return;
+    setTogglingContainerIds((prev) => new Set(prev).add(c.id));
+    try {
+      const action = c.state === 'running' ? 'stop' : 'start';
+      await transport.exec(
+        currentSessionId,
+        `export PATH="/usr/local/bin:/usr/sbin:/sbin:$PATH"; ${cmdPrefix} ${action} ${shQuote(c.id)}`,
+        { timeoutMs: 25_000 }
+      );
+      await refreshHostDocker(currentTab, false);
+    } finally {
+      setTogglingContainerIds((prev) => {
+        const next = new Set(prev);
+        next.delete(c.id);
+        return next;
+      });
+    }
   };
 
   const handleRestartContainer = async (c: DockerContainerInfo) => {
-    if (!currentTab || !currentSessionId) return;
-    await transport.exec(
-      currentSessionId,
-      `export PATH="/usr/local/bin:/usr/sbin:/sbin:$PATH"; ${cmdPrefix} restart ${shQuote(c.id)}`,
-      { timeoutMs: 25_000 }
-    );
-    await refreshHostDocker(currentTab, false);
+    if (!currentTab || !currentSessionId || togglingContainerIds.has(c.id)) return;
+    setTogglingContainerIds((prev) => new Set(prev).add(c.id));
+    try {
+      await transport.exec(
+        currentSessionId,
+        `export PATH="/usr/local/bin:/usr/sbin:/sbin:$PATH"; ${cmdPrefix} restart ${shQuote(c.id)}`,
+        { timeoutMs: 25_000 }
+      );
+      await refreshHostDocker(currentTab, false);
+    } finally {
+      setTogglingContainerIds((prev) => {
+        const next = new Set(prev);
+        next.delete(c.id);
+        return next;
+      });
+    }
   };
 
   const handleDeleteContainer = async (c: DockerContainerInfo) => {
@@ -1194,29 +1213,27 @@ export function DockerManagerPane({
                                 ? 'Running Healthy'
                                 : '运行正常'}
                         </div>
-                        <div className="mt-0.5 text-[11px] text-slate-300">
-                          {!currentCache.env.running
-                            ? isEn
-                              ? 'Enable the Docker service switch on the right to start'
-                              : '请在右侧开启 Docker 服务开关'
-                            : hasAnyError
+                        {currentCache.env.running && (
+                          <div className="mt-0.5 text-[11px] text-slate-300">
+                            {hasAnyError
                               ? isEn
                                 ? 'Some containers or Compose projects need attention'
                                 : '部分服务运行状态异常'
                               : isEn
                                 ? `Docker Engine ${currentCache.env.serverVersion}`
                                 : `Docker Engine ${currentCache.env.serverVersion} 稳定运行中`}
-                        </div>
+                          </div>
+                        )}
                       </div>
                       {hasAnyError || !currentCache.env.running ? (
-                        <AlertTriangle className="h-7 w-7 text-amber-400/80" />
+                        <AlertTriangle className="h-7 w-7 shrink-0 text-amber-400/80" />
                       ) : (
-                        <CheckCircle2 className="h-7 w-7 text-emerald-400/80" />
+                        <CheckCircle2 className="h-7 w-7 shrink-0 text-emerald-400/80" />
                       )}
                     </div>
                     <div className="mt-4 space-y-1.5 text-xs text-slate-200">
                       <div className="flex items-center gap-2">
-                        <Layers className="h-3.5 w-3.5 text-slate-400" />
+                        <Layers className="h-3.5 w-3.5 shrink-0 text-slate-400" />
                         <span>
                           {isEn
                             ? `${currentCache.projects.length} projects; ${runningProjects} running; ${abnormalProjects} stopped/error`
@@ -1224,7 +1241,7 @@ export function DockerManagerPane({
                         </span>
                       </div>
                       <div className="flex items-center gap-2">
-                        <Container className="h-3.5 w-3.5 text-slate-400" />
+                        <Container className="h-3.5 w-3.5 shrink-0 text-slate-400" />
                         <span>
                           {isEn
                             ? `${currentCache.images.length} images; ${usedImagesCount} in use; ${unusedImagesCount} unused`
@@ -1232,7 +1249,7 @@ export function DockerManagerPane({
                         </span>
                       </div>
                       <div className="flex items-center gap-2">
-                        <Box className="h-3.5 w-3.5 text-slate-400" />
+                        <Box className="h-3.5 w-3.5 shrink-0 text-slate-400" />
                         <span>
                           {isEn
                             ? `${currentCache.containers.length} containers; ${errorContainers} error; ${runningContainers} running; ${exitedContainers} exited`
@@ -1244,7 +1261,7 @@ export function DockerManagerPane({
 
                   {/* Docker Service Control Card */}
                   <div className="space-y-3 rounded-2xl border border-white/10 bg-[#0e1420] p-4">
-                    <div className="flex items-center justify-between">
+                    <div className="flex items-center justify-between gap-3">
                       <div>
                         <div className="text-sm font-semibold text-white">
                           {isEn ? 'Docker Service' : 'Docker 服务'}
@@ -1257,7 +1274,7 @@ export function DockerManagerPane({
                         type="button"
                         disabled={serviceBusy}
                         onClick={() => void handleToggleDockerService()}
-                        className={`relative h-6 w-11 rounded-full transition ${
+                        className={`relative h-6 w-11 shrink-0 rounded-full transition ${
                           currentCache.env.running ? 'bg-sky-500' : 'bg-white/15'
                         }`}
                       >
@@ -1269,11 +1286,11 @@ export function DockerManagerPane({
                       </button>
                     </div>
 
-                    <div className="flex items-center justify-between rounded-xl border border-white/8 bg-white/[0.03] px-3 py-2">
-                      <span className="text-slate-400">{isEn ? 'Data Root' : '存储位置'}</span>
-                      <span className="flex items-center gap-1.5 font-mono text-[11px] text-slate-200">
-                        <HardDrive className="h-3.5 w-3.5 text-sky-400" />
-                        {currentCache.env.dockerRootDir || '/var/lib/docker'}
+                    <div className="flex items-center justify-between gap-3 rounded-xl border border-white/8 bg-white/[0.03] px-3 py-2">
+                      <span className="shrink-0 text-slate-400">{isEn ? 'Data Root' : '存储位置'}</span>
+                      <span className="flex min-w-0 items-center gap-1.5 break-all text-right font-mono text-[11px] text-slate-200">
+                        <HardDrive className="h-3.5 w-3.5 shrink-0 text-sky-400" />
+                        <span>{currentCache.env.dockerRootDir || '/var/lib/docker'}</span>
                       </span>
                     </div>
 
@@ -1399,8 +1416,8 @@ export function DockerManagerPane({
                 </div>
 
                 <div className="space-y-2">
-                  {currentCache.containers
-                    .filter((c) => {
+                  {(() => {
+                    const filteredContainers = currentCache.containers.filter((c) => {
                       const q = containerQuery.trim().toLowerCase();
                       if (!q) return true;
                       return (
@@ -1408,11 +1425,25 @@ export function DockerManagerPane({
                         c.image.toLowerCase().includes(q) ||
                         (c.project ?? '').toLowerCase().includes(q)
                       );
-                    })
-                    .map((c) => {
+                    });
+                    if (filteredContainers.length === 0) {
+                      return (
+                        <div className="rounded-2xl border border-dashed border-white/10 bg-[#0e1420]/60 py-10 text-center text-xs text-slate-500">
+                          {containerQuery.trim()
+                            ? isEn
+                              ? 'No matching containers'
+                              : '无匹配的容器'
+                            : isEn
+                              ? 'No containers on this host'
+                              : '当前主机暂无容器'}
+                        </div>
+                      );
+                    }
+                    return filteredContainers.map((c) => {
                       const running = c.state === 'running';
                       const isErrExit = isContainerErrorExit(c);
                       const menuOpen = containerMenu?.container.id === c.id;
+                      const toggling = togglingContainerIds.has(c.id);
                       if (isPhone) {
                         return (
                           <div
@@ -1521,14 +1552,17 @@ export function DockerManagerPane({
                             <div className="flex items-center justify-end gap-2 border-t border-white/8 pt-2.5">
                               <button
                                 type="button"
+                                disabled={toggling}
                                 onClick={() => void handleToggleContainer(c)}
-                                className={`inline-flex items-center gap-1.5 rounded-lg border px-3 py-1.5 text-xs font-medium transition ${
+                                className={`inline-flex items-center gap-1.5 rounded-lg border px-3 py-1.5 text-xs font-medium transition disabled:opacity-50 ${
                                   running
                                     ? 'border-emerald-500/30 bg-emerald-500/10 text-emerald-300'
                                     : 'border-white/10 bg-white/5 text-slate-200'
                                 }`}
                               >
-                                {running ? (
+                                {toggling ? (
+                                  <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                                ) : running ? (
                                   <Power className="h-3.5 w-3.5" />
                                 ) : (
                                   <Play className="h-3.5 w-3.5" />
@@ -1649,13 +1683,20 @@ export function DockerManagerPane({
                           <div className="flex shrink-0 items-center gap-1">
                             <button
                               type="button"
+                              disabled={toggling}
                               onClick={() => void handleToggleContainer(c)}
-                              className={`rounded-lg p-2 transition hover:bg-white/10 ${
+                              className={`rounded-lg p-2 transition hover:bg-white/10 disabled:opacity-50 ${
                                 running ? 'text-emerald-400' : 'text-slate-400 hover:text-white'
                               }`}
                               title={running ? (isEn ? 'Stop' : '停止') : isEn ? 'Start' : '启动'}
                             >
-                              {running ? <Power className="h-4 w-4" /> : <Play className="h-4 w-4" />}
+                              {toggling ? (
+                                <Loader2 className="h-4 w-4 animate-spin text-sky-400" />
+                              ) : running ? (
+                                <Power className="h-4 w-4" />
+                              ) : (
+                                <Play className="h-4 w-4" />
+                              )}
                             </button>
                             <button
                               type="button"
@@ -1685,7 +1726,8 @@ export function DockerManagerPane({
                           </div>
                         </div>
                       );
-                    })}
+                    });
+                  })()}
                 </div>
               </div>
             )}
@@ -1728,12 +1770,25 @@ export function DockerManagerPane({
                 </div>
 
                 <div className="space-y-2">
-                  {currentCache.projects
-                    .filter((p) => {
+                  {(() => {
+                    const filteredProjects = currentCache.projects.filter((p) => {
                       const q = composeQuery.trim().toLowerCase();
                       return !q || p.name.toLowerCase().includes(q);
-                    })
-                    .map((p) => {
+                    });
+                    if (filteredProjects.length === 0) {
+                      return (
+                        <div className="rounded-2xl border border-dashed border-white/10 bg-[#0e1420]/60 py-10 text-center text-xs text-slate-500">
+                          {composeQuery.trim()
+                            ? isEn
+                              ? 'No matching Compose projects'
+                              : '无匹配的 Compose 项目'
+                            : isEn
+                              ? 'No Compose projects found'
+                              : '当前主机暂无 Compose 项目'}
+                        </div>
+                      );
+                    }
+                    return filteredProjects.map((p) => {
                       const cfgFiles = parseComposeFiles(p.configFiles);
                       const cfgFile = cfgFiles[0];
                       const fArgs = cfgFiles.map((f) => `-f ${shQuote(f)}`).join(' ');
@@ -1900,7 +1955,8 @@ export function DockerManagerPane({
                           </div>
                         </div>
                       );
-                    })}
+                    });
+                  })()}
                 </div>
               </div>
             )}
@@ -1958,16 +2014,29 @@ export function DockerManagerPane({
                 </div>
 
                 <div className="space-y-2">
-                  {currentCache.images
-                    .filter((img) => {
+                  {(() => {
+                    const filteredImages = currentCache.images.filter((img) => {
                       const q = imageQuery.trim().toLowerCase();
                       return (
                         !q ||
                         img.repository.toLowerCase().includes(q) ||
                         img.tag.toLowerCase().includes(q)
                       );
-                    })
-                    .map((img) => {
+                    });
+                    if (filteredImages.length === 0) {
+                      return (
+                        <div className="rounded-2xl border border-dashed border-white/10 bg-[#0e1420]/60 py-10 text-center text-xs text-slate-500">
+                          {imageQuery.trim()
+                            ? isEn
+                              ? 'No matching local images'
+                              : '无匹配的本地镜像'
+                            : isEn
+                              ? 'No local images found'
+                              : '当前主机暂无本地镜像'}
+                        </div>
+                      );
+                    }
+                    return filteredImages.map((img) => {
                       const fullRef =
                         img.tag && img.tag !== '<none>'
                           ? `${img.repository}:${img.tag}`
@@ -2156,7 +2225,8 @@ export function DockerManagerPane({
                           </div>
                         </div>
                       );
-                    })}
+                    });
+                  })()}
                 </div>
               </div>
             )}
@@ -2673,10 +2743,13 @@ export function DockerManagerPane({
       {detailContainer && currentSessionId && (
         <DockerContainerDetailModal
           open={true}
-          container={detailContainer}
+          container={
+            currentCache.containers.find((x) => x.id === detailContainer.id) ?? detailContainer
+          }
           sessionId={currentSessionId}
           cmdPrefix={cmdPrefix}
           transport={transport}
+          powerBusy={togglingContainerIds.has(detailContainer.id)}
           onClose={() => setDetailContainer(null)}
           onTogglePower={(c) => void handleToggleContainer(c)}
           onRunCommand={openCommandModal}
@@ -2703,14 +2776,14 @@ export function DockerManagerPane({
         createPortal(
           <div
             onClick={() => setLogsModal(null)}
-            className="fixed inset-0 z-[140] flex items-center justify-center bg-black/65 p-3 backdrop-blur-sm sm:p-4"
+            className="fixed inset-0 z-[140] flex items-end justify-center bg-black/65 p-0 backdrop-blur-sm sm:items-center sm:p-4"
           >
             <div
               onClick={(e) => e.stopPropagation()}
-              className="jelly-modal-enter flex h-[78vh] w-full max-w-3xl flex-col overflow-hidden rounded-2xl border border-white/15 bg-[#0c111b] shadow-2xl"
+              className="jelly-modal-enter flex h-[84dvh] w-full flex-col overflow-hidden rounded-t-2xl border-t border-white/15 bg-[#0c111b] pb-[env(safe-area-inset-bottom)] shadow-2xl sm:h-[78vh] sm:max-w-3xl sm:rounded-2xl sm:border sm:pb-0"
             >
-              <div className="flex flex-wrap items-center justify-between gap-2 border-b border-white/10 bg-[#121826] px-4 py-2.5">
-                <div className="flex min-w-0 items-center gap-2">
+              <div className="flex items-center justify-between gap-2 border-b border-white/10 bg-[#121826] px-4 py-2.5">
+                <div className="flex min-w-0 flex-1 items-center gap-2">
                   <ScrollText className="h-4 w-4 shrink-0 text-sky-400" />
                   <span className="truncate text-sm font-semibold text-white">
                     {isEn ? `Logs: ${logsModal.name}` : `运行日志: ${logsModal.name}`}
@@ -2728,9 +2801,9 @@ export function DockerManagerPane({
                     }}
                     className="rounded-lg border border-white/10 bg-[#090d14] px-2 py-1 text-[11px] text-slate-200 outline-none"
                   >
-                    <option value={200}>{isEn ? 'Last 200' : '最近 200 行'}</option>
-                    <option value={500}>{isEn ? 'Last 500' : '最近 500 行'}</option>
-                    <option value={1000}>{isEn ? 'Last 1000' : '最近 1000 行'}</option>
+                    <option value={200}>{isEn ? 'Last 200' : '200 行'}</option>
+                    <option value={500}>{isEn ? 'Last 500' : '500 行'}</option>
+                    <option value={1000}>{isEn ? 'Last 1000' : '1000 行'}</option>
                   </select>
                   <button
                     type="button"
@@ -2859,105 +2932,226 @@ export function DockerManagerPane({
           document.body
         )}
 
-      {/* Container More Actions Dropdown Portal */}
+      {/* Container More Actions Dropdown / Mobile Bottom Action Sheet Portal */}
       {containerMenu &&
         currentTab &&
         typeof document !== 'undefined' &&
         createPortal(
-          <div
-            onClick={(e) => e.stopPropagation()}
-            style={{ left: containerMenu.left, top: containerMenu.top }}
-            className="jelly-modal-enter fixed z-[135] w-40 rounded-xl border border-white/15 bg-[#121826] py-1 text-xs shadow-2xl"
-          >
-            <button
-              type="button"
-              onClick={() => {
-                const target = containerMenu.container;
-                setContainerMenu(null);
-                void handleRestartContainer(target);
-              }}
-              className="flex w-full items-center gap-2 px-3 py-1.5 text-left text-slate-200 hover:bg-white/10"
+          isPhone ? (
+            <div
+              onClick={() => setContainerMenu(null)}
+              className="fixed inset-0 z-[135] flex items-end justify-center bg-black/60 backdrop-blur-sm"
             >
-              <RotateCw className="h-3.5 w-3.5 text-slate-400" />
-              {isEn ? 'Restart' : '重启'}
-            </button>
-            <button
-              type="button"
-              onClick={() => {
-                const target = containerMenu.container;
-                setContainerMenu(null);
-                setDetailContainer(target);
-              }}
-              className="flex w-full items-center gap-2 px-3 py-1.5 text-left text-slate-200 hover:bg-white/10"
+              <div
+                onClick={(e) => e.stopPropagation()}
+                className="jelly-modal-enter w-full rounded-t-2xl border-t border-white/15 bg-[#121826] p-3 pb-[max(0.85rem,env(safe-area-inset-bottom))] text-xs shadow-2xl"
+              >
+                <div className="mb-2 flex items-center justify-between border-b border-white/10 px-1 pb-2.5">
+                  <div className="min-w-0">
+                    <div className="truncate text-sm font-semibold text-white">
+                      {containerMenu.container.name}
+                    </div>
+                    <div className="truncate font-mono text-[11px] text-slate-400">
+                      {containerMenu.container.image}
+                    </div>
+                  </div>
+                  <button
+                    type="button"
+                    onClick={() => setContainerMenu(null)}
+                    className="rounded-lg p-1 text-slate-400 hover:bg-white/10 hover:text-white"
+                  >
+                    <X className="h-4 w-4" />
+                  </button>
+                </div>
+
+                <div className="grid grid-cols-2 gap-2">
+                  <button
+                    type="button"
+                    onClick={() => {
+                      const target = containerMenu.container;
+                      setContainerMenu(null);
+                      void handleRestartContainer(target);
+                    }}
+                    className="flex items-center gap-2 rounded-xl border border-white/10 bg-white/[0.03] px-3 py-2.5 text-left text-slate-200 active:bg-white/10"
+                  >
+                    <RotateCw className="h-4 w-4 shrink-0 text-slate-400" />
+                    <span>{isEn ? 'Restart' : '重启'}</span>
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      const target = containerMenu.container;
+                      setContainerMenu(null);
+                      setDetailContainer(target);
+                    }}
+                    className="flex items-center gap-2 rounded-xl border border-white/10 bg-white/[0.03] px-3 py-2.5 text-left text-slate-200 active:bg-white/10"
+                  >
+                    <Info className="h-4 w-4 shrink-0 text-slate-400" />
+                    <span>{isEn ? 'Details' : '详情与设置'}</span>
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      const target = containerMenu.container;
+                      setContainerMenu(null);
+                      void handleViewLogs(target);
+                    }}
+                    className="flex items-center gap-2 rounded-xl border border-white/10 bg-white/[0.03] px-3 py-2.5 text-left text-slate-200 active:bg-white/10"
+                  >
+                    <ScrollText className="h-4 w-4 shrink-0 text-sky-400" />
+                    <span>{isEn ? 'Logs' : '运行日志'}</span>
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      const target = containerMenu.container;
+                      setContainerMenu(null);
+                      onOpenContainerTerminal(
+                        currentTab.tabId,
+                        `${cmdPrefix} exec -it ${shQuote(target.name)} sh -c 'command -v bash >/dev/null && exec bash || exec sh'\n`
+                      );
+                    }}
+                    className="flex items-center gap-2 rounded-xl border border-emerald-500/25 bg-emerald-500/10 px-3 py-2.5 text-left text-emerald-300 active:bg-emerald-500/20"
+                  >
+                    <Terminal className="h-4 w-4 shrink-0" />
+                    <span>{isEn ? 'Terminal' : '进入终端'}</span>
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      const target = containerMenu.container;
+                      setContainerMenu(null);
+                      void handleDuplicateContainer(target);
+                    }}
+                    className="flex items-center gap-2 rounded-xl border border-white/10 bg-white/[0.03] px-3 py-2.5 text-left text-slate-200 active:bg-white/10"
+                  >
+                    <Copy className="h-4 w-4 shrink-0 text-slate-400" />
+                    <span>{isEn ? 'Duplicate' : '复制容器'}</span>
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      const target = containerMenu.container;
+                      setContainerMenu(null);
+                      void handleExportContainer(target);
+                    }}
+                    className="flex items-center gap-2 rounded-xl border border-white/10 bg-white/[0.03] px-3 py-2.5 text-left text-slate-200 active:bg-white/10"
+                  >
+                    <FolderOutput className="h-4 w-4 shrink-0 text-slate-400" />
+                    <span>{isEn ? 'Export' : '导出容器'}</span>
+                  </button>
+                </div>
+
+                <button
+                  type="button"
+                  onClick={() => {
+                    const target = containerMenu.container;
+                    setContainerMenu(null);
+                    void handleDeleteContainer(target);
+                  }}
+                  className="mt-2 flex w-full items-center justify-center gap-2 rounded-xl border border-rose-500/30 bg-rose-500/10 px-3 py-2.5 font-medium text-rose-300 active:bg-rose-500/20"
+                >
+                  <Trash2 className="h-4 w-4 shrink-0" />
+                  <span>{isEn ? 'Delete Container' : '删除容器'}</span>
+                </button>
+              </div>
+            </div>
+          ) : (
+            <div
+              onClick={(e) => e.stopPropagation()}
+              style={{ left: containerMenu.left, top: containerMenu.top }}
+              className="jelly-modal-enter fixed z-[135] w-40 rounded-xl border border-white/15 bg-[#121826] py-1 text-xs shadow-2xl"
             >
-              <Info className="h-3.5 w-3.5 text-slate-400" />
-              {isEn ? 'Details & Settings' : '详情'}
-            </button>
-            <button
-              type="button"
-              onClick={() => {
-                const target = containerMenu.container;
-                setContainerMenu(null);
-                void handleViewLogs(target);
-              }}
-              className="flex w-full items-center gap-2 px-3 py-1.5 text-left text-slate-200 hover:bg-white/10"
-            >
-              <ScrollText className="h-3.5 w-3.5 text-slate-400" />
-              {isEn ? 'Logs' : '运行日志'}
-            </button>
-            <button
-              type="button"
-              onClick={() => {
-                const target = containerMenu.container;
-                setContainerMenu(null);
-                void handleDuplicateContainer(target);
-              }}
-              className="flex w-full items-center gap-2 px-3 py-1.5 text-left text-slate-200 hover:bg-white/10"
-            >
-              <Copy className="h-3.5 w-3.5 text-slate-400" />
-              {isEn ? 'Duplicate' : '复制容器'}
-            </button>
-            <button
-              type="button"
-              onClick={() => {
-                const target = containerMenu.container;
-                setContainerMenu(null);
-                void handleExportContainer(target);
-              }}
-              className="flex w-full items-center gap-2 px-3 py-1.5 text-left text-slate-200 hover:bg-white/10"
-            >
-              <FolderOutput className="h-3.5 w-3.5 text-slate-400" />
-              {isEn ? 'Export' : '导出容器'}
-            </button>
-            <button
-              type="button"
-              onClick={() => {
-                const target = containerMenu.container;
-                setContainerMenu(null);
-                onOpenContainerTerminal(
-                  currentTab.tabId,
-                  `${cmdPrefix} exec -it ${shQuote(target.name)} sh -c 'command -v bash >/dev/null && exec bash || exec sh'\n`
-                );
-              }}
-              className="flex w-full items-center gap-2 px-3 py-1.5 text-left text-emerald-300 hover:bg-white/10"
-            >
-              <Terminal className="h-3.5 w-3.5" />
-              {isEn ? 'Terminal' : '终端'}
-            </button>
-            <div className="my-1 border-t border-white/10" />
-            <button
-              type="button"
-              onClick={() => {
-                const target = containerMenu.container;
-                setContainerMenu(null);
-                void handleDeleteContainer(target);
-              }}
-              className="flex w-full items-center gap-2 px-3 py-1.5 text-left text-rose-400 hover:bg-rose-500/15"
-            >
-              <Trash2 className="h-3.5 w-3.5" />
-              {isEn ? 'Delete' : '删除容器'}
-            </button>
-          </div>,
+              <button
+                type="button"
+                onClick={() => {
+                  const target = containerMenu.container;
+                  setContainerMenu(null);
+                  void handleRestartContainer(target);
+                }}
+                className="flex w-full items-center gap-2 px-3 py-1.5 text-left text-slate-200 hover:bg-white/10"
+              >
+                <RotateCw className="h-3.5 w-3.5 text-slate-400" />
+                {isEn ? 'Restart' : '重启'}
+              </button>
+              <button
+                type="button"
+                onClick={() => {
+                  const target = containerMenu.container;
+                  setContainerMenu(null);
+                  setDetailContainer(target);
+                }}
+                className="flex w-full items-center gap-2 px-3 py-1.5 text-left text-slate-200 hover:bg-white/10"
+              >
+                <Info className="h-3.5 w-3.5 text-slate-400" />
+                {isEn ? 'Details & Settings' : '详情'}
+              </button>
+              <button
+                type="button"
+                onClick={() => {
+                  const target = containerMenu.container;
+                  setContainerMenu(null);
+                  void handleViewLogs(target);
+                }}
+                className="flex w-full items-center gap-2 px-3 py-1.5 text-left text-slate-200 hover:bg-white/10"
+              >
+                <ScrollText className="h-3.5 w-3.5 text-slate-400" />
+                {isEn ? 'Logs' : '运行日志'}
+              </button>
+              <button
+                type="button"
+                onClick={() => {
+                  const target = containerMenu.container;
+                  setContainerMenu(null);
+                  void handleDuplicateContainer(target);
+                }}
+                className="flex w-full items-center gap-2 px-3 py-1.5 text-left text-slate-200 hover:bg-white/10"
+              >
+                <Copy className="h-3.5 w-3.5 text-slate-400" />
+                {isEn ? 'Duplicate' : '复制容器'}
+              </button>
+              <button
+                type="button"
+                onClick={() => {
+                  const target = containerMenu.container;
+                  setContainerMenu(null);
+                  void handleExportContainer(target);
+                }}
+                className="flex w-full items-center gap-2 px-3 py-1.5 text-left text-slate-200 hover:bg-white/10"
+              >
+                <FolderOutput className="h-3.5 w-3.5 text-slate-400" />
+                {isEn ? 'Export' : '导出容器'}
+              </button>
+              <button
+                type="button"
+                onClick={() => {
+                  const target = containerMenu.container;
+                  setContainerMenu(null);
+                  onOpenContainerTerminal(
+                    currentTab.tabId,
+                    `${cmdPrefix} exec -it ${shQuote(target.name)} sh -c 'command -v bash >/dev/null && exec bash || exec sh'\n`
+                  );
+                }}
+                className="flex w-full items-center gap-2 px-3 py-1.5 text-left text-emerald-300 hover:bg-white/10"
+              >
+                <Terminal className="h-3.5 w-3.5" />
+                {isEn ? 'Terminal' : '终端'}
+              </button>
+              <div className="my-1 border-t border-white/10" />
+              <button
+                type="button"
+                onClick={() => {
+                  const target = containerMenu.container;
+                  setContainerMenu(null);
+                  void handleDeleteContainer(target);
+                }}
+                className="flex w-full items-center gap-2 px-3 py-1.5 text-left text-rose-400 hover:bg-rose-500/15"
+              >
+                <Trash2 className="h-3.5 w-3.5" />
+                {isEn ? 'Delete' : '删除容器'}
+              </button>
+            </div>
+          ),
           document.body
         )}
 
