@@ -15,6 +15,7 @@ interface DockerRegistrySettingsModalProps {
   mode: 'mirrors' | 'proxy';
   sessionId: string;
   transport: AppSshTransport;
+  sudoPassword?: string;
   onClose: () => void;
   onSaved?: () => void;
 }
@@ -30,6 +31,7 @@ export function DockerRegistrySettingsModal({
   mode,
   sessionId,
   transport,
+  sudoPassword,
   onClose,
   onSaved,
 }: DockerRegistrySettingsModalProps) {
@@ -56,7 +58,7 @@ export function DockerRegistrySettingsModal({
     setLoading(true);
     setMessage(null);
     if (mode === 'mirrors') {
-      void readDaemonMirrors(transport, sessionId)
+      void readDaemonMirrors(transport, sessionId, sudoPassword)
         .then((list) => {
           if (!cancelled) setMirrors(list);
         })
@@ -64,7 +66,7 @@ export function DockerRegistrySettingsModal({
           if (!cancelled) setLoading(false);
         });
     } else {
-      void readDockerProxy(transport, sessionId)
+      void readDockerProxy(transport, sessionId, sudoPassword)
         .then((cfg) => {
           if (!cancelled) setProxy(cfg);
         })
@@ -75,7 +77,7 @@ export function DockerRegistrySettingsModal({
     return () => {
       cancelled = true;
     };
-  }, [open, mode, sessionId, transport]);
+  }, [open, mode, sessionId, transport, sudoPassword]);
 
   if (!open) return null;
 
@@ -85,8 +87,8 @@ export function DockerRegistrySettingsModal({
     try {
       const res =
         mode === 'mirrors'
-          ? await writeDaemonMirrors(transport, sessionId, mirrors, restartAfterSave)
-          : await writeDockerProxy(transport, sessionId, proxy);
+          ? await writeDaemonMirrors(transport, sessionId, mirrors, restartAfterSave, sudoPassword)
+          : await writeDockerProxy(transport, sessionId, proxy, sudoPassword);
       if (res.ok) {
         setMessage({
           kind: 'ok',

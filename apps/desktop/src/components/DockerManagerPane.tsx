@@ -11,6 +11,8 @@ import {
   Copy,
   Download,
   ExternalLink,
+  Eye,
+  EyeOff,
   FileCode2,
   FolderOpen,
   FolderOutput,
@@ -20,6 +22,7 @@ import {
   Layers,
   LayoutGrid,
   Loader2,
+  Lock,
   MoreHorizontal,
   Network,
   Play,
@@ -41,6 +44,8 @@ import {
 import type { ConnectionStatus, HostConfig, SftpEntry } from '@issh/core';
 import type { AppSshTransport } from '../transport';
 import {
+  addUserToDockerGroup,
+  buildSudoExec,
   formatPullCount,
   getDockerHubUrl,
   inspectContainer,
@@ -317,15 +322,55 @@ export function DockerManagerPane({
     : EMPTY_CACHE;
 
   const pollingTabsRef = useRef<Set<string>>(new Set());
+  const sudoPasswordByTabRef = useRef<Record<string, string>>({});
+  const [sudoPasswordByTab, setSudoPasswordByTab] = useState<Record<string, string>>({});
+  const [sudoInput, setSudoInput] = useState('');
+  const [sudoShowPassword, setSudoShowPassword] = useState(false);
+  const [sudoSubmitting, setSudoSubmitting] = useState(false);
+  const [sudoError, setSudoError] = useState<string | null>(null);
+  const [dockerNotice, setDockerNotice] = useState<{ kind: 'ok' | 'err'; text: string } | null>(null);
+  const dockerGroupPromptedRef = useRef<Set<string>>(new Set());
+
+  useEffect(() => {
+    setSudoInput('');
+    setSudoError(null);
+    setSudoShowPassword(false);
+  }, [selectedTabId]);
+
+  useEffect(() => {
+    if (!dockerNotice) return;
+    const t = window.setTimeout(() => setDockerNotice(null), 5000);
+    return () => window.clearTimeout(t);
+  }, [dockerNotice]);
+
+  const getHostDefaultPassword = (host: HostConfig): string | undefined => {
+    if (host.auth.type === 'password' && host.auth.password) return host.auth.password;
+    if (host.auth.type === 'auto' && host.auth.password) return host.auth.password;
+    return undefined;
+  };
 
   const refreshHostDocker = useCallback(
-    async (tab: DockerHostTabRef, manual = false) => {
-      if (!tab.sessionId || tab.status !== 'connected') return;
-      if (!manual && pollingTabsRef.current.has(tab.tabId)) return;
+    async (
+      tab: DockerHostTabRef,
+      manual = false,
+      overrideSudoPassword?: string
+    ): Promise<DockerEnvStatus | null> => {
+      if (!tab.sessionId || tab.status !== 'connected') return null;
+      if (!manual && pollingTabsRef.current.has(tab.tabId)) return null;
       pollingTabsRef.current.add(tab.tabId);
       if (manual) setManualRefreshing(true);
       try {
-        const env = await probeDockerEnv(transport, tab.sessionId);
+        const effectiveSudoPw =
+          overrideSudoPassword !== undefined
+            ? overrideSudoPassword
+            : (sudoPasswordByTabRef.current[tab.tabId] ?? getHostDefaultPassword(tab.host));
+        const env = await probeDockerEnv(transport, tab.sessionId, effectiveSudoPw);
+        if (env.hasPermission && env.cmdPrefix.includes('sudo -S') && effectiveSudoPw !== undefined) {
+          if (sudoPasswordByTabRef.current[tab.tabId] !== effectiveSudoPw) {
+            sudoPasswordByTabRef.current[tab.tabId] = effectiveSudoPw;
+            setSudoPasswordByTab((prev) => ({ ...prev, [tab.tabId]: effectiveSudoPw }));
+          }
+        }
         if (!env.installed || !env.running || !env.hasPermission) {
           setCacheByTab((prev) => ({
             ...prev,
@@ -335,7 +380,7 @@ export function DockerManagerPane({
               loaded: true,
             },
           }));
-          return;
+          return env;
         }
 
         const [rawContainers, projects, networks] = await Promise.all([
@@ -404,25 +449,28 @@ export function DockerManagerPane({
             },
           };
         });
+        return env;
       } catch (err) {
+        const errEnv: DockerEnvStatus = {
+          installed: false,
+          running: false,
+          hasPermission: false,
+          cmdPrefix: 'docker',
+          dockerRootDir: '',
+          serverVersion: '',
+          autoStartEnabled: null,
+          hasSystemd: false,
+          error: err instanceof Error ? err.message : String(err),
+        };
         setCacheByTab((prev) => ({
           ...prev,
           [tab.tabId]: {
             ...(prev[tab.tabId] ?? EMPTY_CACHE),
-            env: {
-              installed: false,
-              running: false,
-              hasPermission: false,
-              cmdPrefix: 'docker',
-              dockerRootDir: '',
-              serverVersion: '',
-              autoStartEnabled: null,
-              hasSystemd: false,
-              error: err instanceof Error ? err.message : String(err),
-            },
+            env: errEnv,
             loaded: true,
           },
         }));
+        return errEnv;
       } finally {
         pollingTabsRef.current.delete(tab.tabId);
         if (manual) setManualRefreshing(false);
@@ -461,6 +509,67 @@ export function DockerManagerPane({
   }, [active, currentTab, currentCache.env?.running, refreshHostDocker]);
 
   const cmdPrefix = currentCache.env?.cmdPrefix || 'docker';
+  const currentSudoPassword = currentTab ? sudoPasswordByTab[currentTab.tabId] : undefined;
+  const terminalDockerPrefix = cmdPrefix.includes('sudo') ? 'sudo docker' : 'docker';
+
+  const handleSubmitSudoPassword = async (e?: React.FormEvent) => {
+    e?.preventDefault();
+    if (!currentTab || !currentSessionId || sudoSubmitting) return;
+    const pw = sudoInput;
+    if (!pw) return;
+    setSudoSubmitting(true);
+    setSudoError(null);
+    try {
+      const env = await refreshHostDocker(currentTab, true, pw);
+      if (env?.hasPermission) {
+        setSudoInput('');
+        setSudoError(null);
+        if (
+          !env.inDockerGroup &&
+          env.currentUser &&
+          env.currentUser !== 'root' &&
+          !dockerGroupPromptedRef.current.has(currentTab.tabId)
+        ) {
+          dockerGroupPromptedRef.current.add(currentTab.tabId);
+          const wantAdd = await dialog.confirm({
+            title: isEn ? 'Add to docker group' : '加入 docker 用户组',
+            message: isEn
+              ? `Add user "${env.currentUser}" to the docker group so you won't need to enter the sudo password next time?`
+              : `当前用户「${env.currentUser}」不在 docker 用户组，是否将其加入 docker 组？加入后下次重新连接无需再输入密码。`,
+            confirmText: isEn ? 'Add' : '加入',
+            cancelText: isEn ? 'Not now' : '暂不',
+          });
+          if (wantAdd && currentTab.sessionId) {
+            const res = await addUserToDockerGroup(
+              transport,
+              currentTab.sessionId,
+              env.currentUser,
+              pw
+            );
+            if (res.ok) {
+              setDockerNotice({
+                kind: 'ok',
+                text: isEn
+                  ? `Added "${env.currentUser}" to docker group. Reconnect SSH to take effect.`
+                  : `已将「${env.currentUser}」加入 docker 用户组，下次重新连接 SSH 后生效。`,
+              });
+            } else {
+              setDockerNotice({
+                kind: 'err',
+                text:
+                  res.output ||
+                  (isEn ? 'Failed to add user to docker group.' : '加入 docker 用户组失败。'),
+              });
+            }
+          }
+        }
+      } else {
+        setSudoError(isEn ? 'Incorrect password' : '密码错误');
+      }
+    } finally {
+      setSudoSubmitting(false);
+    }
+  };
 
   const openCommandModal = (title: string, command: string) => {
     setCmdModal({ title, command });
@@ -470,10 +579,12 @@ export function DockerManagerPane({
     if (!currentTab || !currentSessionId || !currentCache.env) return;
     setServiceBusy(true);
     const action = currentCache.env.running ? 'stop' : 'start';
+    const runAsRoot = (cmd: string) =>
+      `if [ "$(id -u)" = "0" ]; then ${cmd}; else ${buildSudoExec(cmd, currentSudoPassword)}; fi`;
     try {
       await transport.exec(
         currentSessionId,
-        `SUDO=""; [ "$(id -u)" != "0" ] && SUDO="sudo -n"; $SUDO systemctl ${action} docker 2>&1 || $SUDO service docker ${action} 2>&1`,
+        `${runAsRoot(`systemctl ${action} docker 2>&1`)} || ${runAsRoot(`service docker ${action} 2>&1`)}`,
         { timeoutMs: 25_000 }
       );
       await refreshHostDocker(currentTab, false);
@@ -486,10 +597,12 @@ export function DockerManagerPane({
     if (!currentTab || !currentSessionId || currentCache.env?.autoStartEnabled === null) return;
     setServiceBusy(true);
     const action = currentCache.env?.autoStartEnabled ? 'disable' : 'enable';
+    const runAsRoot = (cmd: string) =>
+      `if [ "$(id -u)" = "0" ]; then ${cmd}; else ${buildSudoExec(cmd, currentSudoPassword)}; fi`;
     try {
       await transport.exec(
         currentSessionId,
-        `SUDO=""; [ "$(id -u)" != "0" ] && SUDO="sudo -n"; $SUDO systemctl ${action} docker 2>&1`,
+        runAsRoot(`systemctl ${action} docker 2>&1`),
         { timeoutMs: 15_000 }
       );
       await refreshHostDocker(currentTab, false);
@@ -736,7 +849,7 @@ export function DockerManagerPane({
     });
     const res = await transport.exec(
       currentSessionId,
-      `cat ${shQuote(firstFile)} 2>/dev/null || sudo -n cat ${shQuote(firstFile)} 2>/dev/null`,
+      `cat ${shQuote(firstFile)} 2>/dev/null || ${buildSudoExec(`cat ${shQuote(firstFile)}`, currentSudoPassword)} 2>/dev/null`,
       { timeoutMs: 10_000 }
     );
     setComposeEditor({
@@ -771,11 +884,12 @@ export function DockerManagerPane({
       );
     } else {
       // Start ALL containers belonging to this compose project
+      const fallbackStart = `IDS=$(${cmdPrefix} ps -aq --filter label=com.docker.compose.project=${shQuote(project.name)}); if [ -n "$IDS" ]; then ${cmdPrefix} start $IDS; fi`;
       const parts = [
         'export PATH="/usr/local/bin:/usr/sbin:/sbin:$PATH"',
         firstFile
-          ? `if [ -f ${shQuote(firstFile)} ]; then cd ${shQuote(dir)} && ${cmdPrefix} compose ${projFlag} ${fArgs} up -d; else ${cmdPrefix} compose ${projFlag} start || (${cmdPrefix} ps -aq --filter label=com.docker.compose.project=${shQuote(project.name)} | xargs -r ${cmdPrefix} start); fi`
-          : `${cmdPrefix} compose ${projFlag} start || (${cmdPrefix} ps -aq --filter label=com.docker.compose.project=${shQuote(project.name)} | xargs -r ${cmdPrefix} start)`,
+          ? `if [ -f ${shQuote(firstFile)} ]; then cd ${shQuote(dir)} && ${cmdPrefix} compose ${projFlag} ${fArgs} up -d; else ${cmdPrefix} compose ${projFlag} start || (${fallbackStart}); fi`
+          : `${cmdPrefix} compose ${projFlag} start || (${fallbackStart})`,
       ];
       openCommandModal(
         isEn ? `Start Project: ${project.name}` : `启动项目: ${project.name}`,
@@ -819,11 +933,13 @@ export function DockerManagerPane({
     ];
 
     for (const f of cfgFiles) {
-      lines.push(`rm -f ${shQuote(f)} 2>/dev/null || sudo -n rm -f ${shQuote(f)} 2>/dev/null || true`);
+      lines.push(
+        `rm -f ${shQuote(f)} 2>/dev/null || ${buildSudoExec(`rm -f ${shQuote(f)}`, currentSudoPassword)} 2>/dev/null || true`
+      );
       const parentDir = f.includes('/') ? f.slice(0, f.lastIndexOf('/')) || '/' : '';
       if (parentDir && parentDir !== '/' && parentDir !== '/root' && parentDir !== '/home' && parentDir !== '/opt') {
         lines.push(
-          `if [ -d ${shQuote(parentDir)} ] && [ ${shQuote(parentDir)} != "$HOME" ]; then rmdir ${shQuote(parentDir)} 2>/dev/null || sudo -n rmdir ${shQuote(parentDir)} 2>/dev/null || true; fi`
+          `if [ -d ${shQuote(parentDir)} ] && [ ${shQuote(parentDir)} != "$HOME" ]; then rmdir ${shQuote(parentDir)} 2>/dev/null || ${buildSudoExec(`rmdir ${shQuote(parentDir)}`, currentSudoPassword)} 2>/dev/null || true; fi`
         );
       }
     }
@@ -1139,18 +1255,69 @@ export function DockerManagerPane({
           </div>
         </div>
       ) : !currentCache.env.hasPermission ? (
-        <div className="flex flex-1 flex-col items-center justify-center gap-3 p-6 text-center">
-          <AlertTriangle className="h-8 w-8 text-amber-400" />
-          <div className="text-sm font-semibold text-white">
-            {isEn ? 'Insufficient permission to access Docker daemon' : '当前 SSH 用户无权访问 Docker 服务'}
+        currentCache.env.needsSudoPassword ? (
+          <div className="flex flex-1 flex-col items-center justify-center p-6">
+            <form
+              onSubmit={(e) => void handleSubmitSudoPassword(e)}
+              className="w-full max-w-xs rounded-2xl border border-white/10 bg-[#101624] p-5 shadow-xl"
+            >
+              <div className="mb-4 flex flex-col items-center gap-2.5 text-center">
+                <div className="flex h-11 w-11 items-center justify-center rounded-xl border border-sky-500/25 bg-sky-500/10 text-sky-400">
+                  <Lock className="h-5 w-5" />
+                </div>
+                <div className="text-sm font-semibold text-white">
+                  {isEn ? 'Enter sudo password' : '请输入sudo密码'}
+                </div>
+              </div>
+              <div className="relative">
+                <input
+                  type={sudoShowPassword ? 'text' : 'password'}
+                  value={sudoInput}
+                  onChange={(e) => {
+                    setSudoInput(e.target.value);
+                    if (sudoError) setSudoError(null);
+                  }}
+                  placeholder={isEn ? 'Enter sudo password' : '请输入sudo密码'}
+                  autoFocus
+                  disabled={sudoSubmitting}
+                  className="w-full rounded-xl border border-white/10 bg-[#0b1019] py-2 pl-3 pr-9 text-xs text-slate-100 placeholder:text-slate-500 focus:border-sky-500/50 focus:outline-none disabled:opacity-60"
+                />
+                <button
+                  type="button"
+                  onClick={() => setSudoShowPassword((v) => !v)}
+                  className="absolute right-2.5 top-1/2 -translate-y-1/2 text-slate-400 hover:text-slate-200"
+                  tabIndex={-1}
+                >
+                  {sudoShowPassword ? <EyeOff className="h-3.5 w-3.5" /> : <Eye className="h-3.5 w-3.5" />}
+                </button>
+              </div>
+              {sudoError && (
+                <div className="mt-2 text-center text-xs text-rose-400">{sudoError}</div>
+              )}
+              <button
+                type="submit"
+                disabled={sudoSubmitting || !sudoInput}
+                className="jelly-press mt-3.5 flex w-full items-center justify-center gap-1.5 rounded-xl bg-sky-500 px-3 py-2 text-xs font-medium text-white transition hover:bg-sky-400 disabled:cursor-not-allowed disabled:opacity-50"
+              >
+                {sudoSubmitting && <Loader2 className="h-3.5 w-3.5 animate-spin" />}
+                <span>{isEn ? 'Confirm' : '确认'}</span>
+              </button>
+            </form>
           </div>
-          <p className="max-w-md text-xs text-slate-400">
-            {currentCache.env.error ||
-              (isEn
-                ? 'Add this user to the docker group or configure passwordless sudo.'
-                : '请将当前用户加入 docker 用户组，或使用 root / 免密 sudo 账号连接。')}
-          </p>
-        </div>
+        ) : (
+          <div className="flex flex-1 flex-col items-center justify-center gap-3 p-6 text-center">
+            <AlertTriangle className="h-8 w-8 text-amber-400" />
+            <div className="text-sm font-semibold text-white">
+              {isEn ? 'Insufficient permission to access Docker daemon' : '当前 SSH 用户无权访问 Docker 服务'}
+            </div>
+            <p className="max-w-md text-xs text-slate-400">
+              {currentCache.env.error ||
+                (isEn
+                  ? 'Add this user to the docker group or configure passwordless sudo.'
+                  : '请将当前用户加入 docker 用户组，或使用 root / 免密 sudo 账号连接。')}
+            </p>
+          </div>
+        )
       ) : (
         <div className="flex min-h-0 flex-1 flex-col overflow-hidden md:flex-row">
           {/* Left Secondary Sidebar (wrapped pills on phone so no tab is clipped, left sidebar on tablet/PC) */}
@@ -2756,6 +2923,36 @@ export function DockerManagerPane({
         />
       )}
 
+      {/* Docker group / status notice toast */}
+      {dockerNotice &&
+        typeof document !== 'undefined' &&
+        createPortal(
+          <div className="pointer-events-none fixed bottom-5 left-1/2 z-[160] -translate-x-1/2 px-4">
+            <div
+              className={`pointer-events-auto flex items-center gap-2 rounded-xl border px-3.5 py-2 text-xs shadow-2xl ${
+                dockerNotice.kind === 'ok'
+                  ? 'border-emerald-500/35 bg-[#101624] text-emerald-300'
+                  : 'border-rose-500/35 bg-[#101624] text-rose-300'
+              }`}
+            >
+              {dockerNotice.kind === 'ok' ? (
+                <CheckCircle2 className="h-4 w-4 shrink-0" />
+              ) : (
+                <AlertTriangle className="h-4 w-4 shrink-0" />
+              )}
+              <span>{dockerNotice.text}</span>
+              <button
+                type="button"
+                onClick={() => setDockerNotice(null)}
+                className="ml-1 text-slate-400 hover:text-white"
+              >
+                <X className="h-3.5 w-3.5" />
+              </button>
+            </div>
+          </div>,
+          document.body
+        )}
+
       {/* Registry Mirrors / Proxy Settings Modal */}
       {registrySettingsMode && currentSessionId && (
         <DockerRegistrySettingsModal
@@ -2763,6 +2960,7 @@ export function DockerManagerPane({
           mode={registrySettingsMode}
           sessionId={currentSessionId}
           transport={transport}
+          sudoPassword={currentSudoPassword}
           onClose={() => setRegistrySettingsMode(null)}
           onSaved={() => {
             if (currentTab) void refreshHostDocker(currentTab, false);
@@ -3008,7 +3206,7 @@ export function DockerManagerPane({
                       setContainerMenu(null);
                       onOpenContainerTerminal(
                         currentTab.tabId,
-                        `${cmdPrefix} exec -it ${shQuote(target.name)} sh -c 'command -v bash >/dev/null && exec bash || exec sh'\n`
+                        `${terminalDockerPrefix} exec -it ${shQuote(target.name)} sh -c 'command -v bash >/dev/null && exec bash || exec sh'\n`
                       );
                     }}
                     className="flex items-center gap-2 rounded-xl border border-emerald-500/25 bg-emerald-500/10 px-3 py-2.5 text-left text-emerald-300 active:bg-emerald-500/20"
@@ -3129,7 +3327,7 @@ export function DockerManagerPane({
                   setContainerMenu(null);
                   onOpenContainerTerminal(
                     currentTab.tabId,
-                    `${cmdPrefix} exec -it ${shQuote(target.name)} sh -c 'command -v bash >/dev/null && exec bash || exec sh'\n`
+                    `${terminalDockerPrefix} exec -it ${shQuote(target.name)} sh -c 'command -v bash >/dev/null && exec bash || exec sh'\n`
                   );
                 }}
                 className="flex w-full items-center gap-2 px-3 py-1.5 text-left text-emerald-300 hover:bg-white/10"

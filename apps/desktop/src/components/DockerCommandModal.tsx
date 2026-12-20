@@ -13,6 +13,7 @@ import {
 import type { AppSshTransport } from '../transport';
 import { isTauriRuntime } from '../transport/runtime';
 import { useI18n } from '../i18n';
+import { sanitizeDockerCommandForDisplay } from '../docker/dockerClient';
 
 interface DockerCommandModalProps {
   open: boolean;
@@ -59,7 +60,7 @@ export function DockerCommandModal({
   useEffect(() => {
     if (!open || !command || !sessionId) return;
     let cancelled = false;
-    setChunks([{ text: `$ ${command}\n\n`, isErr: false }]);
+    setChunks([{ text: `$ ${sanitizeDockerCommandForDisplay(command)}\n\n`, isErr: false }]);
     setStatus('running');
     setExitCode(null);
 

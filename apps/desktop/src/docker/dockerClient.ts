@@ -4,11 +4,36 @@ export function shQuote(s: string): string {
   return `'${s.replace(/'/g, "'\\''")}'`;
 }
 
+export function buildSudoExec(cmd: string, sudoPassword?: string): string {
+  if (sudoPassword !== undefined) {
+    return `printf '%s\\n' ${shQuote(sudoPassword)} | sudo -S -p '' ${cmd}`;
+  }
+  return `sudo -n ${cmd}`;
+}
+
+export function buildSudoDockerPrefix(sudoPassword?: string): string {
+  return buildSudoExec('docker', sudoPassword);
+}
+
+/**
+ * Masks any inline `printf '<password>\n' | sudo -S -p '' ` wrapper before displaying
+ * a command in UI modals or logs.
+ */
+export function sanitizeDockerCommandForDisplay(cmd: string): string {
+  return cmd.replace(/printf '%s\\n' '(?:[^']|'\\'')*' \| sudo -S -p '' /g, 'sudo ');
+}
+
 export interface DockerEnvStatus {
   installed: boolean;
   running: boolean;
   hasPermission: boolean;
-  /** Either "docker" or "sudo -n docker" */
+  /** True when Docker requires sudo password elevation */
+  needsSudoPassword?: boolean;
+  /** Detected SSH username on target host */
+  currentUser?: string;
+  /** True when current SSH user is root or already in the docker group */
+  inDockerGroup?: boolean;
+  /** Either "docker", "sudo -n docker", or a sudo -S wrapper */
   cmdPrefix: string;
   dockerRootDir: string;
   serverVersion: string;
@@ -271,10 +296,24 @@ function parsePercent(s?: string): number {
  */
 export async function probeDockerEnv(
   transport: AppSshTransport,
-  sessionId: string
+  sessionId: string,
+  sudoPassword?: string
 ): Promise<DockerEnvStatus> {
+  const sudoPwBranch =
+    sudoPassword !== undefined
+      ? `elif printf '%s\\n' ${shQuote(sudoPassword)} | sudo -S -p '' docker info --format '{{.ServerVersion}}|{{.DockerRootDir}}' >"/tmp/.issh_dinfo_$$" 2>"/tmp/.issh_derr3_$$"; then
+  echo "__PREFIX__=__SUDO_PW__"
+  echo "__INFO__=$(cat "/tmp/.issh_dinfo_$$")"`
+      : '';
+
   const script = `
 export PATH="/usr/local/bin:/usr/sbin:/sbin:$PATH"
+echo "__USER__=$(id -un 2>/dev/null || whoami 2>/dev/null || echo '')"
+if [ "$(id -u 2>/dev/null)" = "0" ] || id -nG 2>/dev/null | tr ' ' '\\n' | grep -qx docker; then
+  echo "__IN_DOCKER_GROUP__=1"
+else
+  echo "__IN_DOCKER_GROUP__=0"
+fi
 if ! command -v docker >/dev/null 2>&1; then
   echo "__ISSH_NO_DOCKER__"
   exit 0
@@ -287,26 +326,40 @@ if command -v systemctl >/dev/null 2>&1; then
 else
   echo "__SYS_HAS_SYSTEMD__=0"
 fi
-if docker info --format '{{.ServerVersion}}|{{.DockerRootDir}}' >/tmp/.issh_dinfo 2>/tmp/.issh_derr; then
+if docker info --format '{{.ServerVersion}}|{{.DockerRootDir}}' >"/tmp/.issh_dinfo_$$" 2>"/tmp/.issh_derr1_$$"; then
   echo "__PREFIX__=docker"
-  echo "__INFO__=$(cat /tmp/.issh_dinfo)"
-elif sudo -n docker info --format '{{.ServerVersion}}|{{.DockerRootDir}}' >/tmp/.issh_dinfo 2>/tmp/.issh_derr; then
+  echo "__INFO__=$(cat "/tmp/.issh_dinfo_$$")"
+elif sudo -n docker info --format '{{.ServerVersion}}|{{.DockerRootDir}}' >"/tmp/.issh_dinfo_$$" 2>"/tmp/.issh_derr2_$$"; then
   echo "__PREFIX__=sudo -n docker"
-  echo "__INFO__=$(cat /tmp/.issh_dinfo)"
+  echo "__INFO__=$(cat "/tmp/.issh_dinfo_$$")"
+${sudoPwBranch}
 else
   echo "__PREFIX__=docker"
-  echo "__ERR__=$(tr '\\n' ' ' < /tmp/.issh_derr)"
+  echo "__ERR1__=$(tr '\\n' ' ' < "/tmp/.issh_derr1_$$" 2>/dev/null)"
+  echo "__ERR2__=$(tr '\\n' ' ' < "/tmp/.issh_derr2_$$" 2>/dev/null)"
+  echo "__ERR3__=$(tr '\\n' ' ' < "/tmp/.issh_derr3_$$" 2>/dev/null)"
 fi
-rm -f /tmp/.issh_dinfo /tmp/.issh_derr 2>/dev/null || true
+rm -f "/tmp/.issh_dinfo_$$" "/tmp/.issh_derr1_$$" "/tmp/.issh_derr2_$$" "/tmp/.issh_derr3_$$" 2>/dev/null || true
 `;
   const res = await transport.exec(sessionId, script, { timeoutMs: 12_000 });
   const out = res.stdout;
+
+  const getVal = (key: string): string => {
+    const m = out.match(new RegExp(`^${key}=(.*)$`, 'm'));
+    return m ? m[1].trim() : '';
+  };
+
+  const currentUser = getVal('__USER__') || undefined;
+  const inDockerGroup = getVal('__IN_DOCKER_GROUP__') === '1';
 
   if (out.includes('__ISSH_NO_DOCKER__') || !out.includes('__ISSH_HAS_DOCKER__')) {
     return {
       installed: false,
       running: false,
       hasPermission: false,
+      needsSudoPassword: false,
+      currentUser,
+      inDockerGroup,
       cmdPrefix: 'docker',
       dockerRootDir: '',
       serverVersion: '',
@@ -315,17 +368,19 @@ rm -f /tmp/.issh_dinfo /tmp/.issh_derr 2>/dev/null || true
     };
   }
 
-  const getVal = (key: string): string => {
-    const m = out.match(new RegExp(`^${key}=(.*)$`, 'm'));
-    return m ? m[1].trim() : '';
-  };
-
   const hasSystemd = getVal('__SYS_HAS_SYSTEMD__') === '1';
   const sysActive = getVal('__SYS_ACTIVE__');
   const sysEnabled = getVal('__SYS_ENABLED__');
-  const cmdPrefix = getVal('__PREFIX__') || 'docker';
+  const rawPrefix = getVal('__PREFIX__') || 'docker';
+  const cmdPrefix =
+    rawPrefix === '__SUDO_PW__' && sudoPassword !== undefined
+      ? buildSudoDockerPrefix(sudoPassword)
+      : rawPrefix;
   const infoLine = getVal('__INFO__');
-  const errLine = getVal('__ERR__');
+  const err1 = getVal('__ERR1__');
+  const err2 = getVal('__ERR2__');
+  const err3 = getVal('__ERR3__');
+  const combinedErr = [err1, err2, err3].filter(Boolean).join(' | ');
 
   const autoStartEnabled = hasSystemd
     ? sysEnabled === 'enabled'
@@ -341,6 +396,9 @@ rm -f /tmp/.issh_dinfo /tmp/.issh_derr 2>/dev/null || true
       installed: true,
       running: true,
       hasPermission: true,
+      needsSudoPassword: false,
+      currentUser,
+      inDockerGroup,
       cmdPrefix,
       dockerRootDir,
       serverVersion,
@@ -349,22 +407,52 @@ rm -f /tmp/.issh_dinfo /tmp/.issh_derr 2>/dev/null || true
     };
   }
 
-  const isPermErr = /permission denied/i.test(errLine);
+  const isPermErr =
+    /permission denied/i.test(err1) ||
+    /password is required|需要密码|a terminal is required|incorrect password|sorry, try again|not in the sudoers|permission denied|authentication failure/i.test(
+      `${err2} ${err3}`
+    );
+  const noSudoAvailable = /not in the sudoers|sudo:\s*(command )?not found/i.test(
+    `${err2} ${err3}`
+  );
   const isStopped =
     sysActive === 'inactive' ||
     sysActive === 'dead' ||
-    /cannot connect to the docker daemon|is the docker daemon running/i.test(errLine);
+    (!isPermErr && /cannot connect to the docker daemon|is the docker daemon running/i.test(combinedErr));
 
   return {
     installed: true,
     running: !isStopped && !isPermErr,
     hasPermission: !isPermErr,
+    needsSudoPassword: isPermErr && !noSudoAvailable,
+    currentUser,
+    inDockerGroup,
     cmdPrefix,
     dockerRootDir: '',
     serverVersion: '',
     autoStartEnabled,
     hasSystemd,
-    error: errLine || undefined,
+    error: err3 || err1 || err2 || undefined,
+  };
+}
+
+export async function addUserToDockerGroup(
+  transport: AppSshTransport,
+  sessionId: string,
+  username: string,
+  sudoPassword?: string
+): Promise<{ ok: boolean; output: string }> {
+  const user = username.trim();
+  if (!user) return { ok: false, output: 'Missing username' };
+  const sudoCmd = buildSudoExec(`usermod -aG docker ${shQuote(user)}`, sudoPassword);
+  const res = await transport.exec(
+    sessionId,
+    `export PATH="/usr/local/bin:/usr/sbin:/sbin:$PATH"; ${sudoCmd} 2>&1`,
+    { timeoutMs: 15_000 }
+  );
+  return {
+    ok: res.exitCode === 0,
+    output: [res.stdout, res.stderr].filter(Boolean).join('\n').trim(),
   };
 }
 
@@ -971,11 +1059,13 @@ fi`;
 
 export async function readDaemonMirrors(
   transport: AppSshTransport,
-  sessionId: string
+  sessionId: string,
+  sudoPassword?: string
 ): Promise<string[]> {
+  const sudoCat = buildSudoExec('cat /etc/docker/daemon.json', sudoPassword);
   const res = await transport.exec(
     sessionId,
-    `cat /etc/docker/daemon.json 2>/dev/null || sudo -n cat /etc/docker/daemon.json 2>/dev/null || echo "{}"`,
+    `cat /etc/docker/daemon.json 2>/dev/null || ${sudoCat} 2>/dev/null || echo "{}"`,
     { timeoutMs: 10_000 }
   );
   try {
@@ -995,11 +1085,13 @@ export async function writeDaemonMirrors(
   transport: AppSshTransport,
   sessionId: string,
   mirrors: string[],
-  restartDaemon: boolean
+  restartDaemon: boolean,
+  sudoPassword?: string
 ): Promise<{ ok: boolean; output: string }> {
+  const sudoCat = buildSudoExec('cat /etc/docker/daemon.json', sudoPassword);
   const readRes = await transport.exec(
     sessionId,
-    `cat /etc/docker/daemon.json 2>/dev/null || sudo -n cat /etc/docker/daemon.json 2>/dev/null || echo "{}"`,
+    `cat /etc/docker/daemon.json 2>/dev/null || ${sudoCat} 2>/dev/null || echo "{}"`,
     { timeoutMs: 10_000 }
   );
   let doc: Record<string, unknown> = {};
@@ -1021,14 +1113,20 @@ export async function writeDaemonMirrors(
 
   const nextJson = JSON.stringify(doc, null, 2) + '\n';
   const b64 = btoa(unescape(encodeURIComponent(nextJson)));
+  const runAsRoot = (cmd: string) =>
+    `if [ "$(id -u)" = "0" ]; then ${cmd}; else ${buildSudoExec(cmd, sudoPassword)}; fi`;
   const restartCmd = restartDaemon
-    ? `&& (systemctl restart docker 2>&1 || sudo -n systemctl restart docker 2>&1 || service docker restart 2>&1)`
+    ? `&& (${runAsRoot('systemctl restart docker 2>&1')} || ${runAsRoot('service docker restart 2>&1')})`
     : '';
   const script = `
-SUDO=""; [ "$(id -u)" != "0" ] && SUDO="sudo -n"
-$SUDO mkdir -p /etc/docker
-[ -f /etc/docker/daemon.json ] && $SUDO cp /etc/docker/daemon.json /etc/docker/daemon.json.issh.bak
-printf '%s' ${shQuote(b64)} | base64 -d | $SUDO tee /etc/docker/daemon.json >/dev/null ${restartCmd}
+TMPF="/tmp/.issh_daemon_$$.json"
+printf '%s' ${shQuote(b64)} | base64 -d > "$TMPF"
+${runAsRoot('mkdir -p /etc/docker')}
+[ -f /etc/docker/daemon.json ] && ${runAsRoot('cp /etc/docker/daemon.json /etc/docker/daemon.json.issh.bak')}
+${runAsRoot('cp "$TMPF" /etc/docker/daemon.json')} ${restartCmd}
+RET=$?
+rm -f "$TMPF" 2>/dev/null || true
+exit $RET
 `;
   const res = await transport.exec(sessionId, script, { timeoutMs: 30_000 });
   return {
@@ -1039,11 +1137,13 @@ printf '%s' ${shQuote(b64)} | base64 -d | $SUDO tee /etc/docker/daemon.json >/de
 
 export async function readDockerProxy(
   transport: AppSshTransport,
-  sessionId: string
+  sessionId: string,
+  sudoPassword?: string
 ): Promise<DockerProxyConfig> {
+  const sudoCat = buildSudoExec('cat /etc/systemd/system/docker.service.d/http-proxy.conf', sudoPassword);
   const res = await transport.exec(
     sessionId,
-    `cat /etc/systemd/system/docker.service.d/http-proxy.conf 2>/dev/null || sudo -n cat /etc/systemd/system/docker.service.d/http-proxy.conf 2>/dev/null || true`,
+    `cat /etc/systemd/system/docker.service.d/http-proxy.conf 2>/dev/null || ${sudoCat} 2>/dev/null || true`,
     { timeoutMs: 10_000 }
   );
   const txt = res.stdout;
@@ -1065,13 +1165,16 @@ export async function readDockerProxy(
 export async function writeDockerProxy(
   transport: AppSshTransport,
   sessionId: string,
-  cfg: DockerProxyConfig
+  cfg: DockerProxyConfig,
+  sudoPassword?: string
 ): Promise<{ ok: boolean; output: string }> {
   const filePath = '/etc/systemd/system/docker.service.d/http-proxy.conf';
+  const runAsRoot = (cmd: string) =>
+    `if [ "$(id -u)" = "0" ]; then ${cmd}; else ${buildSudoExec(cmd, sudoPassword)}; fi`;
   if (!cfg.enabled || (!cfg.httpProxy.trim() && !cfg.httpsProxy.trim())) {
     const res = await transport.exec(
       sessionId,
-      `SUDO=""; [ "$(id -u)" != "0" ] && SUDO="sudo -n"; $SUDO rm -f ${filePath} && $SUDO systemctl daemon-reload && $SUDO systemctl restart docker`,
+      `${runAsRoot(`rm -f ${filePath}`)} && ${runAsRoot('systemctl daemon-reload')} && ${runAsRoot('systemctl restart docker')}`,
       { timeoutMs: 30_000 }
     );
     return {
@@ -1088,9 +1191,13 @@ export async function writeDockerProxy(
   const b64 = btoa(unescape(encodeURIComponent(content)));
 
   const script = `
-SUDO=""; [ "$(id -u)" != "0" ] && SUDO="sudo -n"
-$SUDO mkdir -p /etc/systemd/system/docker.service.d
-printf '%s' ${shQuote(b64)} | base64 -d | $SUDO tee ${filePath} >/dev/null && $SUDO systemctl daemon-reload && $SUDO systemctl restart docker
+TMPF="/tmp/.issh_proxy_$$.conf"
+printf '%s' ${shQuote(b64)} | base64 -d > "$TMPF"
+${runAsRoot('mkdir -p /etc/systemd/system/docker.service.d')}
+${runAsRoot(`cp "$TMPF" ${filePath}`)} && ${runAsRoot('systemctl daemon-reload')} && ${runAsRoot('systemctl restart docker')}
+RET=$?
+rm -f "$TMPF" 2>/dev/null || true
+exit $RET
 `;
   const res = await transport.exec(sessionId, script, { timeoutMs: 30_000 });
   return {
