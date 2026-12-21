@@ -1,6 +1,6 @@
-export type AiMode = 'ask' | 'agent' | 'plan';
+export type AiMode = 'interactive' | 'plan' | 'autopilot';
 
-export type ApprovalPolicy = 'manual' | 'custom' | 'auto';
+export type ApprovalPolicy = 'manual' | 'assisted' | 'allow_all';
 
 export type CommandRiskLevel =
   | 'readonly'
@@ -38,10 +38,9 @@ export interface AiSkill {
 }
 
 export interface CustomApprovalRules {
+  /** Internal risk-level mapping kept for compatibility */
   autoApproveLevels: Record<CommandRiskLevel, boolean>;
-  /** Independent toggle for Auto mode: whether to auto-approve destructive commands */
-  autoApproveDestructive?: boolean;
-  /** Command prefixes automatically approved in Custom mode (unless destructive) */
+  /** Internal prefix list kept for compatibility */
   allowPrefixes: string[];
   /** Regex patterns that always force manual approval across all modes */
   denyPatterns: string[];

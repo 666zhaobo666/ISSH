@@ -78,7 +78,15 @@ const SYSTEM_OPS_PATTERN =
 const READONLY_CMD_PATTERN =
   /^\s*(ls|ll|pwd|cat|head|tail|less|wc|stat|file|which|whereis|whoami|id|uname|uptime|df|du|free|ps|ss|netstat|ip\s+a|ifconfig|env|printenv|echo|grep|rg|find|tree|journalctl|git\s+(status|log|diff|branch|show)|docker\s+(ps|images|logs|inspect))\b/;
 
-const READONLY_TOOLS = new Set(['sftp_list', 'sftp_read', 'sftp_grep']);
+const READONLY_TOOLS = new Set([
+  'sftp_list',
+  'sftp_read',
+  'sftp_grep',
+  'update_tasks',
+  'docker_status',
+  'docker_list',
+  'docker_logs',
+]);
 
 export function classifyToolRisk(
   toolName: string,
@@ -86,6 +94,21 @@ export function classifyToolRisk(
 ): RiskAssessment {
   if (READONLY_TOOLS.has(toolName)) {
     return { level: 'readonly', isHighRisk: false };
+  }
+
+  if (toolName === 'docker_action') {
+    const action = String(args.action ?? '').toLowerCase();
+    if (action === 'remove') {
+      return {
+        level: 'destructive',
+        isHighRisk: true,
+        reason: `正在强制删除容器：${String(args.container ?? '')}`,
+      };
+    }
+    if (action === 'stop' || action === 'restart') {
+      return { level: 'system_ops', isHighRisk: false };
+    }
+    return { level: 'normal_exec', isHighRisk: false };
   }
 
   if (toolName === 'sftp_write' || toolName === 'sftp_edit') {
@@ -125,10 +148,10 @@ export function evaluateApproval(
   customRules: CustomApprovalRules,
   toolName: string,
   args: Record<string, unknown>
-): { autoApprove: boolean; risk: RiskAssessment } {
+): { autoApprove: boolean; needsModelReview?: boolean; risk: RiskAssessment } {
   const risk = classifyToolRisk(toolName, args);
 
-  // Check custom deny regex patterns first
+  // Hard deny regex rules always force manual approval across all modes
   if (toolName === 'ssh_exec' && customRules.denyPatterns.length > 0) {
     const cmd = String(args.command ?? '');
     for (const raw of customRules.denyPatterns) {
@@ -138,10 +161,11 @@ export function evaluateApproval(
         if (new RegExp(pat, 'i').test(cmd)) {
           return {
             autoApprove: false,
+            needsModelReview: false,
             risk: {
               level: 'destructive',
               isHighRisk: true,
-              reason: `命中自定义黑名单规则：/${pat}/`,
+              reason: `命中黑名单规则：/${pat}/`,
             },
           };
         }
@@ -151,38 +175,20 @@ export function evaluateApproval(
     }
   }
 
-  if (policy === 'auto') {
-    if (risk.level === 'destructive' || risk.isHighRisk) {
-      return {
-        autoApprove: Boolean(customRules.autoApproveDestructive),
-        risk,
-      };
-    }
-    return { autoApprove: true, risk };
+  // Allow all skips model safety review and individual prompts (except deny rules above)
+  if (policy === 'allow_all') {
+    return { autoApprove: true, needsModelReview: false, risk };
+  }
+
+  // Read-only SFTP tools are always allowed without prompting
+  if (READONLY_TOOLS.has(toolName)) {
+    return { autoApprove: true, needsModelReview: false, risk };
   }
 
   if (policy === 'manual') {
-    return { autoApprove: READONLY_TOOLS.has(toolName), risk };
+    return { autoApprove: false, needsModelReview: false, risk };
   }
 
-  // Custom policy: check allowPrefixes first (for non-destructive), then level toggle
-  if (
-    risk.level !== 'destructive' &&
-    toolName === 'ssh_exec' &&
-    customRules.allowPrefixes.length > 0
-  ) {
-    const cmd = String(args.command ?? '').trim();
-    const matchedAllow = customRules.allowPrefixes.some((prefix) => {
-      const p = prefix.trim();
-      return p.length > 0 && (cmd === p || cmd.startsWith(`${p} `));
-    });
-    if (matchedAllow) {
-      return { autoApprove: true, risk };
-    }
-  }
-
-  return {
-    autoApprove: Boolean(customRules.autoApproveLevels[risk.level]),
-    risk,
-  };
+  // Assisted: delegate eligible tool requests to the dedicated reviewer model
+  return { autoApprove: false, needsModelReview: true, risk };
 }

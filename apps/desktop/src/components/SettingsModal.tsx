@@ -31,7 +31,6 @@ import type {
   AiProviderConfig,
   AiSkill,
   ApprovalPolicy,
-  CommandRiskLevel,
 } from '@issh/core';
 import {
   PROVIDER_PRESETS,
@@ -39,7 +38,6 @@ import {
   type ProviderPreset,
 } from '../ai/settingsStore';
 import { fetchProviderModels, testModelLatency } from '../ai/aiClient';
-import { RISK_LEVEL_META } from '../ai/safetyGuard';
 import {
   exportUserProfile,
   importUserProfile,
@@ -112,14 +110,6 @@ interface SettingsModalProps {
   onUpdateChecked?: (info: UpdateCheckResult) => void;
   onClose: () => void;
 }
-
-const RISK_ORDER: CommandRiskLevel[] = [
-  'readonly',
-  'file_write',
-  'normal_exec',
-  'system_ops',
-  'destructive',
-];
 
 export function SettingsModal({
   open,
@@ -1257,18 +1247,18 @@ export function SettingsModal({
                     [
                       {
                         id: 'manual',
-                        title: 'Manual (手动审批)',
-                        desc: '除纯只读文件查询外，所有执行与修改均需点击确认',
+                        title: 'Manual',
+                        desc: '除只读文件工具外，所有命令与修改均需人工确认',
                       },
                       {
-                        id: 'custom',
-                        title: 'Custom (自定义分级)',
-                        desc: '按下方 5 级危险度与自定义白名单/黑名单精准放行',
+                        id: 'assisted',
+                        title: 'Assisted',
+                        desc: '由独立审核模型评估安全性，安全自动放行，其余询问确认',
                       },
                       {
-                        id: 'auto',
-                        title: 'Auto (高权限自动)',
-                        desc: '常规与系统操作自动放行；高危操作由下方开关控制',
+                        id: 'allow_all',
+                        title: 'Allow all',
+                        desc: '跳过模型评估与逐条确认，直接执行工具调用',
                       },
                     ] as Array<{ id: ApprovalPolicy; title: string; desc: string }>
                   ).map((item) => {
@@ -1295,206 +1285,88 @@ export function SettingsModal({
                   })}
                 </div>
 
-                {/* Mode-specific isolated panels: Manual / Custom / Auto are completely independent */}
-                {settings.approvalPolicy === 'manual' && (
-                  <div className="rounded-xl border border-white/10 bg-white/[0.02] p-4">
-                    <div className="mb-1 font-semibold text-white">
-                      Manual 模式规则（独立于 Custom / Auto）
-                    </div>
-                    <p className="mb-3 text-[11px] text-slate-400">
-                      最严格的审批策略：仅纯只读文件查询（查看目录、读文件、搜索内容）免打扰，所有终端命令与文件写入均需人工点击「允许」。
-                    </p>
-                    <div className="space-y-2">
-                      {RISK_ORDER.map((lvl) => {
-                        const meta = RISK_LEVEL_META[lvl];
-                        const isReadonly = lvl === 'readonly';
-                        return (
-                          <div
-                            key={lvl}
-                            className="flex items-center justify-between gap-3 rounded-lg border border-white/10 bg-[#090d14] px-3 py-2 opacity-80"
-                          >
-                            <div className="flex items-center gap-2">
-                              <span
-                                className={`rounded px-1.5 py-0.5 text-[10px] font-medium ${meta.badgeClass}`}
-                              >
-                                {meta.label}
-                              </span>
-                              <span className="text-[11px] text-slate-400">
-                                {meta.description}
-                              </span>
-                            </div>
-                            <span
-                              className={`shrink-0 rounded px-2 py-0.5 text-[10px] font-medium ${
-                                isReadonly
-                                  ? 'bg-emerald-500/15 text-emerald-300'
-                                  : 'bg-amber-500/15 text-amber-300'
-                              }`}
-                            >
-                              {isReadonly ? '只读工具自动 / 命令行需确认' : '必须人工确认'}
-                            </span>
-                          </div>
-                        );
-                      })}
-                    </div>
-                  </div>
-                )}
-
-                {settings.approvalPolicy === 'custom' && (
-                  <>
-                    <div className="rounded-xl border border-white/10 bg-white/[0.02] p-4">
+                {settings.approvalPolicy === 'assisted' && (
+                  <div className="space-y-3 rounded-xl border border-white/10 bg-white/[0.02] p-4">
+                    <div>
                       <div className="mb-1 font-semibold text-white">
-                        Custom 专属危险等级配置（仅对 Custom 模式生效）
+                        Assisted 审核模型
                       </div>
-                      <p className="mb-3 text-[11px] text-slate-400">
-                        自由勾选哪些危险等级在 Custom 模式下可以自动执行，不会影响 Manual 或 Auto 模式的设置。
+                      <p className="mb-2.5 text-[11px] text-slate-400">
+                        选择一个独立的快/低成本模型来审核工具请求。未单独指定时默认复用当前对话模型；超时或异常时自动转人工确认。
                       </p>
-                      <div className="space-y-2.5">
-                        {RISK_ORDER.map((lvl) => {
-                          const meta = RISK_LEVEL_META[lvl];
-                          const isDestructive = lvl === 'destructive';
-                          const checked = settings.customRules.autoApproveLevels[lvl];
+                      <select
+                        value={
+                          settings.assistedReviewerModel
+                            ? `${settings.assistedReviewerModel.providerId}::${settings.assistedReviewerModel.model}`
+                            : ''
+                        }
+                        onChange={(e) => {
+                          const v = e.target.value;
+                          if (!v) {
+                            onChangeSettings({ ...settings, assistedReviewerModel: undefined });
+                            return;
+                          }
+                          const idx = v.indexOf('::');
+                          const providerId = v.slice(0, idx);
+                          const model = v.slice(idx + 2);
+                          onChangeSettings({
+                            ...settings,
+                            assistedReviewerModel: { providerId, model },
+                          });
+                        }}
+                        className="w-full rounded-lg border border-white/10 bg-[#090d14] px-3 py-2 text-xs text-slate-200 outline-none focus:border-sky-500"
+                      >
+                        <option value="">跟随当前对话模型</option>
+                        {settings.providers.map((p) => {
+                          const models = p.models && p.models.length > 0 ? p.models : [p.model];
                           return (
-                            <label
-                              key={lvl}
-                              className="flex cursor-pointer items-start justify-between gap-3 rounded-lg border border-white/10 bg-[#090d14] p-2.5 hover:border-white/20"
-                            >
-                              <div>
-                                <div className="flex items-center gap-2">
-                                  <span
-                                    className={`rounded px-1.5 py-0.5 text-[10px] font-medium ${meta.badgeClass}`}
-                                  >
-                                    {meta.label}
-                                  </span>
-                                  {isDestructive && (
-                                    <span className="text-[10px] text-rose-400">
-                                      {checked
-                                        ? '⚠ 已在 Custom 模式下开启自动放行'
-                                        : '(默认拦截，勾选后仅在 Custom 下自动放行)'}
-                                    </span>
-                                  )}
-                                </div>
-                                <div className="mt-1 text-[11px] text-slate-400">
-                                  {meta.description}
-                                </div>
-                              </div>
-                              <input
-                                type="checkbox"
-                                checked={checked}
-                                onChange={(e) =>
-                                  onChangeSettings({
-                                    ...settings,
-                                    customRules: {
-                                      ...settings.customRules,
-                                      autoApproveLevels: {
-                                        ...settings.customRules.autoApproveLevels,
-                                        [lvl]: e.target.checked,
-                                      },
-                                    },
-                                  })
-                                }
-                                className="mt-1 h-4 w-4 accent-sky-500"
-                              />
-                            </label>
+                            <optgroup key={p.id} label={p.name}>
+                              {models.map((m) => (
+                                <option key={`${p.id}::${m}`} value={`${p.id}::${m}`}>
+                                  {p.name} / {m}
+                                </option>
+                              ))}
+                            </optgroup>
                           );
                         })}
-                      </div>
+                      </select>
                     </div>
 
                     <div>
                       <label className="mb-1 block text-slate-400">
-                        Custom 专属白名单命令前缀（每行一条，非高危命令直接自动放行）
+                        审核指令（可选，优先于默认审核准则）
                       </label>
                       <textarea
-                        rows={4}
-                        value={settings.customRules.allowPrefixes.join('\n')}
+                        rows={3}
+                        value={settings.assistedInstructions ?? ''}
                         onChange={(e) =>
                           onChangeSettings({
                             ...settings,
-                            customRules: {
-                              ...settings.customRules,
-                              allowPrefixes: e.target.value.split('\n'),
-                            },
+                            assistedInstructions: e.target.value,
                           })
                         }
-                        className="w-full rounded-lg border border-white/10 bg-[#090d14] p-2.5 font-mono text-[11px] text-slate-200 outline-none focus:border-sky-500"
+                        placeholder="例如：允许在 /tmp 下操作，但禁止重启生产服务或修改 /etc"
+                        className="w-full rounded-lg border border-white/10 bg-[#090d14] p-2.5 text-[11px] text-slate-200 outline-none focus:border-sky-500"
                       />
                     </div>
-                  </>
+                  </div>
                 )}
 
-                {settings.approvalPolicy === 'auto' && (
-                  <div className="rounded-xl border border-white/10 bg-white/[0.02] p-4">
-                    <div className="mb-1 font-semibold text-white">
-                      Auto 模式规则（仅对 Auto 模式生效，不影响 Custom）
-                    </div>
-                    <p className="mb-3 text-[11px] text-slate-400">
-                      Auto 模式下常规读写、命令与系统服务操作默认全自动执行；高危破坏性操作由下方独立开关控制。
-                    </p>
-                    <div className="space-y-2.5">
-                      {RISK_ORDER.map((lvl) => {
-                        const meta = RISK_LEVEL_META[lvl];
-                        const isDestructive = lvl === 'destructive';
-                        const checked = isDestructive
-                          ? Boolean(settings.customRules.autoApproveDestructive)
-                          : true;
-                        return (
-                          <label
-                            key={lvl}
-                            className={`flex items-start justify-between gap-3 rounded-lg border border-white/10 bg-[#090d14] p-2.5 ${
-                              isDestructive
-                                ? 'cursor-pointer hover:border-rose-500/40'
-                                : 'opacity-75'
-                            }`}
-                          >
-                            <div>
-                              <div className="flex items-center gap-2">
-                                <span
-                                  className={`rounded px-1.5 py-0.5 text-[10px] font-medium ${meta.badgeClass}`}
-                                >
-                                  {meta.label}
-                                </span>
-                                {isDestructive ? (
-                                  <span className="text-[10px] text-rose-400">
-                                    {checked
-                                      ? '⚠ 已在 Auto 模式下开启全自动放行（高风险）'
-                                      : '(默认拦截，勾选后仅在 Auto 下自动执行)'}
-                                  </span>
-                                ) : (
-                                  <span className="text-[10px] text-emerald-400">
-                                    Auto 模式默认自动放行
-                                  </span>
-                                )}
-                              </div>
-                              <div className="mt-1 text-[11px] text-slate-400">
-                                {meta.description}
-                              </div>
-                            </div>
-                            <input
-                              type="checkbox"
-                              checked={checked}
-                              disabled={!isDestructive}
-                              onChange={(e) => {
-                                if (!isDestructive) return;
-                                onChangeSettings({
-                                  ...settings,
-                                  customRules: {
-                                    ...settings.customRules,
-                                    autoApproveDestructive: e.target.checked,
-                                  },
-                                });
-                              }}
-                              className="mt-1 h-4 w-4 accent-rose-500 disabled:accent-emerald-500"
-                            />
-                          </label>
-                        );
-                      })}
-                    </div>
+                {settings.approvalPolicy === 'manual' && (
+                  <div className="rounded-xl border border-white/10 bg-white/[0.02] p-4 text-[11px] leading-relaxed text-slate-400">
+                    仅只读 SFTP 工具（`sftp_list`、`sftp_read`、`sftp_grep`）自动放行；其余命令与文件写入均需人工确认。在 `Autopilot` 模式下，需审批的调用会自动拒绝。
+                  </div>
+                )}
+
+                {settings.approvalPolicy === 'allow_all' && (
+                  <div className="rounded-xl border border-amber-500/30 bg-amber-500/10 p-4 text-[11px] leading-relaxed text-amber-200">
+                    跳过模型审核和逐条确认，直接执行所有工具调用。下方全局黑名单规则仍会生效。
                   </div>
                 )}
 
                 <div>
                   <label className="mb-1 block text-slate-400">
-                    全局黑名单正则（每行一条，在所有模式下强制弹窗确认）
+                    全局黑名单正则（每行一条，在所有模式下强制人工确认）
                   </label>
                   <textarea
                     rows={3}

@@ -12,9 +12,20 @@ const LEGACY_PROVIDER_KEY = 'issh.ai_provider.v1';
 export interface AiSettingsState {
   providers: AiProviderConfig[];
   activeModel: ActiveModelRef;
+  /** Optional dedicated model used by Assisted permission mode to review tool calls */
+  assistedReviewerModel?: ActiveModelRef;
+  /** Optional custom instructions guiding the Assisted reviewer model */
+  assistedInstructions?: string;
   skills: AiSkill[];
   approvalPolicy: ApprovalPolicy;
   customRules: CustomApprovalRules;
+}
+
+function normalizeApprovalPolicy(raw: unknown): ApprovalPolicy {
+  if (raw === 'manual' || raw === 'assisted' || raw === 'allow_all') return raw;
+  if (raw === 'auto') return 'allow_all';
+  if (raw === 'custom') return 'assisted';
+  return 'manual';
 }
 
 export const DEFAULT_CUSTOM_RULES: CustomApprovalRules = {
@@ -209,8 +220,10 @@ export function loadAiSettings(): AiSettingsState {
       return {
         providers,
         activeModel,
+        assistedReviewerModel: parsed.assistedReviewerModel,
+        assistedInstructions: parsed.assistedInstructions ?? '',
         skills: parsed.skills ?? DEFAULT_SKILLS,
-        approvalPolicy: parsed.approvalPolicy ?? 'manual',
+        approvalPolicy: normalizeApprovalPolicy(parsed.approvalPolicy),
         customRules: {
           ...DEFAULT_CUSTOM_RULES,
           ...(parsed.customRules ?? {}),
@@ -271,4 +284,19 @@ export function resolveActiveProvider(
     provider.model ||
     'deepseek-chat';
   return { provider: { ...provider, model }, model };
+}
+
+export function resolveAssistedReviewerProvider(
+  state: AiSettingsState
+): { provider: AiProviderConfig; model: string; isSeparate: boolean } {
+  const ref = state.assistedReviewerModel;
+  if (ref?.providerId) {
+    const found = state.providers.find((p) => p.id === ref.providerId);
+    if (found) {
+      const model = ref.model || found.models?.[0] || found.model || 'deepseek-chat';
+      return { provider: { ...found, model }, model, isSeparate: true };
+    }
+  }
+  const active = resolveActiveProvider(state);
+  return { ...active, isSeparate: false };
 }

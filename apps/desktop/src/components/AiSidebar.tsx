@@ -1,21 +1,30 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
+import { createPortal } from 'react-dom';
 import { marked } from 'marked';
 import {
+  AlertCircle,
   AlertTriangle,
   ArrowUp,
   Bot,
   Check,
+  CheckCircle2,
   ChevronDown,
+  ChevronLeft,
   ChevronRight,
+  ChevronUp,
+  Circle,
+  Code2,
   Copy,
   Edit2,
   ExternalLink,
   FileQuestion,
   History,
   List,
+  Loader2,
   MessageSquarePlus,
   PanelRight,
   Plus,
+  RotateCcw,
   Search,
   Server,
   Settings,
@@ -38,8 +47,13 @@ import {
   AGENT_TOOLS,
   PLAN_TOOLS,
   buildSystemPrompt,
-  executeAgentTool,
+  compactMessagesAutomatically,
+  computeFileDiff,
+  executeAgentToolWithDiff,
+  revertFileDiff,
+  reviewToolCallWithModel,
   streamChatCompletion,
+  type FileDiffPayload,
   type OpenAiMessage,
   type TerminalSnapshotContext,
 } from '../ai/aiClient';
@@ -49,6 +63,7 @@ import {
 } from '../ai/safetyGuard';
 import {
   resolveActiveProvider,
+  resolveAssistedReviewerProvider,
   type AiSettingsState,
 } from '../ai/settingsStore';
 import type { SettingsTab } from './SettingsModal';
@@ -68,6 +83,7 @@ interface ToolStepLog {
   args: Record<string, unknown>;
   status: 'running' | 'done' | 'error' | 'rejected';
   output?: string;
+  diff?: FileDiffPayload;
 }
 
 interface UiChatItem {
@@ -77,10 +93,16 @@ interface UiChatItem {
   steps?: ToolStepLog[];
 }
 
+interface AiTaskStep {
+  title: string;
+  status: 'pending' | 'in_progress' | 'done' | 'failed';
+}
+
 interface AiThread {
   id: string;
   title: string;
   messages: UiChatItem[];
+  tasks?: AiTaskStep[];
   updatedAt: number;
 }
 
@@ -117,6 +139,7 @@ interface PendingApproval {
   isHighRisk: boolean;
   riskReason?: string;
   editableCommand?: string;
+  previewDiff?: FileDiffPayload;
   resolve: (decision: { approved: boolean; editedArgs?: Record<string, unknown> }) => void;
 }
 
@@ -189,13 +212,387 @@ function MessageContent({
   );
 }
 
-function ToolStepCard({ step }: { step: ToolStepLog }) {
+function FileDiffView({
+  diff,
+  showHeader = true,
+}: {
+  diff: FileDiffPayload;
+  showHeader?: boolean;
+}) {
+  return (
+    <div className="overflow-hidden rounded-lg border border-white/10 bg-[#090d14] font-mono text-[10px]">
+      {showHeader && (
+        <div className="flex items-center justify-between gap-2 border-b border-white/10 bg-white/[0.03] px-2.5 py-1 text-[10px]">
+          <span className="truncate text-slate-300" title={diff.path}>
+            {diff.path}
+            {diff.isNewFile ? ' (新建)' : ''}
+          </span>
+          <span className="flex shrink-0 items-center gap-1.5">
+            {diff.added > 0 && <span className="text-emerald-400">+{diff.added}</span>}
+            {diff.removed > 0 && <span className="text-rose-400">-{diff.removed}</span>}
+          </span>
+        </div>
+      )}
+      {diff.hunkHeader && (
+        <div className="border-b border-white/5 bg-sky-500/[0.08] px-2.5 py-0.5 text-[10px] text-slate-400">
+          {diff.hunkHeader}
+        </div>
+      )}
+      <div className="max-h-72 overflow-auto py-0.5">
+        {diff.lines.map((line, i) => {
+          const lineNo = line.kind === 'del' ? line.oldLine : (line.newLine ?? line.oldLine);
+          return (
+            <div
+              key={i}
+              className={`flex whitespace-pre px-1.5 leading-4 ${
+                line.kind === 'add'
+                  ? 'bg-emerald-500/18 text-emerald-100'
+                  : line.kind === 'del'
+                    ? 'bg-rose-500/18 text-rose-100'
+                    : 'text-slate-400'
+              }`}
+            >
+              <span className="mr-1.5 w-7 shrink-0 select-none text-right text-[9px] text-slate-500">
+                {lineNo ?? ''}
+              </span>
+              <span className="mr-1.5 w-2.5 shrink-0 select-none opacity-80">
+                {line.kind === 'add' ? '+' : line.kind === 'del' ? '-' : ' '}
+              </span>
+              <span>{line.text || ' '}</span>
+            </div>
+          );
+        })}
+        {diff.truncated && (
+          <div className="px-2.5 py-1 text-[10px] text-slate-500">
+            ... diff 已截断（仅展示前部分改动）
+          </div>
+        )}
+      </div>
+    </div>
+  );
+}
+
+function ReviewChangesModal({
+  diffs,
+  onRevertDiff,
+  onClose,
+}: {
+  diffs: FileDiffPayload[];
+  onRevertDiff?: (diff: FileDiffPayload) => Promise<{ ok: boolean; message: string }>;
+  onClose: () => void;
+}) {
+  const [expanded, setExpanded] = useState<Record<string, boolean>>(() => {
+    const init: Record<string, boolean> = {};
+    diffs.forEach((d, idx) => {
+      init[`${d.path}-${idx}`] = idx < 3;
+    });
+    return init;
+  });
+  const [revertingKey, setRevertingKey] = useState<string | null>(null);
+  const [revertedKeys, setRevertedKeys] = useState<Record<string, boolean>>(() => {
+    const init: Record<string, boolean> = {};
+    diffs.forEach((d, idx) => {
+      if (d.reverted) init[`${d.path}-${idx}`] = true;
+    });
+    return init;
+  });
+  const [revertNotice, setRevertNotice] = useState<{ kind: 'ok' | 'err'; text: string } | null>(null);
+
+  const totalAdded = diffs.reduce((acc, d) => acc + d.added, 0);
+  const totalRemoved = diffs.reduce((acc, d) => acc + d.removed, 0);
+  const canRevertAny =
+    Boolean(onRevertDiff) &&
+    diffs.some((d, idx) => d.revertBeforeText !== undefined && !revertedKeys[`${d.path}-${idx}`]);
+
+  const handleRevertOne = async (d: FileDiffPayload, key: string) => {
+    if (!onRevertDiff || revertingKey) return;
+    setRevertingKey(key);
+    setRevertNotice(null);
+    try {
+      const res = await onRevertDiff(d);
+      if (res.ok) {
+        setRevertedKeys((prev) => ({ ...prev, [key]: true }));
+        setRevertNotice({ kind: 'ok', text: res.message });
+      } else {
+        setRevertNotice({ kind: 'err', text: res.message });
+      }
+    } catch (err) {
+      setRevertNotice({
+        kind: 'err',
+        text: err instanceof Error ? err.message : String(err),
+      });
+    } finally {
+      setRevertingKey(null);
+    }
+  };
+
+  const handleRevertAll = async () => {
+    if (!onRevertDiff || revertingKey) return;
+    setRevertingKey('__all__');
+    setRevertNotice(null);
+    let okCount = 0;
+    let errText = '';
+    for (let idx = diffs.length - 1; idx >= 0; idx -= 1) {
+      const d = diffs[idx];
+      const key = `${d.path}-${idx}`;
+      if (d.revertBeforeText === undefined || revertedKeys[key]) continue;
+      try {
+        const res = await onRevertDiff(d);
+        if (res.ok) {
+          okCount += 1;
+          setRevertedKeys((prev) => ({ ...prev, [key]: true }));
+        } else {
+          errText = res.message;
+        }
+      } catch (err) {
+        errText = err instanceof Error ? err.message : String(err);
+      }
+    }
+    setRevertingKey(null);
+    if (errText) {
+      setRevertNotice({ kind: 'err', text: `部分回滚失败：${errText}` });
+    } else if (okCount > 0) {
+      setRevertNotice({ kind: 'ok', text: `已回滚 ${okCount} 个文件改动` });
+    }
+  };
+
+  if (typeof document === 'undefined') return null;
+  return createPortal(
+    <div
+      onClick={onClose}
+      className="fixed inset-0 z-[170] flex items-center justify-center bg-black/75 p-0 backdrop-blur-sm sm:p-4"
+    >
+      <div
+        onClick={(e) => e.stopPropagation()}
+        className="flex h-full w-full flex-col overflow-hidden bg-[#0b1019] text-slate-100 sm:h-[85vh] sm:max-w-3xl sm:rounded-2xl sm:border sm:border-white/15 sm:shadow-2xl"
+      >
+        {/* Header */}
+        <div className="flex shrink-0 items-center justify-between border-b border-white/10 bg-[#0f1522] px-3 py-3 sm:px-4">
+          <div className="flex items-center gap-2.5">
+            <button
+              type="button"
+              onClick={onClose}
+              className="flex h-8 w-8 items-center justify-center rounded-full border border-white/10 bg-white/[0.04] text-slate-300 transition hover:bg-white/10 hover:text-white"
+            >
+              <ChevronLeft className="h-4 w-4" />
+            </button>
+            <h3 className="text-sm font-semibold text-white">Review Changes</h3>
+          </div>
+          <div className="flex items-center gap-2">
+            {canRevertAny && (
+              <button
+                type="button"
+                disabled={Boolean(revertingKey)}
+                onClick={() => void handleRevertAll()}
+                className="flex items-center gap-1 rounded-lg border border-rose-500/30 bg-rose-500/10 px-2.5 py-1.5 text-[11px] font-medium text-rose-300 transition hover:bg-rose-500/20 disabled:opacity-50"
+              >
+                {revertingKey === '__all__' ? (
+                  <Loader2 className="h-3 w-3 animate-spin" />
+                ) : (
+                  <RotateCcw className="h-3 w-3" />
+                )}
+                <span>全部回滚</span>
+              </button>
+            )}
+            <button
+              type="button"
+              onClick={onClose}
+              className="hidden rounded-lg p-1.5 text-slate-400 hover:bg-white/10 hover:text-white sm:inline-flex"
+            >
+              <X className="h-4 w-4" />
+            </button>
+          </div>
+        </div>
+
+        {/* Summary Bar */}
+        <div className="shrink-0 space-y-2 p-3 sm:p-4">
+          <div className="flex items-center justify-between rounded-xl border border-white/10 bg-[#111827] px-3.5 py-2.5 text-xs">
+            <span className="font-semibold text-white">
+              {diffs.length} {diffs.length === 1 ? 'file' : 'files'} changed
+            </span>
+            <span className="flex items-center gap-2 font-mono font-medium">
+              <span className="text-emerald-400">+{totalAdded}</span>
+              <span className="text-rose-400">-{totalRemoved}</span>
+            </span>
+          </div>
+          {revertNotice && (
+            <div
+              className={`rounded-lg border px-3 py-1.5 text-[11px] ${
+                revertNotice.kind === 'ok'
+                  ? 'border-emerald-500/30 bg-emerald-500/10 text-emerald-300'
+                  : 'border-rose-500/30 bg-rose-500/10 text-rose-300'
+              }`}
+            >
+              {revertNotice.text}
+            </div>
+          )}
+        </div>
+
+        {/* Per-file Collapsible Diff Cards */}
+        <div className="min-h-0 flex-1 space-y-3 overflow-y-auto px-3 pb-4 sm:px-4">
+          {diffs.map((d, idx) => {
+            const key = `${d.path}-${idx}`;
+            const isOpen = Boolean(expanded[key]);
+            const isReverted = Boolean(revertedKeys[key]);
+            const fileName = d.path.includes('/') ? d.path.slice(d.path.lastIndexOf('/') + 1) : d.path;
+            return (
+              <div
+                key={key}
+                className="overflow-hidden rounded-xl border border-white/10 bg-[#111827]"
+              >
+                <div className="flex items-center justify-between gap-2 px-3 py-2.5 hover:bg-white/[0.03]">
+                  <button
+                    type="button"
+                    onClick={() => setExpanded((prev) => ({ ...prev, [key]: !isOpen }))}
+                    className="min-w-0 flex-1 text-left"
+                  >
+                    <div className="flex flex-wrap items-center gap-2">
+                      <span className="truncate text-xs font-semibold text-white">{fileName}</span>
+                      <span
+                        className={`shrink-0 rounded px-1.5 py-0.5 text-[9px] font-semibold uppercase tracking-wide ${
+                          isReverted
+                            ? 'bg-amber-500/20 text-amber-300'
+                            : d.isNewFile
+                              ? 'bg-emerald-500/20 text-emerald-300'
+                              : 'bg-white/10 text-slate-300'
+                        }`}
+                      >
+                        {isReverted ? 'REVERTED' : d.isNewFile ? 'NEW' : 'MODIFIED'}
+                      </span>
+                    </div>
+                    <div className="mt-0.5 truncate font-mono text-[10px] text-slate-500">
+                      {d.path}
+                    </div>
+                  </button>
+                  <div className="flex shrink-0 items-center gap-2">
+                    {onRevertDiff && d.revertBeforeText !== undefined && !isReverted && (
+                      <button
+                        type="button"
+                        disabled={Boolean(revertingKey)}
+                        onClick={() => void handleRevertOne(d, key)}
+                        className="flex items-center gap-1 rounded-md border border-white/10 bg-white/[0.04] px-2 py-1 text-[10px] text-slate-300 transition hover:border-rose-500/35 hover:bg-rose-500/15 hover:text-rose-200 disabled:opacity-50"
+                        title="回滚此文件"
+                      >
+                        {revertingKey === key ? (
+                          <Loader2 className="h-3 w-3 animate-spin" />
+                        ) : (
+                          <RotateCcw className="h-3 w-3" />
+                        )}
+                        <span className="hidden sm:inline">回滚</span>
+                      </button>
+                    )}
+                    <button
+                      type="button"
+                      onClick={() => setExpanded((prev) => ({ ...prev, [key]: !isOpen }))}
+                      className="flex items-center gap-1.5 font-mono text-[11px] font-medium"
+                    >
+                      {d.added > 0 && <span className="text-emerald-400">+{d.added}</span>}
+                      {d.removed > 0 && <span className="text-rose-400">-{d.removed}</span>}
+                      {isOpen ? (
+                        <ChevronUp className="h-4 w-4 text-slate-400" />
+                      ) : (
+                        <ChevronDown className="h-4 w-4 text-slate-400" />
+                      )}
+                    </button>
+                  </div>
+                </div>
+                {isOpen && (
+                  <div className="border-t border-white/10">
+                    <FileDiffView diff={d} showHeader={false} />
+                  </div>
+                )}
+              </div>
+            );
+          })}
+        </div>
+      </div>
+    </div>,
+    document.body
+  );
+}
+
+function TaskCheckBar({ tasks }: { tasks: AiTaskStep[] }) {
   const [open, setOpen] = useState(false);
+  const doneCount = tasks.filter((t) => t.status === 'done').length;
+  const totalCount = tasks.length;
+  const hasActive = tasks.some((t) => t.status === 'in_progress');
+
+  return (
+    <div className="mb-2 overflow-hidden rounded-xl border border-white/10 bg-[#111827]/95 text-xs">
+      <button
+        type="button"
+        onClick={() => setOpen((v) => !v)}
+        className="flex w-full items-center justify-between gap-2 px-3 py-2 text-left hover:bg-white/[0.03]"
+      >
+        <div className="flex min-w-0 items-center gap-2">
+          {hasActive ? (
+            <Loader2 className="h-3.5 w-3.5 shrink-0 animate-spin text-sky-400" />
+          ) : doneCount === totalCount ? (
+            <CheckCircle2 className="h-3.5 w-3.5 shrink-0 text-emerald-400" />
+          ) : (
+            <Circle className="h-3.5 w-3.5 shrink-0 text-slate-400" />
+          )}
+          <span className="truncate font-medium text-slate-200">
+            {doneCount}/{totalCount} steps
+          </span>
+        </div>
+        <div className="flex shrink-0 items-center gap-1.5 text-[11px] text-slate-400">
+          <span>
+            {doneCount}/{totalCount}
+          </span>
+          {open ? <ChevronDown className="h-3.5 w-3.5" /> : <ChevronUp className="h-3.5 w-3.5" />}
+        </div>
+      </button>
+      {open && (
+        <div className="max-h-44 space-y-1.5 overflow-y-auto border-t border-white/10 px-3 py-2">
+          {tasks.map((task, idx) => (
+            <div key={idx} className="flex items-start gap-2 text-[11px]">
+              {task.status === 'done' ? (
+                <CheckCircle2 className="mt-0.5 h-3.5 w-3.5 shrink-0 text-emerald-400" />
+              ) : task.status === 'in_progress' ? (
+                <Loader2 className="mt-0.5 h-3.5 w-3.5 shrink-0 animate-spin text-sky-400" />
+              ) : task.status === 'failed' ? (
+                <AlertCircle className="mt-0.5 h-3.5 w-3.5 shrink-0 text-rose-400" />
+              ) : (
+                <Circle className="mt-0.5 h-3.5 w-3.5 shrink-0 text-slate-500" />
+              )}
+              <span
+                className={`min-w-0 truncate ${
+                  task.status === 'done'
+                    ? 'text-slate-400'
+                    : task.status === 'failed'
+                      ? 'text-rose-300'
+                      : task.status === 'in_progress'
+                        ? 'text-white'
+                        : 'text-slate-300'
+                }`}
+                title={task.title}
+              >
+                {task.title}
+              </span>
+            </div>
+          ))}
+        </div>
+      )}
+    </div>
+  );
+}
+
+function ToolStepCard({ step }: { step: ToolStepLog }) {
+  const [open, setOpen] = useState(
+    Boolean(step.diff) || (step.status === 'running' && step.name === 'ssh_exec' && Boolean(step.output))
+  );
   const targetPrefix = step.args.target ? `[${String(step.args.target)}] ` : '';
   const summary =
     step.name === 'ssh_exec'
       ? `${targetPrefix}${String(step.args.command ?? '')}`
       : `${targetPrefix}${String(step.args.path ?? step.args.pattern ?? '')}`;
+
+  useEffect(() => {
+    if (step.diff || (step.status === 'running' && step.name === 'ssh_exec' && step.output)) {
+      setOpen(true);
+    }
+  }, [step.diff, step.status, step.name, step.output]);
 
   return (
     <div className="rounded-lg border border-white/10 bg-[#090d14] text-[11px]">
@@ -214,30 +611,45 @@ function ToolStepCard({ step }: { step: ToolStepLog }) {
           <span className="shrink-0 font-mono text-violet-300">{step.name}</span>
           <span className="truncate font-mono text-slate-400">{summary}</span>
         </div>
-        <span
-          className={`shrink-0 rounded px-1.5 py-0.5 text-[10px] ${
-            step.status === 'running'
-              ? 'bg-sky-500/20 text-sky-300'
+        <div className="flex shrink-0 items-center gap-1.5">
+          {step.diff && (
+            <span className="flex items-center gap-1 font-mono text-[10px]">
+              {step.diff.added > 0 && <span className="text-emerald-400">+{step.diff.added}</span>}
+              {step.diff.removed > 0 && <span className="text-rose-400">-{step.diff.removed}</span>}
+            </span>
+          )}
+          <span
+            className={`shrink-0 rounded px-1.5 py-0.5 text-[10px] ${
+              step.status === 'running'
+                ? 'bg-sky-500/20 text-sky-300'
+                : step.status === 'done'
+                  ? 'bg-emerald-500/20 text-emerald-300'
+                  : step.status === 'rejected'
+                    ? 'bg-amber-500/20 text-amber-300'
+                    : 'bg-rose-500/20 text-rose-300'
+            }`}
+          >
+            {step.status === 'running'
+              ? '执行中'
               : step.status === 'done'
-                ? 'bg-emerald-500/20 text-emerald-300'
+                ? '完成'
                 : step.status === 'rejected'
-                  ? 'bg-amber-500/20 text-amber-300'
-                  : 'bg-rose-500/20 text-rose-300'
-          }`}
-        >
-          {step.status === 'running'
-            ? '执行中'
-            : step.status === 'done'
-              ? '完成'
-              : step.status === 'rejected'
-                ? '已拒绝'
-                : '失败'}
-        </span>
+                  ? '已拒绝'
+                  : '失败'}
+          </span>
+        </div>
       </button>
-      {open && step.output && (
-        <pre className="max-h-48 overflow-auto border-t border-white/10 p-2 font-mono text-[10px] text-slate-300">
-          {step.output}
-        </pre>
+      {open && step.diff ? (
+        <div className="border-t border-white/10 p-1.5">
+          <FileDiffView diff={step.diff} />
+        </div>
+      ) : (
+        open &&
+        step.output && (
+          <pre className="max-h-48 overflow-auto border-t border-white/10 p-2 font-mono text-[10px] text-slate-300">
+            {step.output}
+          </pre>
+        )
       )}
     </div>
   );
@@ -274,7 +686,8 @@ export function AiSidebar({
   onRedock,
   onClose,
 }: AiSidebarProps) {
-  const [aiMode, setAiMode] = useState<AiMode>('agent');
+  const [aiMode, setAiMode] = useState<AiMode>('interactive');
+  const [reviewDiffs, setReviewDiffs] = useState<FileDiffPayload[] | null>(null);
   const [threads, setThreads] = useState<AiThread[]>(loadThreads);
   const [activeThreadId, setActiveThreadId] = useState<string>(
     () => loadThreads()[0]?.id ?? ''
@@ -622,11 +1035,16 @@ export function AiSidebar({
     return targetContexts[0];
   };
 
-  const requestApproval = (
+  const requestApproval = async (
     toolName: string,
     targetLabel: string,
-    args: Record<string, unknown>
-  ): Promise<{ approved: boolean; editedArgs?: Record<string, unknown> }> => {
+    args: Record<string, unknown>,
+    options?: {
+      sessionId?: string;
+      userGoal?: string;
+      signal?: AbortSignal;
+    }
+  ): Promise<{ approved: boolean; editedArgs?: Record<string, unknown>; reason?: string }> => {
     const decision = evaluateApproval(
       settings.approvalPolicy,
       settings.customRules,
@@ -634,7 +1052,58 @@ export function AiSidebar({
       args
     );
     if (decision.autoApprove) {
-      return Promise.resolve({ approved: true });
+      return { approved: true };
+    }
+
+    // Copilot CLI behavior: in Autopilot + Manual, auto-deny unapproved calls instead of blocking
+    if (aiMode === 'autopilot' && settings.approvalPolicy === 'manual') {
+      return {
+        approved: false,
+        reason: 'Auto-denied in Autopilot mode with Manual permissions.',
+      };
+    }
+
+    let riskReason = decision.risk.reason;
+
+    if (decision.needsModelReview) {
+      const { provider: reviewerProvider } = resolveAssistedReviewerProvider(settings);
+      const review = await reviewToolCallWithModel(
+        reviewerProvider,
+        {
+          toolName,
+          targetName: targetLabel,
+          args,
+          userGoal: options?.userGoal,
+          customInstructions: settings.assistedInstructions,
+        },
+        options?.signal
+      );
+      if (review.decision === 'allow') {
+        return { approved: true, reason: review.reason };
+      }
+      riskReason = review.reason || riskReason;
+    }
+
+    // Build live diff preview for file edits/writes before executing
+    let previewDiff: FileDiffPayload | undefined;
+    if (toolName === 'sftp_edit') {
+      const path = String(args.path ?? '');
+      const oldText = String(args.old_text ?? '');
+      const newText = String(args.new_text ?? '');
+      previewDiff = computeFileDiff(path, oldText, newText);
+    } else if (toolName === 'sftp_write') {
+      const path = String(args.path ?? '');
+      const content = String(args.content ?? '');
+      let beforeText: string | null = null;
+      if (options?.sessionId) {
+        try {
+          const existing = await transport.sftpRead(options.sessionId, path);
+          if (existing.text !== null) beforeText = existing.text;
+        } catch {
+          beforeText = null;
+        }
+      }
+      previewDiff = computeFileDiff(path, beforeText, content);
     }
 
     return new Promise((resolve) => {
@@ -644,9 +1113,10 @@ export function AiSidebar({
         riskLevel: decision.risk.level,
         args,
         isHighRisk: decision.risk.isHighRisk,
-        riskReason: decision.risk.reason,
+        riskReason,
         editableCommand:
           toolName === 'ssh_exec' ? String(args.command ?? '') : undefined,
+        previewDiff,
         resolve,
       });
     });
@@ -663,7 +1133,7 @@ export function AiSidebar({
       onOpenSettings('providers');
       return;
     }
-    if (aiMode === 'agent' && targetContexts.length === 0) {
+    if (aiMode === 'autopilot' && targetContexts.length === 0) {
       updateActiveMessages(
         (prev) => [
           ...prev,
@@ -671,7 +1141,7 @@ export function AiSidebar({
           {
             id: crypto.randomUUID(),
             role: 'assistant',
-            content: 'Agent 模式需要至少连接并勾选一台 SSH 主机（点击输入框左下角 `+` 选择主机）。',
+            content: 'Autopilot 模式需要至少连接并勾选一台 SSH 主机（点击输入框左下角 `+` 选择主机）。',
           },
         ],
         text
@@ -713,19 +1183,20 @@ export function AiSidebar({
     ];
 
     try {
-      const maxLoops = aiMode === 'ask' ? 1 : 25;
+      const maxLoops = aiMode === 'autopilot' ? 40 : 25;
       for (let stepIdx = 0; stepIdx < maxLoops; stepIdx++) {
         let streamedText = '';
+        const compactedMessages = compactMessagesAutomatically(apiMessages);
         const { content, toolCalls } = await streamChatCompletion(
           activeProvider,
-          apiMessages,
+          compactedMessages,
           {
             tools:
-              aiMode === 'agent'
-                ? AGENT_TOOLS
-                : aiMode === 'plan' && targetContexts.length > 0
+              targetContexts.length === 0
+                ? undefined
+                : aiMode === 'plan'
                   ? PLAN_TOOLS
-                  : undefined,
+                  : AGENT_TOOLS,
             signal: abort.signal,
             onDeltaText: (delta) => {
               streamedText += delta;
@@ -738,7 +1209,7 @@ export function AiSidebar({
           }
         );
 
-        if (toolCalls.length === 0 || aiMode === 'ask') {
+        if (toolCalls.length === 0) {
           break;
         }
 
@@ -787,6 +1258,36 @@ export function AiSidebar({
             }
           }
 
+          if (tc.function.name === 'update_tasks') {
+            const rawTasks = Array.isArray(parsedArgs.tasks) ? parsedArgs.tasks : [];
+            const nextTasks: AiTaskStep[] = rawTasks
+              .filter((item): item is Record<string, unknown> => Boolean(item && typeof item === 'object'))
+              .map((item) => {
+                const rawStatus = String(item.status ?? 'pending');
+                const status: AiTaskStep['status'] =
+                  rawStatus === 'done' || rawStatus === 'in_progress' || rawStatus === 'failed'
+                    ? rawStatus
+                    : 'pending';
+                return {
+                  title: String(item.title ?? '').trim() || 'Step',
+                  status,
+                };
+              });
+            setThreads((prev) =>
+              prev.map((t) =>
+                t.id === activeThreadId
+                  ? { ...t, tasks: nextTasks, updatedAt: Date.now() }
+                  : t
+              )
+            );
+            apiMessages.push({
+              role: 'tool',
+              tool_call_id: tc.id,
+              content: `Updated task checklist (${nextTasks.filter((t) => t.status === 'done').length}/${nextTasks.length} done).`,
+            });
+            continue;
+          }
+
           const stepLogId = tc.id;
           updateActiveMessages((prev) =>
             prev.map((m) =>
@@ -810,10 +1311,15 @@ export function AiSidebar({
           const decision = await requestApproval(
             tc.function.name,
             targetCtx.targetName,
-            parsedArgs
+            parsedArgs,
+            {
+              sessionId: targetCtx.sessionId,
+              userGoal: text,
+              signal: abort.signal,
+            }
           );
           if (!decision.approved) {
-            const rejectMsg = 'User rejected this tool execution.';
+            const rejectMsg = decision.reason || 'User rejected this tool execution.';
             updateActiveMessages((prev) =>
               prev.map((m) =>
                 m.id === assistantId
@@ -838,12 +1344,36 @@ export function AiSidebar({
 
           const finalArgs = decision.editedArgs ?? parsedArgs;
           try {
-            const toolOutput = await executeAgentTool(
+            let liveOutput = '';
+            const { output: toolOutput, diff } = await executeAgentToolWithDiff(
               transport,
               targetCtx.sessionId,
               targetCtx.cwd,
               tc.function.name,
-              finalArgs
+              finalArgs,
+              {
+                signal: abort.signal,
+                onStreamChunk:
+                  tc.function.name === 'ssh_exec'
+                    ? (chunk) => {
+                        liveOutput = (liveOutput + chunk).slice(-8000);
+                        updateActiveMessages((prev) =>
+                          prev.map((m) =>
+                            m.id === assistantId
+                              ? {
+                                  ...m,
+                                  steps: m.steps?.map((s) =>
+                                    s.id === stepLogId
+                                      ? { ...s, output: liveOutput }
+                                      : s
+                                  ),
+                                }
+                              : m
+                          )
+                        );
+                      }
+                    : undefined,
+              }
             );
             updateActiveMessages((prev) =>
               prev.map((m) =>
@@ -852,7 +1382,7 @@ export function AiSidebar({
                       ...m,
                       steps: m.steps?.map((s) =>
                         s.id === stepLogId
-                          ? { ...s, args: finalArgs, status: 'done', output: toolOutput }
+                          ? { ...s, args: finalArgs, status: 'done', output: toolOutput, diff }
                           : s
                       ),
                     }
@@ -919,8 +1449,8 @@ export function AiSidebar({
 
   const policyLabel: Record<ApprovalPolicy, string> = {
     manual: 'Manual',
-    custom: 'Custom',
-    auto: 'Auto',
+    assisted: 'Assisted',
+    allow_all: 'Allow all',
   };
 
   const containerStyle = standalone
@@ -1195,6 +1725,37 @@ export function AiSidebar({
                       activeThread.messages[activeThread.messages.length - 1]?.id ? (
                     <span className="animate-pulse text-slate-400">思考中...</span>
                   ) : null}
+                  {(() => {
+                    const msgDiffs = (m.steps ?? [])
+                      .map((s) => s.diff)
+                      .filter((d): d is FileDiffPayload => Boolean(d));
+                    if (msgDiffs.length === 0) return null;
+                    const added = msgDiffs.reduce((acc, d) => acc + d.added, 0);
+                    const removed = msgDiffs.reduce((acc, d) => acc + d.removed, 0);
+                    return (
+                      <button
+                        type="button"
+                        onClick={() => setReviewDiffs(msgDiffs)}
+                        className="mt-1 flex w-full items-center justify-between gap-2.5 rounded-xl border border-white/10 bg-[#111827] px-3 py-2 text-left transition hover:border-white/20 hover:bg-[#161f33]"
+                      >
+                        <div className="flex min-w-0 items-center gap-2.5">
+                          <span className="flex h-8 w-8 shrink-0 items-center justify-center rounded-lg border border-white/10 bg-white/[0.04] text-slate-300">
+                            <Code2 className="h-4 w-4" />
+                          </span>
+                          <div className="min-w-0">
+                            <div className="truncate text-xs font-semibold text-white">
+                              {msgDiffs.length} {msgDiffs.length === 1 ? 'file' : 'files'} changed
+                            </div>
+                            <div className="mt-0.5 flex items-center gap-1.5 font-mono text-[11px]">
+                              <span className="text-emerald-400">+{added}</span>
+                              <span className="text-rose-400">-{removed}</span>
+                            </div>
+                          </div>
+                        </div>
+                        <ChevronRight className="h-4 w-4 shrink-0 text-slate-400" />
+                      </button>
+                    );
+                  })()}
                 </div>
               )}
             </div>
@@ -1252,6 +1813,10 @@ export function AiSidebar({
               }
               className="mb-2 w-full rounded border border-white/15 bg-[#090d14] p-2 font-mono text-[11px] text-slate-200 outline-none focus:border-sky-500"
             />
+          ) : pendingApproval.previewDiff ? (
+            <div className="mb-2">
+              <FileDiffView diff={pendingApproval.previewDiff} />
+            </div>
           ) : (
             <pre className="mb-2 max-h-24 overflow-auto rounded bg-[#090d14] p-2 font-mono text-[10px] text-slate-300">
               {JSON.stringify(pendingApproval.args, null, 2)}
@@ -1340,6 +1905,11 @@ export function AiSidebar({
           ))}
         </div>
 
+        {/* Task Check Bar (X/Y steps) */}
+        {activeThread.tasks && activeThread.tasks.length > 0 && (
+          <TaskCheckBar tasks={activeThread.tasks} />
+        )}
+
         {/* Composer Box */}
         <div className="rounded-xl border border-white/15 bg-[#090d14] p-2 focus-within:border-sky-500/60">
           <textarea
@@ -1353,11 +1923,11 @@ export function AiSidebar({
               }
             }}
             placeholder={
-              aiMode === 'ask'
-                ? '提问、分析报错或生成跨机命令 (Enter 发送)...'
-                : aiMode === 'plan'
-                  ? '描述目标，生成分步实施与排查规划 (Enter 发送)...'
-                  : '下达任务：写项目、改配置或跨主机联调...'
+              aiMode === 'plan'
+                ? '描述目标，生成分步实施与排查规划 (Enter 发送)...'
+                : aiMode === 'autopilot'
+                  ? '下达明确目标，自动连续执行至完成...'
+                  : '提问、修改代码或操作服务器 (Enter 发送)...'
             }
             className="w-full resize-none bg-transparent px-1 py-0.5 text-xs text-slate-200 outline-none placeholder:text-slate-500"
           />
@@ -1525,7 +2095,7 @@ export function AiSidebar({
                 )}
               </div>
 
-              {/* Mode Selector Pill (Agent / Ask / Plan) */}
+              {/* Mode Selector Pill (Interactive / Plan / Autopilot) */}
               <div className="relative" data-ai-popover>
                 <button
                   type="button"
@@ -1537,7 +2107,7 @@ export function AiSidebar({
                   }}
                   className="flex items-center gap-1 rounded-md px-2 py-1 text-[11px] text-slate-300 transition hover:bg-white/10"
                 >
-                  {aiMode === 'agent' ? (
+                  {aiMode === 'autopilot' ? (
                     <Bot className="h-3.5 w-3.5 text-violet-400" />
                   ) : aiMode === 'plan' ? (
                     <List className="h-3.5 w-3.5 text-emerald-400" />
@@ -1545,43 +2115,31 @@ export function AiSidebar({
                     <FileQuestion className="h-3.5 w-3.5 text-sky-400" />
                   )}
                   <span>
-                    {aiMode === 'agent' ? 'Agent' : aiMode === 'plan' ? 'Plan' : 'Ask'}
+                    {aiMode === 'autopilot'
+                      ? 'Autopilot'
+                      : aiMode === 'plan'
+                        ? 'Plan'
+                        : 'Interactive'}
                   </span>
                   <ChevronDown className="h-3 w-3 text-slate-500" />
                 </button>
                 {modeMenuOpen && (
-                  <div className="absolute bottom-8 left-0 z-40 w-32 rounded-xl border border-white/15 bg-[#111827] p-1 shadow-2xl">
+                  <div className="absolute bottom-8 left-0 z-40 w-36 rounded-xl border border-white/15 bg-[#111827] p-1 shadow-2xl">
                     <button
                       type="button"
                       onClick={() => {
-                        setAiMode('agent');
+                        setAiMode('interactive');
                         setModeMenuOpen(false);
                       }}
                       className={`flex w-full items-center justify-between rounded-lg px-2.5 py-1.5 text-left hover:bg-white/10 ${
-                        aiMode === 'agent' ? 'bg-white/10' : ''
-                      }`}
-                    >
-                      <span className="flex items-center gap-2 font-medium text-violet-300">
-                        <Bot className="h-3.5 w-3.5" />
-                        <span>Agent</span>
-                      </span>
-                      {aiMode === 'agent' && <Check className="h-3 w-3 text-violet-400" />}
-                    </button>
-                    <button
-                      type="button"
-                      onClick={() => {
-                        setAiMode('ask');
-                        setModeMenuOpen(false);
-                      }}
-                      className={`flex w-full items-center justify-between rounded-lg px-2.5 py-1.5 text-left hover:bg-white/10 ${
-                        aiMode === 'ask' ? 'bg-white/10' : ''
+                        aiMode === 'interactive' ? 'bg-white/10' : ''
                       }`}
                     >
                       <span className="flex items-center gap-2 font-medium text-sky-300">
                         <FileQuestion className="h-3.5 w-3.5" />
-                        <span>Ask</span>
+                        <span>Interactive</span>
                       </span>
-                      {aiMode === 'ask' && <Check className="h-3 w-3 text-sky-400" />}
+                      {aiMode === 'interactive' && <Check className="h-3 w-3 text-sky-400" />}
                     </button>
                     <button
                       type="button"
@@ -1599,66 +2157,80 @@ export function AiSidebar({
                       </span>
                       {aiMode === 'plan' && <Check className="h-3 w-3 text-emerald-400" />}
                     </button>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setAiMode('autopilot');
+                        setModeMenuOpen(false);
+                      }}
+                      className={`flex w-full items-center justify-between rounded-lg px-2.5 py-1.5 text-left hover:bg-white/10 ${
+                        aiMode === 'autopilot' ? 'bg-white/10' : ''
+                      }`}
+                    >
+                      <span className="flex items-center gap-2 font-medium text-violet-300">
+                        <Bot className="h-3.5 w-3.5" />
+                        <span>Autopilot</span>
+                      </span>
+                      {aiMode === 'autopilot' && <Check className="h-3 w-3 text-violet-400" />}
+                    </button>
                   </div>
                 )}
               </div>
 
-              {/* Permission Selector Pill (Manual / Custom / Auto) */}
-              {aiMode === 'agent' && (
-                <div className="relative" data-ai-popover>
-                  <button
-                    type="button"
-                    onClick={() => {
-                      setPermMenuOpen((v) => !v);
-                      setAttachOpen(false);
-                      setModeMenuOpen(false);
-                      setModelMenuOpen(false);
-                    }}
-                    className="flex items-center gap-1 rounded-md px-2 py-1 text-[11px] text-slate-400 transition hover:bg-white/10 hover:text-slate-200"
-                    title="执行审批策略"
-                  >
-                    <ShieldCheck className="h-3 w-3 text-emerald-400" />
-                    <span>{policyLabel[settings.approvalPolicy]}</span>
-                    <ChevronDown className="h-3 w-3 text-slate-500" />
-                  </button>
+              {/* Permission Selector Pill (Manual / Assisted / Allow all) */}
+              <div className="relative" data-ai-popover>
+                <button
+                  type="button"
+                  onClick={() => {
+                    setPermMenuOpen((v) => !v);
+                    setAttachOpen(false);
+                    setModeMenuOpen(false);
+                    setModelMenuOpen(false);
+                  }}
+                  className="flex items-center gap-1 rounded-md px-2 py-1 text-[11px] text-slate-400 transition hover:bg-white/10 hover:text-slate-200"
+                  title="权限级别"
+                >
+                  <ShieldCheck className="h-3 w-3 text-emerald-400" />
+                  <span>{policyLabel[settings.approvalPolicy]}</span>
+                  <ChevronDown className="h-3 w-3 text-slate-500" />
+                </button>
 
-                  {permMenuOpen && (
-                    <div className="absolute bottom-8 left-0 z-40 w-36 rounded-xl border border-white/15 bg-[#111827] p-1 shadow-2xl">
-                      {(['manual', 'custom', 'auto'] as ApprovalPolicy[]).map((p) => (
-                        <button
-                          key={p}
-                          type="button"
-                          onClick={() => {
-                            onChangeSettings({ ...settings, approvalPolicy: p });
-                            setPermMenuOpen(false);
-                          }}
-                          className={`flex w-full items-center justify-between rounded-lg px-2.5 py-1.5 text-left hover:bg-white/10 ${
-                            settings.approvalPolicy === p
-                              ? 'bg-white/10 text-white'
-                              : 'text-slate-300'
-                          }`}
-                        >
-                          <span>{policyLabel[p]}</span>
-                          {settings.approvalPolicy === p && (
-                            <Check className="h-3 w-3 text-sky-400" />
-                          )}
-                        </button>
-                      ))}
-                      <div className="my-1 border-t border-white/10" />
+                {permMenuOpen && (
+                  <div className="absolute bottom-8 left-0 z-40 w-36 rounded-xl border border-white/15 bg-[#111827] p-1 shadow-2xl">
+                    {(['manual', 'assisted', 'allow_all'] as ApprovalPolicy[]).map((p) => (
                       <button
+                        key={p}
                         type="button"
                         onClick={() => {
+                          onChangeSettings({ ...settings, approvalPolicy: p });
                           setPermMenuOpen(false);
-                          onOpenSettings('permissions');
                         }}
-                        className="w-full rounded-lg px-2.5 py-1 text-left text-[10px] text-sky-400 hover:bg-white/10"
+                        className={`flex w-full items-center justify-between rounded-lg px-2.5 py-1.5 text-left hover:bg-white/10 ${
+                          settings.approvalPolicy === p
+                            ? 'bg-white/10 text-white'
+                            : 'text-slate-300'
+                        }`}
                       >
-                        配置 Custom 分级规则...
+                        <span>{policyLabel[p]}</span>
+                        {settings.approvalPolicy === p && (
+                          <Check className="h-3 w-3 text-sky-400" />
+                        )}
                       </button>
-                    </div>
-                  )}
-                </div>
-              )}
+                    ))}
+                    <div className="my-1 border-t border-white/10" />
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setPermMenuOpen(false);
+                        onOpenSettings('permissions');
+                      }}
+                      className="w-full rounded-lg px-2.5 py-1 text-left text-[10px] text-sky-400 hover:bg-white/10"
+                    >
+                      权限与审核模型设置...
+                    </button>
+                  </div>
+                )}
+              </div>
             </div>
 
             {/* Right controls: Model Picker + Send/Stop */}
@@ -1775,6 +2347,39 @@ export function AiSidebar({
             />
           </svg>
         </div>
+      )}
+      {reviewDiffs && (
+        <ReviewChangesModal
+          diffs={reviewDiffs}
+          onRevertDiff={async (diff) => {
+            const res = await revertFileDiff(transport, activeSessionId, diff);
+            if (res.ok) {
+              updateActiveMessages((prev) =>
+                prev.map((m) => ({
+                  ...m,
+                  steps: m.steps?.map((s) =>
+                    s.diff &&
+                    s.diff.path === diff.path &&
+                    s.diff.hunkHeader === diff.hunkHeader
+                      ? { ...s, diff: { ...s.diff, reverted: true } }
+                      : s
+                  ),
+                }))
+              );
+              setReviewDiffs((prev) =>
+                prev
+                  ? prev.map((d) =>
+                      d.path === diff.path && d.hunkHeader === diff.hunkHeader
+                        ? { ...d, reverted: true }
+                        : d
+                    )
+                  : null
+              );
+            }
+            return res;
+          }}
+          onClose={() => setReviewDiffs(null)}
+        />
       )}
     </aside>
   );
