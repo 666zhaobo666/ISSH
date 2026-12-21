@@ -46,6 +46,7 @@ import type { AppSshTransport } from '../transport';
 import {
   addUserToDockerGroup,
   buildElevatedExec,
+  deriveComposeProjectsFromContainers,
   formatPullCount,
   getDockerHubUrl,
   grantUserPermissions,
@@ -426,11 +427,15 @@ export function DockerManagerPane({
           return env;
         }
 
-        const [rawContainers, projects, networks] = await Promise.all([
+        const [rawContainers, rawProjects, networks] = await Promise.all([
           listContainers(transport, tab.sessionId, env.cmdPrefix, true),
           listComposeProjects(transport, tab.sessionId, env.cmdPrefix),
           listNetworks(transport, tab.sessionId, env.cmdPrefix),
         ]);
+        const projects =
+          rawProjects.length > 0
+            ? rawProjects
+            : deriveComposeProjectsFromContainers(rawContainers);
         const images = await listImages(transport, tab.sessionId, env.cmdPrefix, rawContainers);
 
         const now = Date.now();

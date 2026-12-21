@@ -100,6 +100,7 @@ export interface DockerContainerInfo {
   status: string; // e.g. "Up 3 days", "Exited (1) 2 hours ago"
   ports: string;
   project?: string;
+  composeConfigFiles?: string;
   createdAt: string;
   cpuPercent: number;
   memUsage: string;
@@ -626,9 +627,22 @@ ${statsPart}`;
     const cleanName = (c.Names || '').replace(/^\//, '');
     const st = statsMap.get(cleanName) ?? statsMap.get((c.ID || '').slice(0, 12));
     let project: string | undefined;
+    let composeConfigFiles: string | undefined;
     if (c.Labels) {
-      const m = c.Labels.match(/com\.docker\.compose\.project=([^,]+)/);
-      if (m) project = m[1];
+      const m = c.Labels.match(/(?:^|,)com\.docker\.compose\.project=([^,]+)/);
+      if (m) project = m[1].trim();
+      const cfMatch = c.Labels.match(
+        /(?:^|,)com\.docker\.compose\.project\.config_files=([^,]+(?:,(?!com\.)[^,]+)*)/
+      );
+      if (cfMatch) {
+        composeConfigFiles = cfMatch[1].trim();
+      } else {
+        const wdMatch = c.Labels.match(/(?:^|,)com\.docker\.compose\.project\.working_dir=([^,]+)/);
+        if (wdMatch && wdMatch[1].trim()) {
+          const wd = wdMatch[1].trim().replace(/\/+$/, '');
+          composeConfigFiles = wd ? `${wd}/docker-compose.yml` : undefined;
+        }
+      }
     }
     const netBytes = parseNetIoBytes(st?.NetIO || '');
     return {
@@ -639,6 +653,7 @@ ${statsPart}`;
       status: c.Status || '',
       ports: c.Ports || '',
       project,
+      composeConfigFiles,
       createdAt: c.CreatedAt || '',
       cpuPercent: parsePercent(st?.CPUPerc),
       memUsage: st?.MemUsage ? st.MemUsage.split('/')[0].trim() : '',
@@ -646,6 +661,78 @@ ${statsPart}`;
       netIo: st?.NetIO || '',
       netRxTotalBytes: netBytes.rx,
       netTxTotalBytes: netBytes.tx,
+    };
+  });
+}
+
+/**
+ * Fallback for hosts with only docker-compose v1 (or without `docker compose ls --format json`):
+ * reconstructs Compose projects from container labels.
+ */
+export function deriveComposeProjectsFromContainers(
+  containers: DockerContainerInfo[]
+): DockerComposeProject[] {
+  const byProject = new Map<
+    string,
+    {
+      configFiles: string;
+      total: number;
+      running: number;
+      restarting: number;
+      exited: number;
+      paused: number;
+      created: number;
+      failed: boolean;
+    }
+  >();
+
+  for (const c of containers) {
+    if (!c.project) continue;
+    let entry = byProject.get(c.project);
+    if (!entry) {
+      entry = {
+        configFiles: '',
+        total: 0,
+        running: 0,
+        restarting: 0,
+        exited: 0,
+        paused: 0,
+        created: 0,
+        failed: false,
+      };
+      byProject.set(c.project, entry);
+    }
+    if (!entry.configFiles && c.composeConfigFiles) {
+      entry.configFiles = c.composeConfigFiles;
+    }
+    entry.total += 1;
+    const st = (c.state || '').toLowerCase();
+    if (st === 'running') entry.running += 1;
+    else if (st === 'restarting') {
+      entry.restarting += 1;
+      entry.failed = true;
+    } else if (st === 'paused') entry.paused += 1;
+    else if (st === 'created') entry.created += 1;
+    else {
+      entry.exited += 1;
+      if (st === 'dead') entry.failed = true;
+    }
+  }
+
+  return Array.from(byProject.entries()).map(([name, info]) => {
+    const parts: string[] = [];
+    if (info.running > 0) parts.push(`running(${info.running})`);
+    if (info.restarting > 0) parts.push(`restarting(${info.restarting})`);
+    if (info.paused > 0) parts.push(`paused(${info.paused})`);
+    if (info.created > 0) parts.push(`created(${info.created})`);
+    if (info.exited > 0) parts.push(`exited(${info.exited})`);
+    return {
+      name,
+      status: parts.join(', ') || 'unknown',
+      configFiles: info.configFiles,
+      containerCount: info.total,
+      running: info.running > 0 || info.restarting > 0,
+      failed: info.failed,
     };
   });
 }
