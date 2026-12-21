@@ -354,13 +354,25 @@ export async function probeDockerEnv(
 
   const elevatedBranch =
     auth?.kind === 'sudo'
-      ? `elif printf '%s\\n' ${shQuote(auth.password)} | sudo -S -p '' docker info --format '{{.ServerVersion}}|{{.DockerRootDir}}' >"/tmp/.issh_dinfo_$$" 2>"/tmp/.issh_derr3_$$"; then
-  echo "__PREFIX__=__SUDO_PW__"
-  echo "__INFO__=$(cat "/tmp/.issh_dinfo_$$")"`
+      ? `if [ -z "$__FOUND__" ]; then
+  _d_out="$(printf '%s\\n' ${shQuote(auth.password)} | sudo -S -p '' docker info --format '{{.ServerVersion}}|{{.DockerRootDir}}' 2>"/tmp/.issh_derr3_$$")"
+  _d_rc=$?
+  if [ "$_d_rc" -eq 0 ] && [ -n "\${_d_out%%|*}" ]; then
+    __FOUND__=1
+    echo "__PREFIX__=__SUDO_PW__"
+    echo "__INFO__=$_d_out"
+  fi
+fi`
       : auth?.kind === 'su'
-        ? `elif command -v python3 >/dev/null 2>&1 && ${buildSuExec("docker info --format '{{.ServerVersion}}|{{.DockerRootDir}}'", auth.password)} >"/tmp/.issh_dinfo_$$" 2>"/tmp/.issh_derr3_$$"; then
-  echo "__PREFIX__=__SU_PW__"
-  echo "__INFO__=$(cat "/tmp/.issh_dinfo_$$")"`
+        ? `if [ -z "$__FOUND__" ] && command -v python3 >/dev/null 2>&1; then
+  _d_out="$(${buildSuExec("docker info --format '{{.ServerVersion}}|{{.DockerRootDir}}'", auth.password)} 2>"/tmp/.issh_derr3_$$")"
+  _d_rc=$?
+  if [ "$_d_rc" -eq 0 ] && [ -n "\${_d_out%%|*}" ]; then
+    __FOUND__=1
+    echo "__PREFIX__=__SU_PW__"
+    echo "__INFO__=$_d_out"
+  fi
+fi`
         : '';
 
   const suAvailCheck =
@@ -389,20 +401,31 @@ if command -v systemctl >/dev/null 2>&1; then
 else
   echo "__SYS_HAS_SYSTEMD__=0"
 fi
-if docker info --format '{{.ServerVersion}}|{{.DockerRootDir}}' >"/tmp/.issh_dinfo_$$" 2>"/tmp/.issh_derr1_$$"; then
+__FOUND__=""
+_d_out="$(docker info --format '{{.ServerVersion}}|{{.DockerRootDir}}' 2>"/tmp/.issh_derr1_$$")"
+_d_rc=$?
+if [ "$_d_rc" -eq 0 ] && [ -n "\${_d_out%%|*}" ]; then
+  __FOUND__=1
   echo "__PREFIX__=docker"
-  echo "__INFO__=$(cat "/tmp/.issh_dinfo_$$")"
-elif sudo -n docker info --format '{{.ServerVersion}}|{{.DockerRootDir}}' >"/tmp/.issh_dinfo_$$" 2>"/tmp/.issh_derr2_$$"; then
-  echo "__PREFIX__=sudo -n docker"
-  echo "__INFO__=$(cat "/tmp/.issh_dinfo_$$")"
+  echo "__INFO__=$_d_out"
+fi
+if [ -z "$__FOUND__" ]; then
+  _d_out="$(sudo -n docker info --format '{{.ServerVersion}}|{{.DockerRootDir}}' 2>"/tmp/.issh_derr2_$$")"
+  _d_rc=$?
+  if [ "$_d_rc" -eq 0 ] && [ -n "\${_d_out%%|*}" ]; then
+    __FOUND__=1
+    echo "__PREFIX__=sudo -n docker"
+    echo "__INFO__=$_d_out"
+  fi
+fi
 ${elevatedBranch}
-else
+if [ -z "$__FOUND__" ]; then
   echo "__PREFIX__=docker"
   echo "__ERR1__=$(tr '\\n' ' ' < "/tmp/.issh_derr1_$$" 2>/dev/null)"
   echo "__ERR2__=$(tr '\\n' ' ' < "/tmp/.issh_derr2_$$" 2>/dev/null)"
   echo "__ERR3__=$(tr '\\n' ' ' < "/tmp/.issh_derr3_$$" 2>/dev/null)"
 fi
-rm -f "/tmp/.issh_dinfo_$$" "/tmp/.issh_derr1_$$" "/tmp/.issh_derr2_$$" "/tmp/.issh_derr3_$$" 2>/dev/null || true
+rm -f "/tmp/.issh_derr1_$$" "/tmp/.issh_derr2_$$" "/tmp/.issh_derr3_$$" 2>/dev/null || true
 `;
   const res = await transport.exec(sessionId, script, { timeoutMs: 15_000 });
   const out = res.stdout;
@@ -458,26 +481,30 @@ rm -f "/tmp/.issh_dinfo_$$" "/tmp/.issh_derr1_$$" "/tmp/.issh_derr2_$$" "/tmp/.i
     : null;
 
   if (infoLine) {
-    const [serverVersion = '', dockerRootDir = ''] = infoLine.split('|');
-    return {
-      installed: true,
-      running: true,
-      hasPermission: true,
-      needsSudoPassword: false,
-      canFallbackRoot: false,
-      currentUser,
-      inDockerGroup,
-      cmdPrefix,
-      dockerRootDir,
-      serverVersion,
-      autoStartEnabled,
-      hasSystemd,
-    };
+    const [rawVer = '', rawRoot = ''] = infoLine.split('|');
+    const serverVersion = rawVer.trim();
+    const dockerRootDir = rawRoot.trim();
+    if (serverVersion) {
+      return {
+        installed: true,
+        running: true,
+        hasPermission: true,
+        needsSudoPassword: false,
+        canFallbackRoot: false,
+        currentUser,
+        inDockerGroup,
+        cmdPrefix,
+        dockerRootDir,
+        serverVersion,
+        autoStartEnabled,
+        hasSystemd,
+      };
+    }
   }
 
   const isPermErr =
     /permission denied/i.test(err1) ||
-    /password is required|需要密码|a terminal is required|incorrect password|sorry, try again|not in the sudoers|permission denied|authentication failure|认证失败/i.test(
+    /password is required|需要密码|a terminal is required|must have a tty|requiretty|incorrect password|sorry, try again|not in the sudoers|permission denied|authentication failure|认证失败/i.test(
       `${err2} ${err3}`
     );
   const noSudoAvailable = /not in the sudoers|sudo:\s*(command )?not found/i.test(
@@ -490,9 +517,9 @@ rm -f "/tmp/.issh_dinfo_$$" "/tmp/.issh_derr1_$$" "/tmp/.issh_derr2_$$" "/tmp/.i
 
   return {
     installed: true,
-    running: !isStopped && !isPermErr,
-    hasPermission: !isPermErr,
-    needsSudoPassword: isPermErr && !noSudoAvailable,
+    running: false,
+    hasPermission: !isPermErr && isStopped,
+    needsSudoPassword: !isStopped && !noSudoAvailable,
     canFallbackRoot: isPermErr && noSudoAvailable,
     suUnavailable,
     currentUser,
