@@ -45,9 +45,10 @@ import type { ConnectionStatus, HostConfig, SftpEntry } from '@issh/core';
 import type { AppSshTransport } from '../transport';
 import {
   addUserToDockerGroup,
-  buildSudoExec,
+  buildElevatedExec,
   formatPullCount,
   getDockerHubUrl,
+  grantUserPermissions,
   inspectContainer,
   listComposeProjects,
   listContainers,
@@ -59,6 +60,7 @@ import {
   shQuote,
   type DockerComposeProject,
   type DockerContainerInfo,
+  type DockerElevationAuth,
   type DockerEnvStatus,
   type DockerImageInfo,
   type DockerNetworkInfo,
@@ -322,19 +324,37 @@ export function DockerManagerPane({
     : EMPTY_CACHE;
 
   const pollingTabsRef = useRef<Set<string>>(new Set());
-  const sudoPasswordByTabRef = useRef<Record<string, string>>({});
-  const [sudoPasswordByTab, setSudoPasswordByTab] = useState<Record<string, string>>({});
+  const elevationByTabRef = useRef<Record<string, DockerElevationAuth>>({});
+  const [elevationByTab, setElevationByTab] = useState<Record<string, DockerElevationAuth>>({});
   const [sudoInput, setSudoInput] = useState('');
   const [sudoShowPassword, setSudoShowPassword] = useState(false);
   const [sudoSubmitting, setSudoSubmitting] = useState(false);
   const [sudoError, setSudoError] = useState<string | null>(null);
+  const [rootLoginStepByTab, setRootLoginStepByTab] = useState<Record<string, boolean>>({});
+  const [rootPromptDismissedByTab, setRootPromptDismissedByTab] = useState<Record<string, boolean>>({});
+  const [rootInput, setRootInput] = useState('');
+  const [rootShowPassword, setRootShowPassword] = useState(false);
+  const [rootSubmitting, setRootSubmitting] = useState(false);
+  const [rootError, setRootError] = useState<string | null>(null);
+  const [grantModal, setGrantModal] = useState<{
+    sessionId: string;
+    targetUser: string;
+    elevation?: DockerElevationAuth;
+    addDocker: boolean;
+    addSudo: boolean;
+    busy: boolean;
+  } | null>(null);
   const [dockerNotice, setDockerNotice] = useState<{ kind: 'ok' | 'err'; text: string } | null>(null);
   const dockerGroupPromptedRef = useRef<Set<string>>(new Set());
+  const pendingRootGrantRef = useRef<Record<string, string>>({});
 
   useEffect(() => {
     setSudoInput('');
     setSudoError(null);
     setSudoShowPassword(false);
+    setRootInput('');
+    setRootError(null);
+    setRootShowPassword(false);
   }, [selectedTabId]);
 
   useEffect(() => {
@@ -353,23 +373,46 @@ export function DockerManagerPane({
     async (
       tab: DockerHostTabRef,
       manual = false,
-      overrideSudoPassword?: string
+      overrideElevation?: DockerElevationAuth
     ): Promise<DockerEnvStatus | null> => {
       if (!tab.sessionId || tab.status !== 'connected') return null;
       if (!manual && pollingTabsRef.current.has(tab.tabId)) return null;
       pollingTabsRef.current.add(tab.tabId);
       if (manual) setManualRefreshing(true);
       try {
-        const effectiveSudoPw =
-          overrideSudoPassword !== undefined
-            ? overrideSudoPassword
-            : (sudoPasswordByTabRef.current[tab.tabId] ?? getHostDefaultPassword(tab.host));
-        const env = await probeDockerEnv(transport, tab.sessionId, effectiveSudoPw);
-        if (env.hasPermission && env.cmdPrefix.includes('sudo -S') && effectiveSudoPw !== undefined) {
-          if (sudoPasswordByTabRef.current[tab.tabId] !== effectiveSudoPw) {
-            sudoPasswordByTabRef.current[tab.tabId] = effectiveSudoPw;
-            setSudoPasswordByTab((prev) => ({ ...prev, [tab.tabId]: effectiveSudoPw }));
+        const defaultPw = getHostDefaultPassword(tab.host);
+        const effectiveElevation: DockerElevationAuth | undefined =
+          overrideElevation !== undefined
+            ? overrideElevation
+            : (elevationByTabRef.current[tab.tabId] ??
+              (defaultPw ? { kind: 'sudo', password: defaultPw } : undefined));
+        const env = await probeDockerEnv(transport, tab.sessionId, effectiveElevation);
+        if (
+          env.hasPermission &&
+          effectiveElevation &&
+          (env.cmdPrefix.includes('sudo -S') || env.cmdPrefix.includes('_ISSH_RPW='))
+        ) {
+          const prevAuth = elevationByTabRef.current[tab.tabId];
+          if (
+            !prevAuth ||
+            prevAuth.kind !== effectiveElevation.kind ||
+            prevAuth.password !== effectiveElevation.password
+          ) {
+            elevationByTabRef.current[tab.tabId] = effectiveElevation;
+            setElevationByTab((prev) => ({ ...prev, [tab.tabId]: effectiveElevation }));
           }
+        }
+        if (env.hasPermission && pendingRootGrantRef.current[tab.tabId]) {
+          const targetUser = pendingRootGrantRef.current[tab.tabId];
+          delete pendingRootGrantRef.current[tab.tabId];
+          setGrantModal({
+            sessionId: tab.sessionId,
+            targetUser,
+            elevation: undefined,
+            addDocker: true,
+            addSudo: false,
+            busy: false,
+          });
         }
         if (!env.installed || !env.running || !env.hasPermission) {
           setCacheByTab((prev) => ({
@@ -509,8 +552,17 @@ export function DockerManagerPane({
   }, [active, currentTab, currentCache.env?.running, refreshHostDocker]);
 
   const cmdPrefix = currentCache.env?.cmdPrefix || 'docker';
-  const currentSudoPassword = currentTab ? sudoPasswordByTab[currentTab.tabId] : undefined;
-  const terminalDockerPrefix = cmdPrefix.includes('sudo') ? 'sudo docker' : 'docker';
+  const currentElevation = currentTab ? elevationByTab[currentTab.tabId] : undefined;
+  const buildInteractiveExecCmd = (containerName: string) => {
+    const inner = `docker exec -it ${shQuote(containerName)} sh -c 'command -v bash >/dev/null && exec bash || exec sh'`;
+    if (cmdPrefix.includes('_ISSH_RPW=')) {
+      return `su -c ${shQuote(inner)} root\n`;
+    }
+    if (cmdPrefix.includes('sudo')) {
+      return `sudo ${inner}\n`;
+    }
+    return `${inner}\n`;
+  };
 
   const handleSubmitSudoPassword = async (e?: React.FormEvent) => {
     e?.preventDefault();
@@ -520,7 +572,8 @@ export function DockerManagerPane({
     setSudoSubmitting(true);
     setSudoError(null);
     try {
-      const env = await refreshHostDocker(currentTab, true, pw);
+      const auth: DockerElevationAuth = { kind: 'sudo', password: pw };
+      const env = await refreshHostDocker(currentTab, true, auth);
       if (env?.hasPermission) {
         setSudoInput('');
         setSudoError(null);
@@ -544,7 +597,7 @@ export function DockerManagerPane({
               transport,
               currentTab.sessionId,
               env.currentUser,
-              pw
+              auth
             );
             if (res.ok) {
               setDockerNotice({
@@ -571,6 +624,111 @@ export function DockerManagerPane({
     }
   };
 
+  const handleSubmitRootPassword = async (e?: React.FormEvent) => {
+    e?.preventDefault();
+    if (!currentTab || !currentSessionId || rootSubmitting) return;
+    const pw = rootInput;
+    if (!pw) return;
+    setRootSubmitting(true);
+    setRootError(null);
+    const targetUser = currentCache.env?.currentUser || currentTab.host.username;
+    try {
+      const suAuth: DockerElevationAuth = { kind: 'su', password: pw };
+      const env = await refreshHostDocker(currentTab, true, suAuth);
+      if (env?.hasPermission) {
+        setRootInput('');
+        setRootError(null);
+        setRootLoginStepByTab((prev) => ({ ...prev, [currentTab.tabId]: false }));
+        if (
+          targetUser &&
+          targetUser !== 'root' &&
+          !dockerGroupPromptedRef.current.has(currentTab.tabId)
+        ) {
+          dockerGroupPromptedRef.current.add(currentTab.tabId);
+          setGrantModal({
+            sessionId: currentSessionId,
+            targetUser,
+            elevation: suAuth,
+            addDocker: true,
+            addSudo: false,
+            busy: false,
+          });
+        }
+        return;
+      }
+
+      const isWrongPw = /authentication failure|认证失败|incorrect password|sorry/i.test(
+        env?.error || ''
+      );
+      if (isWrongPw && !env?.suUnavailable) {
+        setRootError(isEn ? 'Incorrect password' : '密码错误');
+        return;
+      }
+
+      // Fallback: open a root SSH connection directly if in-session su is unavailable/restricted
+      const rootHost: HostConfig = {
+        ...currentTab.host,
+        id: `${currentTab.host.id}__root`,
+        name: `${currentTab.host.name} (root)`,
+        username: 'root',
+        auth: { type: 'password', password: pw },
+      };
+      const newTid = await Promise.resolve(onConnectHost(rootHost));
+      if (typeof newTid === 'string' && newTid) {
+        pendingSelectTabIdRef.current = newTid;
+        if (targetUser && targetUser !== 'root') {
+          pendingRootGrantRef.current[newTid] = targetUser;
+        }
+        setRootInput('');
+        setRootError(null);
+        setRootLoginStepByTab((prev) => ({ ...prev, [currentTab.tabId]: false }));
+      } else {
+        setRootError(isEn ? 'Incorrect password' : '密码错误');
+      }
+    } finally {
+      setRootSubmitting(false);
+    }
+  };
+
+  const handleConfirmGrantPermissions = async () => {
+    if (!grantModal || grantModal.busy) return;
+    if (!grantModal.addDocker && !grantModal.addSudo) {
+      setGrantModal(null);
+      return;
+    }
+    setGrantModal((prev) => (prev ? { ...prev, busy: true } : null));
+    try {
+      const res = await grantUserPermissions(
+        transport,
+        grantModal.sessionId,
+        grantModal.targetUser,
+        { addDocker: grantModal.addDocker, addSudo: grantModal.addSudo },
+        grantModal.elevation
+      );
+      if (res.ok) {
+        setDockerNotice({
+          kind: 'ok',
+          text: isEn
+            ? `Granted. Takes effect on next SSH login as ${grantModal.targetUser}.`
+            : `已授权，下次使用 ${grantModal.targetUser} 重连后生效`,
+        });
+        setGrantModal(null);
+      } else {
+        setDockerNotice({
+          kind: 'err',
+          text: res.output || (isEn ? 'Failed to grant permissions.' : '授权失败'),
+        });
+        setGrantModal((prev) => (prev ? { ...prev, busy: false } : null));
+      }
+    } catch (err) {
+      setDockerNotice({
+        kind: 'err',
+        text: err instanceof Error ? err.message : String(err),
+      });
+      setGrantModal((prev) => (prev ? { ...prev, busy: false } : null));
+    }
+  };
+
   const openCommandModal = (title: string, command: string) => {
     setCmdModal({ title, command });
   };
@@ -580,7 +738,7 @@ export function DockerManagerPane({
     setServiceBusy(true);
     const action = currentCache.env.running ? 'stop' : 'start';
     const runAsRoot = (cmd: string) =>
-      `if [ "$(id -u)" = "0" ]; then ${cmd}; else ${buildSudoExec(cmd, currentSudoPassword)}; fi`;
+      `if [ "$(id -u)" = "0" ]; then ${cmd}; else ${buildElevatedExec(cmd, currentElevation)}; fi`;
     try {
       await transport.exec(
         currentSessionId,
@@ -598,7 +756,7 @@ export function DockerManagerPane({
     setServiceBusy(true);
     const action = currentCache.env?.autoStartEnabled ? 'disable' : 'enable';
     const runAsRoot = (cmd: string) =>
-      `if [ "$(id -u)" = "0" ]; then ${cmd}; else ${buildSudoExec(cmd, currentSudoPassword)}; fi`;
+      `if [ "$(id -u)" = "0" ]; then ${cmd}; else ${buildElevatedExec(cmd, currentElevation)}; fi`;
     try {
       await transport.exec(
         currentSessionId,
@@ -849,7 +1007,7 @@ export function DockerManagerPane({
     });
     const res = await transport.exec(
       currentSessionId,
-      `cat ${shQuote(firstFile)} 2>/dev/null || ${buildSudoExec(`cat ${shQuote(firstFile)}`, currentSudoPassword)} 2>/dev/null`,
+      `cat ${shQuote(firstFile)} 2>/dev/null || ${buildElevatedExec(`cat ${shQuote(firstFile)}`, currentElevation)} 2>/dev/null`,
       { timeoutMs: 10_000 }
     );
     setComposeEditor({
@@ -934,12 +1092,12 @@ export function DockerManagerPane({
 
     for (const f of cfgFiles) {
       lines.push(
-        `rm -f ${shQuote(f)} 2>/dev/null || ${buildSudoExec(`rm -f ${shQuote(f)}`, currentSudoPassword)} 2>/dev/null || true`
+        `rm -f ${shQuote(f)} 2>/dev/null || ${buildElevatedExec(`rm -f ${shQuote(f)}`, currentElevation)} 2>/dev/null || true`
       );
       const parentDir = f.includes('/') ? f.slice(0, f.lastIndexOf('/')) || '/' : '';
       if (parentDir && parentDir !== '/' && parentDir !== '/root' && parentDir !== '/home' && parentDir !== '/opt') {
         lines.push(
-          `if [ -d ${shQuote(parentDir)} ] && [ ${shQuote(parentDir)} != "$HOME" ]; then rmdir ${shQuote(parentDir)} 2>/dev/null || ${buildSudoExec(`rmdir ${shQuote(parentDir)}`, currentSudoPassword)} 2>/dev/null || true; fi`
+          `if [ -d ${shQuote(parentDir)} ] && [ ${shQuote(parentDir)} != "$HOME" ]; then rmdir ${shQuote(parentDir)} 2>/dev/null || ${buildElevatedExec(`rmdir ${shQuote(parentDir)}`, currentElevation)} 2>/dev/null || true; fi`
         );
       }
     }
@@ -1304,6 +1462,124 @@ export function DockerManagerPane({
               </button>
             </form>
           </div>
+        ) : currentCache.env.canFallbackRoot ? (
+          rootLoginStepByTab[currentTab.tabId] ? (
+            <div className="flex flex-1 flex-col items-center justify-center p-6">
+              <form
+                onSubmit={(e) => void handleSubmitRootPassword(e)}
+                className="w-full max-w-xs rounded-2xl border border-white/10 bg-[#101624] p-5 shadow-xl"
+              >
+                <div className="mb-4 flex flex-col items-center gap-2.5 text-center">
+                  <div className="flex h-11 w-11 items-center justify-center rounded-xl border border-amber-500/25 bg-amber-500/10 text-amber-400">
+                    <Lock className="h-5 w-5" />
+                  </div>
+                  <div className="text-sm font-semibold text-white">
+                    {isEn ? 'Enter root password' : '请输入root密码'}
+                  </div>
+                </div>
+                <div className="relative">
+                  <input
+                    type={rootShowPassword ? 'text' : 'password'}
+                    value={rootInput}
+                    onChange={(e) => {
+                      setRootInput(e.target.value);
+                      if (rootError) setRootError(null);
+                    }}
+                    placeholder={isEn ? 'Enter root password' : '请输入root密码'}
+                    autoFocus
+                    disabled={rootSubmitting}
+                    className="w-full rounded-xl border border-white/10 bg-[#0b1019] py-2 pl-3 pr-9 text-xs text-slate-100 placeholder:text-slate-500 focus:border-sky-500/50 focus:outline-none disabled:opacity-60"
+                  />
+                  <button
+                    type="button"
+                    onClick={() => setRootShowPassword((v) => !v)}
+                    className="absolute right-2.5 top-1/2 -translate-y-1/2 text-slate-400 hover:text-slate-200"
+                    tabIndex={-1}
+                  >
+                    {rootShowPassword ? <EyeOff className="h-3.5 w-3.5" /> : <Eye className="h-3.5 w-3.5" />}
+                  </button>
+                </div>
+                {rootError && (
+                  <div className="mt-2 text-center text-xs text-rose-400">{rootError}</div>
+                )}
+                <div className="mt-3.5 flex items-center gap-2">
+                  <button
+                    type="button"
+                    disabled={rootSubmitting}
+                    onClick={() => {
+                      setRootLoginStepByTab((prev) => ({ ...prev, [currentTab.tabId]: false }));
+                      setRootInput('');
+                      setRootError(null);
+                    }}
+                    className="jelly-press flex-1 rounded-xl border border-white/10 bg-white/[0.04] px-3 py-2 text-xs font-medium text-slate-300 transition hover:bg-white/10 disabled:opacity-50"
+                  >
+                    {isEn ? 'Back' : '返回'}
+                  </button>
+                  <button
+                    type="submit"
+                    disabled={rootSubmitting || !rootInput}
+                    className="jelly-press flex flex-1 items-center justify-center gap-1.5 rounded-xl bg-sky-500 px-3 py-2 text-xs font-medium text-white transition hover:bg-sky-400 disabled:cursor-not-allowed disabled:opacity-50"
+                  >
+                    {rootSubmitting && <Loader2 className="h-3.5 w-3.5 animate-spin" />}
+                    <span>{isEn ? 'Confirm' : '确认'}</span>
+                  </button>
+                </div>
+              </form>
+            </div>
+          ) : rootPromptDismissedByTab[currentTab.tabId] ? (
+            <div className="flex flex-1 flex-col items-center justify-center gap-3 p-6 text-center">
+              <AlertTriangle className="h-8 w-8 text-amber-400" />
+              <div className="text-sm font-semibold text-white">
+                {isEn ? 'No Docker permission' : '无权访问 Docker'}
+              </div>
+              <button
+                type="button"
+                onClick={() => {
+                  setRootPromptDismissedByTab((prev) => ({ ...prev, [currentTab.tabId]: false }));
+                  setRootLoginStepByTab((prev) => ({ ...prev, [currentTab.tabId]: true }));
+                }}
+                className="jelly-press rounded-xl border border-sky-500/30 bg-sky-500/15 px-3.5 py-1.5 text-xs font-medium text-sky-300 transition hover:bg-sky-500/25"
+              >
+                {isEn ? 'Login as root' : '使用 root 登录'}
+              </button>
+            </div>
+          ) : (
+            <div className="flex flex-1 flex-col items-center justify-center p-6">
+              <div className="w-full max-w-xs rounded-2xl border border-white/10 bg-[#101624] p-5 text-center shadow-xl">
+                <div className="mx-auto mb-3 flex h-11 w-11 items-center justify-center rounded-xl border border-amber-500/25 bg-amber-500/10 text-amber-400">
+                  <AlertTriangle className="h-5 w-5" />
+                </div>
+                <div className="text-sm font-semibold text-white">
+                  {isEn ? 'No Docker permission' : '无权访问 Docker'}
+                </div>
+                <p className="mt-2 text-xs leading-relaxed text-slate-400">
+                  {isEn
+                    ? `User ${currentCache.env.currentUser || currentTab.host.username} lacks Docker and sudo permissions. Switch to root?`
+                    : `用户 ${currentCache.env.currentUser || currentTab.host.username} 无 Docker 与 sudo 权限，是否切换 root 登录？`}
+                </p>
+                <div className="mt-4 flex items-center gap-2">
+                  <button
+                    type="button"
+                    onClick={() =>
+                      setRootPromptDismissedByTab((prev) => ({ ...prev, [currentTab.tabId]: true }))
+                    }
+                    className="jelly-press flex-1 rounded-xl border border-white/10 bg-white/[0.04] px-3 py-2 text-xs font-medium text-slate-300 transition hover:bg-white/10"
+                  >
+                    {isEn ? 'Not now' : '暂不'}
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() =>
+                      setRootLoginStepByTab((prev) => ({ ...prev, [currentTab.tabId]: true }))
+                    }
+                    className="jelly-press flex-1 rounded-xl bg-sky-500 px-3 py-2 text-xs font-medium text-white transition hover:bg-sky-400"
+                  >
+                    {isEn ? 'Login as root' : '使用 root 登录'}
+                  </button>
+                </div>
+              </div>
+            </div>
+          )
         ) : (
           <div className="flex flex-1 flex-col items-center justify-center gap-3 p-6 text-center">
             <AlertTriangle className="h-8 w-8 text-amber-400" />
@@ -2953,6 +3229,80 @@ export function DockerManagerPane({
           document.body
         )}
 
+      {/* Grant docker / sudo group permissions modal after root login */}
+      {grantModal &&
+        typeof document !== 'undefined' &&
+        createPortal(
+          <div
+            onClick={() => {
+              if (!grantModal.busy) setGrantModal(null);
+            }}
+            className="fixed inset-0 z-[155] flex items-center justify-center bg-black/65 p-4 backdrop-blur-sm"
+          >
+            <div
+              onClick={(e) => e.stopPropagation()}
+              className="jelly-modal-enter w-full max-w-xs rounded-2xl border border-white/15 bg-[#101624] p-5 shadow-2xl"
+            >
+              <div className="text-sm font-semibold text-white">
+                {isEn
+                  ? `Grant permissions to ${grantModal.targetUser}`
+                  : `为 ${grantModal.targetUser} 授予权限`}
+              </div>
+              <div className="mt-3.5 space-y-2.5">
+                <label className="flex cursor-pointer items-center gap-2.5 rounded-xl border border-white/10 bg-[#0b1019] px-3 py-2.5 text-xs text-slate-200 hover:border-white/20">
+                  <input
+                    type="checkbox"
+                    checked={grantModal.addDocker}
+                    disabled={grantModal.busy}
+                    onChange={(e) =>
+                      setGrantModal((prev) => (prev ? { ...prev, addDocker: e.target.checked } : null))
+                    }
+                    className="h-3.5 w-3.5 rounded accent-sky-500"
+                  />
+                  <span>{isEn ? 'Add to docker group' : '加入 docker 组'}</span>
+                </label>
+                <label className="flex cursor-pointer items-center gap-2.5 rounded-xl border border-white/10 bg-[#0b1019] px-3 py-2.5 text-xs text-slate-200 hover:border-white/20">
+                  <input
+                    type="checkbox"
+                    checked={grantModal.addSudo}
+                    disabled={grantModal.busy}
+                    onChange={(e) =>
+                      setGrantModal((prev) => (prev ? { ...prev, addSudo: e.target.checked } : null))
+                    }
+                    className="h-3.5 w-3.5 rounded accent-sky-500"
+                  />
+                  <span>{isEn ? 'Add to sudo group' : '加入 sudo 组'}</span>
+                </label>
+              </div>
+              <div className="mt-3 text-[11px] text-slate-400">
+                {isEn
+                  ? `Takes effect on next SSH login as ${grantModal.targetUser}`
+                  : `下次使用 ${grantModal.targetUser} 重连后生效`}
+              </div>
+              <div className="mt-4 flex items-center gap-2">
+                <button
+                  type="button"
+                  disabled={grantModal.busy}
+                  onClick={() => setGrantModal(null)}
+                  className="jelly-press flex-1 rounded-xl border border-white/10 bg-white/[0.04] px-3 py-2 text-xs font-medium text-slate-300 transition hover:bg-white/10 disabled:opacity-50"
+                >
+                  {isEn ? 'Not now' : '暂不'}
+                </button>
+                <button
+                  type="button"
+                  disabled={grantModal.busy || (!grantModal.addDocker && !grantModal.addSudo)}
+                  onClick={() => void handleConfirmGrantPermissions()}
+                  className="jelly-press flex flex-1 items-center justify-center gap-1.5 rounded-xl bg-sky-500 px-3 py-2 text-xs font-medium text-white transition hover:bg-sky-400 disabled:cursor-not-allowed disabled:opacity-50"
+                >
+                  {grantModal.busy && <Loader2 className="h-3.5 w-3.5 animate-spin" />}
+                  <span>{isEn ? 'Confirm' : '确定'}</span>
+                </button>
+              </div>
+            </div>
+          </div>,
+          document.body
+        )}
+
       {/* Registry Mirrors / Proxy Settings Modal */}
       {registrySettingsMode && currentSessionId && (
         <DockerRegistrySettingsModal
@@ -2960,7 +3310,7 @@ export function DockerManagerPane({
           mode={registrySettingsMode}
           sessionId={currentSessionId}
           transport={transport}
-          sudoPassword={currentSudoPassword}
+          sudoPassword={currentElevation}
           onClose={() => setRegistrySettingsMode(null)}
           onSaved={() => {
             if (currentTab) void refreshHostDocker(currentTab, false);
@@ -3206,7 +3556,7 @@ export function DockerManagerPane({
                       setContainerMenu(null);
                       onOpenContainerTerminal(
                         currentTab.tabId,
-                        `${terminalDockerPrefix} exec -it ${shQuote(target.name)} sh -c 'command -v bash >/dev/null && exec bash || exec sh'\n`
+                        buildInteractiveExecCmd(target.name)
                       );
                     }}
                     className="flex items-center gap-2 rounded-xl border border-emerald-500/25 bg-emerald-500/10 px-3 py-2.5 text-left text-emerald-300 active:bg-emerald-500/20"
@@ -3327,7 +3677,7 @@ export function DockerManagerPane({
                   setContainerMenu(null);
                   onOpenContainerTerminal(
                     currentTab.tabId,
-                    `${terminalDockerPrefix} exec -it ${shQuote(target.name)} sh -c 'command -v bash >/dev/null && exec bash || exec sh'\n`
+                    buildInteractiveExecCmd(target.name)
                   );
                 }}
                 className="flex w-full items-center gap-2 px-3 py-1.5 text-left text-emerald-300 hover:bg-white/10"

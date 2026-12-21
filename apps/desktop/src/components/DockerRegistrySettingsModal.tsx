@@ -6,6 +6,7 @@ import {
   readDockerProxy,
   writeDaemonMirrors,
   writeDockerProxy,
+  type DockerElevationAuth,
   type DockerProxyConfig,
 } from '../docker/dockerClient';
 import { useI18n } from '../i18n';
@@ -15,7 +16,7 @@ interface DockerRegistrySettingsModalProps {
   mode: 'mirrors' | 'proxy';
   sessionId: string;
   transport: AppSshTransport;
-  sudoPassword?: string;
+  sudoPassword?: DockerElevationAuth | string;
   onClose: () => void;
   onSaved?: () => void;
 }

@@ -4,9 +4,50 @@ export function shQuote(s: string): string {
   return `'${s.replace(/'/g, "'\\''")}'`;
 }
 
+export interface DockerElevationAuth {
+  kind: 'sudo' | 'su';
+  password: string;
+}
+
+const SU_PTY_PY =
+  'import fcntl,os,pty,select,shlex,sys,termios;' +
+  'pw=os.environ.pop("_ISSH_RPW","");' +
+  'cmd="export PATH=/usr/local/bin:/usr/sbin:/sbin:$PATH; "+" ".join(shlex.quote(a) for a in sys.argv[1:]);' +
+  'm,s=pty.openpty();pid=os.fork()\n' +
+  'if pid==0:\n' +
+  ' os.close(m);os.setsid();fcntl.ioctl(s,termios.TIOCSCTTY,0);os.dup2(s,0);os.close(s);os.execvp("su",["su","-c",cmd,"root"])\n' +
+  'os.close(s);sent=False\n' +
+  'while True:\n' +
+  ' r,_,_=select.select([m],[],[],0.2)\n' +
+  ' if m in r:\n' +
+  '  try:d=os.read(m,1024)\n' +
+  '  except OSError:break\n' +
+  '  if not d:break\n' +
+  '  if not sent and (b":" in d or b"assword" in d or b"\\xe5\\xaf\\x86\\xe7\\xa0\\x81" in d):os.write(m,(pw+"\\n").encode());sent=True\n' +
+  ' p,st=os.waitpid(pid,os.WNOHANG)\n' +
+  ' if p!=0:sys.exit(os.waitstatus_to_exitcode(st) if hasattr(os,"waitstatus_to_exitcode") else (st>>8))\n' +
+  '_,st=os.waitpid(pid,0);sys.exit(os.waitstatus_to_exitcode(st) if hasattr(os,"waitstatus_to_exitcode") else (st>>8))';
+
 export function buildSudoExec(cmd: string, sudoPassword?: string): string {
   if (sudoPassword !== undefined) {
     return `printf '%s\\n' ${shQuote(sudoPassword)} | sudo -S -p '' ${cmd}`;
+  }
+  return `sudo -n ${cmd}`;
+}
+
+export function buildSuExec(cmd: string, rootPassword: string): string {
+  return `_ISSH_RPW=${shQuote(rootPassword)} python3 -c ${shQuote(SU_PTY_PY)} ${cmd}`;
+}
+
+export function buildElevatedExec(cmd: string, auth?: DockerElevationAuth | string): string {
+  if (typeof auth === 'string') {
+    return buildSudoExec(cmd, auth);
+  }
+  if (auth?.kind === 'su') {
+    return buildSuExec(cmd, auth.password);
+  }
+  if (auth?.kind === 'sudo') {
+    return buildSudoExec(cmd, auth.password);
   }
   return `sudo -n ${cmd}`;
 }
@@ -15,12 +56,17 @@ export function buildSudoDockerPrefix(sudoPassword?: string): string {
   return buildSudoExec('docker', sudoPassword);
 }
 
+export function buildSuDockerPrefix(rootPassword: string): string {
+  return buildSuExec('docker', rootPassword);
+}
+
 /**
- * Masks any inline `printf '<password>\n' | sudo -S -p '' ` wrapper before displaying
- * a command in UI modals or logs.
+ * Masks any inline sudo/su password wrapper before displaying a command in UI modals or logs.
  */
 export function sanitizeDockerCommandForDisplay(cmd: string): string {
-  return cmd.replace(/printf '%s\\n' '(?:[^']|'\\'')*' \| sudo -S -p '' /g, 'sudo ');
+  return cmd
+    .replace(/printf '%s\\n' '(?:[^']|'\\'')*' \| sudo -S -p '' /g, 'sudo ')
+    .replace(/_ISSH_RPW='(?:[^']|'\\'')*' python3 -c '(?:[^']|'\\'')*' /g, 'su root -c ');
 }
 
 export interface DockerEnvStatus {
@@ -29,11 +75,15 @@ export interface DockerEnvStatus {
   hasPermission: boolean;
   /** True when Docker requires sudo password elevation */
   needsSudoPassword?: boolean;
+  /** True when current user is not in sudoers and can fall back to root login/su */
+  canFallbackRoot?: boolean;
+  /** True when in-session su via python3 is unavailable on target host */
+  suUnavailable?: boolean;
   /** Detected SSH username on target host */
   currentUser?: string;
   /** True when current SSH user is root or already in the docker group */
   inDockerGroup?: boolean;
-  /** Either "docker", "sudo -n docker", or a sudo -S wrapper */
+  /** Either "docker", "sudo -n docker", a sudo -S wrapper, or a su PTY wrapper */
   cmdPrefix: string;
   dockerRootDir: string;
   serverVersion: string;
@@ -297,13 +347,25 @@ function parsePercent(s?: string): number {
 export async function probeDockerEnv(
   transport: AppSshTransport,
   sessionId: string,
-  sudoPassword?: string
+  elevation?: DockerElevationAuth | string
 ): Promise<DockerEnvStatus> {
-  const sudoPwBranch =
-    sudoPassword !== undefined
-      ? `elif printf '%s\\n' ${shQuote(sudoPassword)} | sudo -S -p '' docker info --format '{{.ServerVersion}}|{{.DockerRootDir}}' >"/tmp/.issh_dinfo_$$" 2>"/tmp/.issh_derr3_$$"; then
+  const auth: DockerElevationAuth | undefined =
+    typeof elevation === 'string' ? { kind: 'sudo', password: elevation } : elevation;
+
+  const elevatedBranch =
+    auth?.kind === 'sudo'
+      ? `elif printf '%s\\n' ${shQuote(auth.password)} | sudo -S -p '' docker info --format '{{.ServerVersion}}|{{.DockerRootDir}}' >"/tmp/.issh_dinfo_$$" 2>"/tmp/.issh_derr3_$$"; then
   echo "__PREFIX__=__SUDO_PW__"
   echo "__INFO__=$(cat "/tmp/.issh_dinfo_$$")"`
+      : auth?.kind === 'su'
+        ? `elif command -v python3 >/dev/null 2>&1 && ${buildSuExec("docker info --format '{{.ServerVersion}}|{{.DockerRootDir}}'", auth.password)} >"/tmp/.issh_dinfo_$$" 2>"/tmp/.issh_derr3_$$"; then
+  echo "__PREFIX__=__SU_PW__"
+  echo "__INFO__=$(cat "/tmp/.issh_dinfo_$$")"`
+        : '';
+
+  const suAvailCheck =
+    auth?.kind === 'su'
+      ? `if ! command -v python3 >/dev/null 2>&1 || ! command -v su >/dev/null 2>&1; then echo "__SU_UNAVAILABLE__=1"; fi`
       : '';
 
   const script = `
@@ -319,6 +381,7 @@ if ! command -v docker >/dev/null 2>&1; then
   exit 0
 fi
 echo "__ISSH_HAS_DOCKER__"
+${suAvailCheck}
 if command -v systemctl >/dev/null 2>&1; then
   echo "__SYS_HAS_SYSTEMD__=1"
   echo "__SYS_ACTIVE__=$(systemctl is-active docker 2>/dev/null || echo unknown)"
@@ -332,7 +395,7 @@ if docker info --format '{{.ServerVersion}}|{{.DockerRootDir}}' >"/tmp/.issh_din
 elif sudo -n docker info --format '{{.ServerVersion}}|{{.DockerRootDir}}' >"/tmp/.issh_dinfo_$$" 2>"/tmp/.issh_derr2_$$"; then
   echo "__PREFIX__=sudo -n docker"
   echo "__INFO__=$(cat "/tmp/.issh_dinfo_$$")"
-${sudoPwBranch}
+${elevatedBranch}
 else
   echo "__PREFIX__=docker"
   echo "__ERR1__=$(tr '\\n' ' ' < "/tmp/.issh_derr1_$$" 2>/dev/null)"
@@ -341,7 +404,7 @@ else
 fi
 rm -f "/tmp/.issh_dinfo_$$" "/tmp/.issh_derr1_$$" "/tmp/.issh_derr2_$$" "/tmp/.issh_derr3_$$" 2>/dev/null || true
 `;
-  const res = await transport.exec(sessionId, script, { timeoutMs: 12_000 });
+  const res = await transport.exec(sessionId, script, { timeoutMs: 15_000 });
   const out = res.stdout;
 
   const getVal = (key: string): string => {
@@ -358,6 +421,7 @@ rm -f "/tmp/.issh_dinfo_$$" "/tmp/.issh_derr1_$$" "/tmp/.issh_derr2_$$" "/tmp/.i
       running: false,
       hasPermission: false,
       needsSudoPassword: false,
+      canFallbackRoot: false,
       currentUser,
       inDockerGroup,
       cmdPrefix: 'docker',
@@ -371,11 +435,14 @@ rm -f "/tmp/.issh_dinfo_$$" "/tmp/.issh_derr1_$$" "/tmp/.issh_derr2_$$" "/tmp/.i
   const hasSystemd = getVal('__SYS_HAS_SYSTEMD__') === '1';
   const sysActive = getVal('__SYS_ACTIVE__');
   const sysEnabled = getVal('__SYS_ENABLED__');
+  const suUnavailable = getVal('__SU_UNAVAILABLE__') === '1';
   const rawPrefix = getVal('__PREFIX__') || 'docker';
   const cmdPrefix =
-    rawPrefix === '__SUDO_PW__' && sudoPassword !== undefined
-      ? buildSudoDockerPrefix(sudoPassword)
-      : rawPrefix;
+    rawPrefix === '__SUDO_PW__' && auth?.kind === 'sudo'
+      ? buildSudoDockerPrefix(auth.password)
+      : rawPrefix === '__SU_PW__' && auth?.kind === 'su'
+        ? buildSuDockerPrefix(auth.password)
+        : rawPrefix;
   const infoLine = getVal('__INFO__');
   const err1 = getVal('__ERR1__');
   const err2 = getVal('__ERR2__');
@@ -397,6 +464,7 @@ rm -f "/tmp/.issh_dinfo_$$" "/tmp/.issh_derr1_$$" "/tmp/.issh_derr2_$$" "/tmp/.i
       running: true,
       hasPermission: true,
       needsSudoPassword: false,
+      canFallbackRoot: false,
       currentUser,
       inDockerGroup,
       cmdPrefix,
@@ -409,7 +477,7 @@ rm -f "/tmp/.issh_dinfo_$$" "/tmp/.issh_derr1_$$" "/tmp/.issh_derr2_$$" "/tmp/.i
 
   const isPermErr =
     /permission denied/i.test(err1) ||
-    /password is required|需要密码|a terminal is required|incorrect password|sorry, try again|not in the sudoers|permission denied|authentication failure/i.test(
+    /password is required|需要密码|a terminal is required|incorrect password|sorry, try again|not in the sudoers|permission denied|authentication failure|认证失败/i.test(
       `${err2} ${err3}`
     );
   const noSudoAvailable = /not in the sudoers|sudo:\s*(command )?not found/i.test(
@@ -425,6 +493,8 @@ rm -f "/tmp/.issh_dinfo_$$" "/tmp/.issh_derr1_$$" "/tmp/.issh_derr2_$$" "/tmp/.i
     running: !isStopped && !isPermErr,
     hasPermission: !isPermErr,
     needsSudoPassword: isPermErr && !noSudoAvailable,
+    canFallbackRoot: isPermErr && noSudoAvailable,
+    suUnavailable,
     currentUser,
     inDockerGroup,
     cmdPrefix,
@@ -440,14 +510,41 @@ export async function addUserToDockerGroup(
   transport: AppSshTransport,
   sessionId: string,
   username: string,
-  sudoPassword?: string
+  elevation?: DockerElevationAuth | string
+): Promise<{ ok: boolean; output: string }> {
+  return grantUserPermissions(
+    transport,
+    sessionId,
+    username,
+    { addDocker: true, addSudo: false },
+    elevation
+  );
+}
+
+export async function grantUserPermissions(
+  transport: AppSshTransport,
+  sessionId: string,
+  username: string,
+  options: { addDocker: boolean; addSudo: boolean },
+  elevation?: DockerElevationAuth | string
 ): Promise<{ ok: boolean; output: string }> {
   const user = username.trim();
   if (!user) return { ok: false, output: 'Missing username' };
-  const sudoCmd = buildSudoExec(`usermod -aG docker ${shQuote(user)}`, sudoPassword);
+  const steps: string[] = [];
+  if (options.addDocker) {
+    steps.push(`usermod -aG docker ${shQuote(user)}`);
+  }
+  if (options.addSudo) {
+    steps.push(
+      `(if getent group sudo >/dev/null 2>&1; then usermod -aG sudo ${shQuote(user)}; elif getent group wheel >/dev/null 2>&1; then usermod -aG wheel ${shQuote(user)}; else printf '%s ALL=(ALL:ALL) ALL\\n' ${shQuote(user)} > /etc/sudoers.d/issh-${user.replace(/[^a-zA-Z0-9_-]/g, '_')} && chmod 440 /etc/sudoers.d/issh-${user.replace(/[^a-zA-Z0-9_-]/g, '_')}; fi)`
+    );
+  }
+  if (steps.length === 0) return { ok: true, output: '' };
+  const inner = steps.join(' && ');
+  const runCmd = `if [ "$(id -u)" = "0" ]; then sh -c ${shQuote(inner)}; else ${buildElevatedExec(`sh -c ${shQuote(inner)}`, elevation)}; fi`;
   const res = await transport.exec(
     sessionId,
-    `export PATH="/usr/local/bin:/usr/sbin:/sbin:$PATH"; ${sudoCmd} 2>&1`,
+    `export PATH="/usr/local/bin:/usr/sbin:/sbin:$PATH"; ${runCmd} 2>&1`,
     { timeoutMs: 15_000 }
   );
   return {
@@ -1060,9 +1157,9 @@ fi`;
 export async function readDaemonMirrors(
   transport: AppSshTransport,
   sessionId: string,
-  sudoPassword?: string
+  elevation?: DockerElevationAuth | string
 ): Promise<string[]> {
-  const sudoCat = buildSudoExec('cat /etc/docker/daemon.json', sudoPassword);
+  const sudoCat = buildElevatedExec('cat /etc/docker/daemon.json', elevation);
   const res = await transport.exec(
     sessionId,
     `cat /etc/docker/daemon.json 2>/dev/null || ${sudoCat} 2>/dev/null || echo "{}"`,
@@ -1086,9 +1183,9 @@ export async function writeDaemonMirrors(
   sessionId: string,
   mirrors: string[],
   restartDaemon: boolean,
-  sudoPassword?: string
+  elevation?: DockerElevationAuth | string
 ): Promise<{ ok: boolean; output: string }> {
-  const sudoCat = buildSudoExec('cat /etc/docker/daemon.json', sudoPassword);
+  const sudoCat = buildElevatedExec('cat /etc/docker/daemon.json', elevation);
   const readRes = await transport.exec(
     sessionId,
     `cat /etc/docker/daemon.json 2>/dev/null || ${sudoCat} 2>/dev/null || echo "{}"`,
@@ -1114,7 +1211,7 @@ export async function writeDaemonMirrors(
   const nextJson = JSON.stringify(doc, null, 2) + '\n';
   const b64 = btoa(unescape(encodeURIComponent(nextJson)));
   const runAsRoot = (cmd: string) =>
-    `if [ "$(id -u)" = "0" ]; then ${cmd}; else ${buildSudoExec(cmd, sudoPassword)}; fi`;
+    `if [ "$(id -u)" = "0" ]; then ${cmd}; else ${buildElevatedExec(cmd, elevation)}; fi`;
   const restartCmd = restartDaemon
     ? `&& (${runAsRoot('systemctl restart docker 2>&1')} || ${runAsRoot('service docker restart 2>&1')})`
     : '';
@@ -1138,9 +1235,9 @@ exit $RET
 export async function readDockerProxy(
   transport: AppSshTransport,
   sessionId: string,
-  sudoPassword?: string
+  elevation?: DockerElevationAuth | string
 ): Promise<DockerProxyConfig> {
-  const sudoCat = buildSudoExec('cat /etc/systemd/system/docker.service.d/http-proxy.conf', sudoPassword);
+  const sudoCat = buildElevatedExec('cat /etc/systemd/system/docker.service.d/http-proxy.conf', elevation);
   const res = await transport.exec(
     sessionId,
     `cat /etc/systemd/system/docker.service.d/http-proxy.conf 2>/dev/null || ${sudoCat} 2>/dev/null || true`,
@@ -1166,11 +1263,11 @@ export async function writeDockerProxy(
   transport: AppSshTransport,
   sessionId: string,
   cfg: DockerProxyConfig,
-  sudoPassword?: string
+  elevation?: DockerElevationAuth | string
 ): Promise<{ ok: boolean; output: string }> {
   const filePath = '/etc/systemd/system/docker.service.d/http-proxy.conf';
   const runAsRoot = (cmd: string) =>
-    `if [ "$(id -u)" = "0" ]; then ${cmd}; else ${buildSudoExec(cmd, sudoPassword)}; fi`;
+    `if [ "$(id -u)" = "0" ]; then ${cmd}; else ${buildElevatedExec(cmd, elevation)}; fi`;
   if (!cfg.enabled || (!cfg.httpProxy.trim() && !cfg.httpsProxy.trim())) {
     const res = await transport.exec(
       sessionId,
