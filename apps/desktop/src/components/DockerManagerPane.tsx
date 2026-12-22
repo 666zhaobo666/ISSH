@@ -46,6 +46,7 @@ import type { AppSshTransport } from '../transport';
 import {
   addUserToDockerGroup,
   buildElevatedExec,
+  buildSafeRebuildCommand,
   deriveComposeProjectsFromContainers,
   formatPullCount,
   getDockerHubUrl,
@@ -199,6 +200,7 @@ export function DockerManagerPane({
   const [selectedTabId, setSelectedTabId] = useState<string | null>(null);
   const pendingSelectTabIdRef = useRef<string | null>(null);
   const [subTab, setSubTab] = useState<DockerSubTab>('overview');
+  const [subTabSlideDir, setSubTabSlideDir] = useState<'left' | 'right' | null>(null);
   const [cacheByTab, setCacheByTab] = useState<Record<string, DockerHostCache>>({});
   const [manualRefreshing, setManualRefreshing] = useState(false);
   const [connectMenuPos, setConnectMenuPos] = useState<{ left: number; top: number } | null>(null);
@@ -539,13 +541,23 @@ export function DockerManagerPane({
   }, [active, currentTab, currentCache.loaded, refreshHostDocker]);
 
   // Silent background heartbeat every 2s for the active Docker host when Docker view is open
+  // Paused while any detail/editor/command/logs modal is open so editing is never disrupted.
+  const isModalEditingOpen = Boolean(
+    detailContainer ||
+      composeEditor ||
+      registrySettingsMode ||
+      cmdModal ||
+      logsModal ||
+      grantModal
+  );
   useEffect(() => {
     if (
       !active ||
       !currentTab ||
       currentTab.status !== 'connected' ||
       !currentTab.sessionId ||
-      !currentCache.env?.running
+      !currentCache.env?.running ||
+      isModalEditingOpen
     ) {
       return;
     }
@@ -554,7 +566,7 @@ export function DockerManagerPane({
       void refreshHostDocker(currentTab, false);
     }, 2000);
     return () => window.clearInterval(timer);
-  }, [active, currentTab, currentCache.env?.running, refreshHostDocker]);
+  }, [active, currentTab, currentCache.env?.running, isModalEditingOpen, refreshHostDocker]);
 
   const cmdPrefix = currentCache.env?.cmdPrefix || 'docker';
   const currentElevation = currentTab ? elevationByTab[currentTab.tabId] : undefined;
@@ -904,6 +916,37 @@ export function DockerManagerPane({
     );
   };
 
+  const handleUpdateContainer = async (c: DockerContainerInfo) => {
+    if (!currentSessionId) return;
+    if (c.project) {
+      const matchedProject = currentCache.projects.find((p) => p.name === c.project);
+      const cfgFiles = matchedProject ? parseComposeFiles(matchedProject.configFiles) : [];
+      if (cfgFiles.length > 0) {
+        const fArgs = cfgFiles.map((f) => `-f ${shQuote(f)}`).join(' ');
+        const projFlag = `-p ${shQuote(c.project)}`;
+        openCommandModal(
+          isEn ? `Update Container: ${c.name}` : `更新容器: ${c.name}`,
+          `${cmdPrefix} compose ${projFlag} ${fArgs} pull && ${cmdPrefix} compose ${projFlag} ${fArgs} up -d`
+        );
+        return;
+      }
+    }
+
+    try {
+      const detail = await inspectContainer(transport, currentSessionId, cmdPrefix, c.id);
+      const rebuildCmd = buildSafeRebuildCommand(cmdPrefix, detail.name, detail);
+      openCommandModal(
+        isEn ? `Update Container: ${c.name}` : `更新容器: ${c.name}`,
+        `${cmdPrefix} pull ${shQuote(detail.image)} && ${rebuildCmd}`
+      );
+    } catch (err) {
+      setDockerNotice({
+        kind: 'err',
+        text: err instanceof Error ? err.message : String(err),
+      });
+    }
+  };
+
   const handleRunAddContainer = () => {
     if (!addContainerModal || !addContainerModal.image.trim()) return;
     const args: string[] = [`${cmdPrefix} run -d`];
@@ -1209,6 +1252,19 @@ export function DockerManagerPane({
     swipeStartRef.current = { x: touch.clientX, y: touch.clientY, at: Date.now() };
   };
 
+  const switchSubTab = (nextTab: DockerSubTab) => {
+    if (nextTab === subTab) return;
+    const currentIdx = navItems.findIndex((item) => item.id === subTab);
+    const nextIdx = navItems.findIndex((item) => item.id === nextTab);
+    if (currentIdx !== -1 && nextIdx !== -1) {
+      setSubTabSlideDir(nextIdx > currentIdx ? 'right' : 'left');
+    } else {
+      setSubTabSlideDir(null);
+    }
+    setSubTab(nextTab);
+    subTabContentRef.current?.scrollTo({ top: 0 });
+  };
+
   const handleSubTabTouchEnd = (e: React.TouchEvent<HTMLDivElement>) => {
     const start = swipeStartRef.current;
     swipeStartRef.current = null;
@@ -1223,8 +1279,7 @@ export function DockerManagerPane({
     if (currentIdx === -1) return;
     const nextIdx = dx < 0 ? currentIdx + 1 : currentIdx - 1;
     if (nextIdx >= 0 && nextIdx < navItems.length) {
-      setSubTab(navItems[nextIdx].id);
-      subTabContentRef.current?.scrollTo({ top: 0 });
+      switchSubTab(navItems[nextIdx].id);
     }
   };
 
@@ -1610,7 +1665,7 @@ export function DockerManagerPane({
                 <button
                   key={item.id}
                   type="button"
-                  onClick={() => setSubTab(item.id)}
+                  onClick={() => switchSubTab(item.id)}
                   className={`jelly-press flex shrink-0 items-center gap-1.5 whitespace-nowrap rounded-xl px-2.5 py-1.5 text-xs font-medium transition md:gap-2.5 md:px-3 md:py-2 ${
                     active
                       ? 'bg-sky-500/18 text-sky-300 ring-1 ring-sky-500/35'
@@ -1630,8 +1685,18 @@ export function DockerManagerPane({
             onTouchStart={handleSubTabTouchStart}
             onTouchEnd={handleSubTabTouchEnd}
             onTouchCancel={handleSubTabTouchCancel}
-            className="min-h-0 flex-1 overflow-y-auto p-3 pb-6 sm:p-4"
+            className="min-h-0 flex-1 overflow-y-auto overflow-x-hidden p-3 pb-6 sm:p-4"
           >
+            <div
+              key={subTab}
+              className={
+                subTabSlideDir === 'right'
+                  ? 'docker-tab-slide-right'
+                  : subTabSlideDir === 'left'
+                    ? 'docker-tab-slide-left'
+                    : ''
+              }
+            >
             {/* 1. OVERVIEW */}
             {subTab === 'overview' && (
               <div className="space-y-4">
@@ -3167,6 +3232,7 @@ export function DockerManagerPane({
                 </div>
               </div>
             )}
+            </div>
           </div>
         </div>
       )}
@@ -3197,6 +3263,7 @@ export function DockerManagerPane({
           sessionId={currentSessionId}
           cmdPrefix={cmdPrefix}
           transport={transport}
+          availableNetworks={currentCache.networks.map((n) => n.name)}
           powerBusy={togglingContainerIds.has(detailContainer.id)}
           onClose={() => setDetailContainer(null)}
           onTogglePower={(c) => void handleToggleContainer(c)}
@@ -3574,6 +3641,18 @@ export function DockerManagerPane({
                     onClick={() => {
                       const target = containerMenu.container;
                       setContainerMenu(null);
+                      void handleUpdateContainer(target);
+                    }}
+                    className="flex items-center gap-2 rounded-xl border border-sky-500/25 bg-sky-500/10 px-3 py-2.5 text-left text-sky-300 active:bg-sky-500/20"
+                  >
+                    <UploadCloud className="h-4 w-4 shrink-0" />
+                    <span>{isEn ? 'Update' : '更新容器'}</span>
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      const target = containerMenu.container;
+                      setContainerMenu(null);
                       void handleDuplicateContainer(target);
                     }}
                     className="flex items-center gap-2 rounded-xl border border-white/10 bg-white/[0.03] px-3 py-2.5 text-left text-slate-200 active:bg-white/10"
@@ -3626,6 +3705,18 @@ export function DockerManagerPane({
               >
                 <RotateCw className="h-3.5 w-3.5 text-slate-400" />
                 {isEn ? 'Restart' : '重启'}
+              </button>
+              <button
+                type="button"
+                onClick={() => {
+                  const target = containerMenu.container;
+                  setContainerMenu(null);
+                  void handleUpdateContainer(target);
+                }}
+                className="flex w-full items-center gap-2 px-3 py-1.5 text-left text-sky-300 hover:bg-sky-500/10"
+              >
+                <UploadCloud className="h-3.5 w-3.5 text-sky-400" />
+                {isEn ? 'Update' : '更新容器'}
               </button>
               <button
                 type="button"

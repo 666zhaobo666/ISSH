@@ -464,3 +464,40 @@ html.light .ai-markdown td,
 html.light .ai-markdown th {
   border-color: #cbd5e1 !important;
 }
+
+@keyframes dockerTabFromRight {
+  0% {
+    opacity: 0.45;
+    transform: translate3d(26px, 0, 0);
+  }
+  100% {
+    opacity: 1;
+    transform: translate3d(0, 0, 0);
+  }
+}
+
+@keyframes dockerTabFromLeft {
+  0% {
+    opacity: 0.45;
+    transform: translate3d(-26px, 0, 0);
+  }
+  100% {
+    opacity: 1;
+    transform: translate3d(0, 0, 0);
+  }
+}
+
+.docker-tab-slide-right {
+  animation: dockerTabFromRight 220ms cubic-bezier(0.22, 1, 0.36, 1) both;
+}
+
+.docker-tab-slide-left {
+  animation: dockerTabFromLeft 220ms cubic-bezier(0.22, 1, 0.36, 1) both;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .docker-tab-slide-right,
+  .docker-tab-slide-left {
+    animation: none;
+  }
+}

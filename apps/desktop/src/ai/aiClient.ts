@@ -1211,3 +1211,72 @@ export async function reviewToolCallWithModel(
     signal?.removeEventListener('abort', onAbort);
   }
 }
+
+/**
+ * Generates a short, clean conversation title using an OpenAI-compatible model.
+ * Returns null on failure/timeout so callers keep the fallback truncated title.
+ */
+export async function generateThreadTitle(
+  provider: AiProviderConfig,
+  userText: string,
+  assistantText?: string
+): Promise<string | null> {
+  const cleanUser = userText.trim().slice(0, 600);
+  if (!cleanUser) return null;
+  const cleanAssistant = (assistantText ?? '').trim().slice(0, 500);
+
+  const base = provider.baseUrl.replace(/\/+$/, '').replace(/\/chat\/completions$/, '');
+  const url = `${base}/chat/completions`;
+
+  const headers: Record<string, string> = {
+    'Content-Type': 'application/json',
+  };
+  if (provider.apiKey.trim()) {
+    headers.Authorization = `Bearer ${provider.apiKey.trim()}`;
+  }
+
+  const controller = new AbortController();
+  const timeoutId = window.setTimeout(() => controller.abort(), 10_000);
+
+  try {
+    const resp = await fetch(url, {
+      method: 'POST',
+      headers,
+      signal: controller.signal,
+      body: JSON.stringify({
+        model: provider.model,
+        temperature: 0.2,
+        max_tokens: 40,
+        messages: [
+          {
+            role: 'system',
+            content:
+              'Generate a concise conversation title summarizing the user request. Match the user language (Chinese 4-12 chars, or English 3-6 words). Output ONLY the title with no quotes, markdown, numbering, or trailing punctuation.',
+          },
+          {
+            role: 'user',
+            content: cleanAssistant
+              ? `User: ${cleanUser}\n\nAssistant: ${cleanAssistant}`
+              : cleanUser,
+          },
+        ],
+      }),
+    });
+    if (!resp.ok) return null;
+    const data = (await resp.json()) as {
+      choices?: Array<{ message?: { content?: string } }>;
+    };
+    const raw = (data.choices?.[0]?.message?.content ?? '').trim();
+    const cleaned = raw
+      .split('\n')[0]
+      .replace(/^["'“”‘’「」『』《》#*\-\s]+/, '')
+      .replace(/["'“”‘’「」『』《》。，、.,!！?？:：\s]+$/, '')
+      .trim()
+      .slice(0, 32);
+    return cleaned || null;
+  } catch {
+    return null;
+  } finally {
+    window.clearTimeout(timeoutId);
+  }
+}

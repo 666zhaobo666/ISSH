@@ -50,6 +50,7 @@ import {
   compactMessagesAutomatically,
   computeFileDiff,
   executeAgentToolWithDiff,
+  generateThreadTitle,
   revertFileDiff,
   reviewToolCallWithModel,
   streamChatCompletion,
@@ -1168,6 +1169,11 @@ export function AiSidebar({
       content: '',
       steps: [],
     };
+    const targetThreadId = activeThread.id;
+    const shouldSummarizeTitle = priorMsgs.length === 0 && activeThread.title === '新对话';
+    const fallbackTitle = text.slice(0, 22);
+    let finalAssistantText = '';
+
     updateActiveMessages((prev) => [...prev, userItem, assistantItem], text);
 
     const apiMessages: OpenAiMessage[] = [
@@ -1200,6 +1206,7 @@ export function AiSidebar({
             signal: abort.signal,
             onDeltaText: (delta) => {
               streamedText += delta;
+              finalAssistantText = streamedText;
               updateActiveMessages((prev) =>
                 prev.map((m) =>
                   m.id === assistantId ? { ...m, content: streamedText } : m
@@ -1417,6 +1424,19 @@ export function AiSidebar({
             });
           }
         }
+      }
+      if (shouldSummarizeTitle) {
+        const { provider: titleProvider } = resolveAssistedReviewerProvider(settings);
+        void generateThreadTitle(titleProvider, text, finalAssistantText).then((summary) => {
+          if (!summary) return;
+          setThreads((prev) =>
+            prev.map((t) =>
+              t.id === targetThreadId && (t.title === '新对话' || t.title === fallbackTitle)
+                ? { ...t, title: summary, updatedAt: Date.now() }
+                : t
+            )
+          );
+        });
       }
     } catch (err) {
       if ((err as Error).name !== 'AbortError') {

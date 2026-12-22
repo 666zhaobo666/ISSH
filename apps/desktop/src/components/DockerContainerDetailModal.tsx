@@ -1,15 +1,19 @@
 import { useEffect, useState } from 'react';
 import {
+  ArrowLeftRight,
+  Braces,
   ChevronDown,
   ChevronRight,
   Cpu,
   HardDrive,
   Info,
   Loader2,
+  Network,
   Play,
   Plus,
   Save,
   Settings,
+  SlidersHorizontal,
   Square,
   Trash2,
   X,
@@ -29,6 +33,7 @@ interface DockerContainerDetailModalProps {
   sessionId: string;
   cmdPrefix: string;
   transport: AppSshTransport;
+  availableNetworks?: string[];
   powerBusy?: boolean;
   onClose: () => void;
   onTogglePower: (c: DockerContainerInfo) => void;
@@ -44,6 +49,7 @@ export function DockerContainerDetailModal({
   sessionId,
   cmdPrefix,
   transport,
+  availableNetworks = [],
   powerBusy = false,
   onClose,
   onTogglePower,
@@ -56,6 +62,7 @@ export function DockerContainerDetailModal({
   const [error, setError] = useState<string | null>(null);
   const [detail, setDetail] = useState<DockerContainerDetail | null>(null);
   const [draft, setDraft] = useState<DockerContainerDetail | null>(null);
+  const [customNetworkSelected, setCustomNetworkSelected] = useState(false);
   const [openSections, setOpenSections] = useState<Record<SettingSection, boolean>>({
     basic: true,
     ports: false,
@@ -64,16 +71,19 @@ export function DockerContainerDetailModal({
     capabilities: false,
   });
 
+  const containerId = container?.id ?? null;
+
   useEffect(() => {
-    if (!open || !container) return;
+    if (!open || !containerId) return;
     let cancelled = false;
     setLoading(true);
     setError(null);
-    void inspectContainer(transport, sessionId, cmdPrefix, container.id)
+    void inspectContainer(transport, sessionId, cmdPrefix, containerId)
       .then((d) => {
         if (cancelled) return;
         setDetail(d);
         setDraft(JSON.parse(JSON.stringify(d)) as DockerContainerDetail);
+        setCustomNetworkSelected(false);
       })
       .catch((err) => {
         if (!cancelled) {
@@ -86,7 +96,7 @@ export function DockerContainerDetailModal({
     return () => {
       cancelled = true;
     };
-  }, [open, container, sessionId, cmdPrefix, transport]);
+  }, [open, containerId, sessionId, cmdPrefix, transport]);
 
   if (!open || !container) return null;
 
@@ -266,6 +276,7 @@ export function DockerContainerDetailModal({
                   ) : (
                     <ChevronRight className="h-4 w-4 text-slate-400" />
                   )}
+                  <SlidersHorizontal className="h-3.5 w-3.5 text-sky-400" />
                   <span>{isEn ? 'Basic Settings' : '基本设置'}</span>
                 </button>
                 {openSections.basic && (
@@ -307,6 +318,7 @@ export function DockerContainerDetailModal({
                     ) : (
                       <ChevronRight className="h-4 w-4 text-slate-400" />
                     )}
+                    <ArrowLeftRight className="h-3.5 w-3.5 text-emerald-400" />
                     <span>{isEn ? 'Port Settings' : '端口设置'}</span>
                   </span>
                   <span className="text-[11px] text-slate-400">{draft.ports.length}</span>
@@ -519,6 +531,7 @@ export function DockerContainerDetailModal({
                     ) : (
                       <ChevronRight className="h-4 w-4 text-slate-400" />
                     )}
+                    <Braces className="h-3.5 w-3.5 text-violet-400" />
                     <span>{isEn ? 'Environment Variables' : '环境变量'}</span>
                   </span>
                   <span className="text-[11px] text-slate-400">{draft.env.length}</span>
@@ -590,7 +603,7 @@ export function DockerContainerDetailModal({
                 )}
               </div>
 
-              {/* Section 5: Capabilities / Restart / Network */}
+              {/* Section 5: Network / Restart / Capabilities */}
               <div className="overflow-hidden rounded-xl border border-white/10 bg-white/[0.03]">
                 <button
                   type="button"
@@ -602,49 +615,158 @@ export function DockerContainerDetailModal({
                   ) : (
                     <ChevronRight className="h-4 w-4 text-slate-400" />
                   )}
-                  <span>{isEn ? 'Capabilities & Runtime' : '功能'}</span>
+                  <Network className="h-3.5 w-3.5 text-cyan-400" />
+                  <span>{isEn ? 'Network & Runtime' : '网络与运行'}</span>
                 </button>
-                {openSections.capabilities && (
-                  <div className="grid grid-cols-1 gap-3 border-t border-white/8 p-3.5 sm:grid-cols-2">
-                    <div>
-                      <label className="mb-1 block text-[11px] text-slate-400">
-                        {isEn ? 'Restart Policy' : '重启策略'}
+                {openSections.capabilities && (() => {
+                  const restartOptions: Array<{ value: string; label: string }> = [
+                    { value: 'no', label: 'no' },
+                    { value: 'always', label: 'always' },
+                    { value: 'unless-stopped', label: 'unless-stopped' },
+                    { value: 'on-failure', label: 'on-failure' },
+                  ];
+                  const builtinNetworks = ['bridge', 'host', 'none'];
+                  const customHostNetworks = Array.from(
+                    new Set(
+                      availableNetworks
+                        .map((n) => n.trim())
+                        .filter((n) => n && !builtinNetworks.includes(n) && n !== 'default')
+                    )
+                  );
+                  const networkOptions = [...builtinNetworks, ...customHostNetworks];
+                  const normalizedMode =
+                    !draft.networkMode || draft.networkMode === 'default'
+                      ? 'bridge'
+                      : draft.networkMode;
+                  const isCustomMode =
+                    customNetworkSelected || !networkOptions.includes(normalizedMode);
+
+                  return (
+                    <div className="space-y-4 border-t border-white/8 p-3.5">
+                      <div>
+                        <label className="mb-2 block text-[11px] text-slate-400">
+                          {isEn ? 'Restart Policy' : '重启策略'}
+                        </label>
+                        <div className="flex flex-wrap gap-2" role="radiogroup" aria-label={isEn ? 'Restart Policy' : '重启策略'}>
+                          {restartOptions.map((opt) => {
+                            const selected = (draft.restartPolicy || 'no') === opt.value;
+                            return (
+                              <button
+                                key={opt.value}
+                                type="button"
+                                role="radio"
+                                aria-checked={selected}
+                                onClick={() => setDraft({ ...draft, restartPolicy: opt.value })}
+                                className={`inline-flex items-center gap-1.5 rounded-lg border px-2.5 py-1.5 font-mono text-xs transition ${
+                                  selected
+                                    ? 'border-emerald-500/60 bg-emerald-500/15 text-emerald-300'
+                                    : 'border-white/10 bg-black/20 text-slate-300 hover:bg-white/[0.06]'
+                                }`}
+                              >
+                                <span
+                                  className={`flex h-3 w-3 shrink-0 items-center justify-center rounded-full border ${
+                                    selected ? 'border-emerald-400' : 'border-slate-500'
+                                  }`}
+                                >
+                                  {selected && (
+                                    <span className="h-1.5 w-1.5 rounded-full bg-emerald-400" />
+                                  )}
+                                </span>
+                                <span>{opt.label}</span>
+                              </button>
+                            );
+                          })}
+                        </div>
+                      </div>
+
+                      <div>
+                        <label className="mb-2 block text-[11px] text-slate-400">
+                          {isEn ? 'Network Mode' : '网络模式'}
+                        </label>
+                        <div className="flex flex-wrap gap-2" role="radiogroup" aria-label={isEn ? 'Network Mode' : '网络模式'}>
+                          {networkOptions.map((net) => {
+                            const selected = !isCustomMode && normalizedMode === net;
+                            return (
+                              <button
+                                key={net}
+                                type="button"
+                                role="radio"
+                                aria-checked={selected}
+                                onClick={() => {
+                                  setCustomNetworkSelected(false);
+                                  setDraft({ ...draft, networkMode: net });
+                                }}
+                                className={`inline-flex items-center gap-1.5 rounded-lg border px-2.5 py-1.5 font-mono text-xs transition ${
+                                  selected
+                                    ? 'border-sky-500/60 bg-sky-500/15 text-sky-300'
+                                    : 'border-white/10 bg-black/20 text-slate-300 hover:bg-white/[0.06]'
+                                }`}
+                              >
+                                <span
+                                  className={`flex h-3 w-3 shrink-0 items-center justify-center rounded-full border ${
+                                    selected ? 'border-sky-400' : 'border-slate-500'
+                                  }`}
+                                >
+                                  {selected && (
+                                    <span className="h-1.5 w-1.5 rounded-full bg-sky-400" />
+                                  )}
+                                </span>
+                                <span>{net}</span>
+                              </button>
+                            );
+                          })}
+                          <button
+                            type="button"
+                            role="radio"
+                            aria-checked={isCustomMode}
+                            onClick={() => {
+                              setCustomNetworkSelected(true);
+                              if (networkOptions.includes(normalizedMode)) {
+                                setDraft({ ...draft, networkMode: '' });
+                              }
+                            }}
+                            className={`inline-flex items-center gap-1.5 rounded-lg border px-2.5 py-1.5 text-xs transition ${
+                              isCustomMode
+                                ? 'border-sky-500/60 bg-sky-500/15 text-sky-300'
+                                : 'border-white/10 bg-black/20 text-slate-300 hover:bg-white/[0.06]'
+                            }`}
+                          >
+                            <span
+                              className={`flex h-3 w-3 shrink-0 items-center justify-center rounded-full border ${
+                                isCustomMode ? 'border-sky-400' : 'border-slate-500'
+                              }`}
+                            >
+                              {isCustomMode && (
+                                <span className="h-1.5 w-1.5 rounded-full bg-sky-400" />
+                              )}
+                            </span>
+                            <span>{isEn ? 'Custom' : '自定义'}</span>
+                          </button>
+                        </div>
+                        {isCustomMode && (
+                          <input
+                            value={draft.networkMode}
+                            onChange={(e) => setDraft({ ...draft, networkMode: e.target.value })}
+                            placeholder={isEn ? 'e.g. container:name or custom network' : '例如 container:容器名 或自定义网络名'}
+                            className="mt-2 w-full rounded-lg border border-white/10 bg-black/25 px-2.5 py-1.5 font-mono text-xs outline-none focus:border-sky-500/60"
+                          />
+                        )}
+                      </div>
+
+                      <label className="flex cursor-pointer items-center gap-2 pt-0.5">
+                        <input
+                          type="checkbox"
+                          checked={draft.privileged}
+                          onChange={(e) => setDraft({ ...draft, privileged: e.target.checked })}
+                          className="h-3.5 w-3.5 accent-emerald-500"
+                        />
+                        <span className="text-slate-200">
+                          {isEn ? 'Privileged Mode (--privileged)' : '使用高权限执行容器 (--privileged)'}
+                        </span>
                       </label>
-                      <select
-                        value={draft.restartPolicy}
-                        onChange={(e) => setDraft({ ...draft, restartPolicy: e.target.value })}
-                        className="w-full rounded-lg border border-white/10 bg-[#0d121c] px-2.5 py-1.5 text-xs outline-none"
-                      >
-                        <option value="no">no</option>
-                        <option value="always">always</option>
-                        <option value="unless-stopped">unless-stopped</option>
-                        <option value="on-failure">on-failure</option>
-                      </select>
                     </div>
-                    <div>
-                      <label className="mb-1 block text-[11px] text-slate-400">
-                        {isEn ? 'Network Mode' : '网络模式'}
-                      </label>
-                      <input
-                        value={draft.networkMode}
-                        onChange={(e) => setDraft({ ...draft, networkMode: e.target.value })}
-                        placeholder="bridge / host / custom"
-                        className="w-full rounded-lg border border-white/10 bg-black/25 px-2.5 py-1.5 font-mono text-xs outline-none"
-                      />
-                    </div>
-                    <label className="flex cursor-pointer items-center gap-2 sm:col-span-2">
-                      <input
-                        type="checkbox"
-                        checked={draft.privileged}
-                        onChange={(e) => setDraft({ ...draft, privileged: e.target.checked })}
-                        className="h-3.5 w-3.5 accent-emerald-500"
-                      />
-                      <span className="text-slate-200">
-                        {isEn ? 'Privileged Mode (--privileged)' : '使用高权限执行容器 (--privileged)'}
-                      </span>
-                    </label>
-                  </div>
-                )}
+                  );
+                })()}
               </div>
             </div>
           )}
