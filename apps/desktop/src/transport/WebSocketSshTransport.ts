@@ -170,7 +170,7 @@ export class WebSocketSshTransport implements ISshTransport {
       const base = getCloudServerUrl();
       const wsBase = base.replace(/^https:/, 'wss:').replace(/^http:/, 'ws:');
       const token = encodeURIComponent(getCloudToken());
-      const url = `${wsBase}/ws/ssh?token=${token}`;
+      const url = `${wsBase}/api/v1/apps/issh/ext/ws/ssh?token=${token}`;
       const ws = new WebSocket(url);
 
       ws.onopen = () => {

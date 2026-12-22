@@ -6,6 +6,7 @@ import tauriConf from './src-tauri/tauri.conf.json';
 // 单一版本源：src-tauri/tauri.conf.json 的 version 字段。
 // 构建时注入 __APP_VERSION__，前端更新检测的"当前版本"永远与安装包一致，避免版本号漂移。
 export default defineConfig({
+  base: './',
   plugins: [react(), tailwindcss()],
   clearScreen: false,
   define: {

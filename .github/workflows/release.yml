@@ -1309,3 +1309,32 @@ jobs:
           "$BUILD_TOOLS/apksigner" verify "$OUT_APK"
 
           gh release upload "${GITHUB_REF_NAME}" "$OUT_APK" --clobber
+
+  publish-web:
+    needs: publish-windows
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+
+      - name: Sync version & build Web dist
+        run: |
+          npm run version:sync
+          npm install --no-audit --no-fund
+          npm run build:core
+          npm --workspace=@issh/desktop run build
+
+      - name: Package & upload ISSH Web dist to GitHub Release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          OUT_TAR="issh-web-dist.tar.gz"
+          tar -czf "$OUT_TAR" -C apps/desktop/dist .
+          gh release upload "${GITHUB_REF_NAME}" "$OUT_TAR" --clobber

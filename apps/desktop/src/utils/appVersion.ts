@@ -5,7 +5,7 @@ import { isTauriRuntime } from '../transport/runtime';
 // 请勿在此硬编码版本号，发版只需改 tauri.conf.json 并执行 `npm run version:sync`。
 declare const __APP_VERSION__: string;
 export const APP_VERSION: string = __APP_VERSION__;
-export const GITHUB_REPO_URL = 'https://github.com/666zhaobo666/ISSH';
+export const GITHUB_REPO_URL = 'https://github.com/J-DevHub/ISSH';
 
 export interface ReleaseAsset {
   name: string;
@@ -41,36 +41,51 @@ export function compareSemver(a: string, b: string): number {
  * 1. First queries the ISSH Go backend (/api/app/latest, cached 5m, fast in China, no GitHub rate limit).
  * 2. Falls back directly to GitHub Releases API if the backend is unreachable.
  */
-export async function checkAppUpdate(forceRefresh = false): Promise<UpdateCheckResult> {
+export async function checkAppUpdate(_forceRefresh = false): Promise<UpdateCheckResult> {
   const base = getCloudServerUrl();
-  const serverEndpoint = `${base}/api/app/latest${forceRefresh ? '?refresh=1' : ''}`;
+  const platform =
+    typeof navigator !== 'undefined' && /android/i.test(navigator.userAgent)
+      ? 'android'
+      : 'windows';
+  const serverEndpoint = `${base}/api/v1/apps/issh/releases/latest?platform=${platform}&channel=stable`;
 
   try {
     const res = await fetch(serverEndpoint);
     if (res.ok) {
       const data = (await res.json()) as {
         hasRelease: boolean;
-        version?: string;
-        tagName?: string;
-        notes?: string;
-        publishedAt?: string;
-        htmlUrl?: string;
-        assets?: ReleaseAsset[];
+        release?: {
+          version?: string;
+          downloadUrl?: string;
+          changelog?: string;
+          publishedAt?: string;
+          platform?: string;
+        };
       };
-      const latest = data.version ?? '';
+      const rel = data.release;
+      const latest = (rel?.version ?? '').replace(/^v/i, '');
+      const assets: ReleaseAsset[] = rel?.downloadUrl
+        ? [
+            {
+              name: `ISSH-${latest}-${rel.platform || platform}`,
+              downloadUrl: rel.downloadUrl,
+              size: 0,
+            },
+          ]
+        : [];
       return {
-        hasRelease: Boolean(data.hasRelease),
+        hasRelease: Boolean(data.hasRelease && latest),
         hasUpdate:
           Boolean(data.hasRelease) &&
           latest.length > 0 &&
           compareSemver(latest, APP_VERSION) > 0,
         currentVersion: APP_VERSION,
         latestVersion: latest || APP_VERSION,
-        tagName: data.tagName ?? `v${APP_VERSION}`,
-        notes: data.notes ?? '',
-        publishedAt: data.publishedAt ?? '',
-        htmlUrl: data.htmlUrl ?? `${GITHUB_REPO_URL}/releases`,
-        assets: data.assets ?? [],
+        tagName: latest ? `v${latest}` : `v${APP_VERSION}`,
+        notes: rel?.changelog ?? '',
+        publishedAt: rel?.publishedAt ?? '',
+        htmlUrl: `${GITHUB_REPO_URL}/releases`,
+        assets,
         source: 'server',
       };
     }
@@ -79,7 +94,7 @@ export async function checkAppUpdate(forceRefresh = false): Promise<UpdateCheckR
   }
 
   const ghRes = await fetch(
-    'https://api.github.com/repos/666zhaobo666/ISSH/releases/latest',
+    'https://api.github.com/repos/J-DevHub/ISSH/releases/latest',
     { headers: { Accept: 'application/vnd.github+json' } }
   );
   if (ghRes.status === 404) {
