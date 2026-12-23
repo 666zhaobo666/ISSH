@@ -2439,7 +2439,7 @@ export function App() {
                   onClick={() => setActiveView('hosts')}
                   className="flex items-center gap-2 text-left"
                 >
-                  <div className="flex h-7 w-7 items-center justify-center rounded-lg bg-emerald-500/20 text-emerald-400 ring-1 ring-emerald-500/35">
+                  <div className="flex h-7 w-7 items-center justify-center rounded-xl bg-[#5B6AF0]/20 text-[#7B87F5] ring-1 ring-[#7B87F5]/35">
                     <TerminalIcon className="h-4 w-4" />
                   </div>
                   <span className="text-sm font-bold tracking-wide text-slate-100">
@@ -2486,7 +2486,7 @@ export function App() {
                       navCollapsed ? 'justify-center px-0' : 'gap-2.5 px-2.5'
                     } ${
                       isHostsActive
-                        ? 'bg-emerald-500/18 text-emerald-300 ring-1 ring-emerald-500/35'
+                        ? 'bg-[#5B6AF0]/18 text-[#7B87F5] font-semibold ring-1 ring-[#7B87F5]/35'
                         : 'text-slate-300 hover:bg-white/6 hover:text-white'
                     }`}
                   >
@@ -2509,7 +2509,7 @@ export function App() {
                   navCollapsed ? 'justify-center px-0' : 'gap-2.5 px-2.5'
                 } ${
                   isSplitActive
-                    ? 'bg-emerald-500/18 text-emerald-300 ring-1 ring-emerald-500/35'
+                    ? 'bg-[#5B6AF0]/18 text-[#7B87F5] font-semibold ring-1 ring-[#7B87F5]/35'
                     : 'text-slate-300 hover:bg-white/6 hover:text-white'
                 }`}
               >
@@ -2534,7 +2534,7 @@ export function App() {
                   navCollapsed ? 'justify-center px-0' : 'gap-2.5 px-2.5'
                 } ${
                   activeView === 'docker'
-                    ? 'bg-emerald-500/18 text-emerald-300 ring-1 ring-emerald-500/35'
+                    ? 'bg-[#5B6AF0]/18 text-[#7B87F5] font-semibold ring-1 ring-[#7B87F5]/35'
                     : 'text-slate-300 hover:bg-white/6 hover:text-white'
                 }`}
               >
@@ -2631,7 +2631,7 @@ export function App() {
                   navCollapsed ? 'justify-center px-0' : 'gap-2.5 px-2.5'
                 } ${
                   activeView === 'sessionLogs'
-                    ? 'bg-emerald-500/18 text-emerald-300 ring-1 ring-emerald-500/35'
+                    ? 'bg-[#5B6AF0]/18 text-[#7B87F5] font-semibold ring-1 ring-[#7B87F5]/35'
                     : 'text-slate-300 hover:bg-white/6 hover:text-white'
                 }`}
               >
@@ -2654,7 +2654,7 @@ export function App() {
                   navCollapsed ? 'justify-center px-0' : 'gap-2.5 px-2.5'
                 } ${
                   activeView === 'keychain'
-                    ? 'bg-emerald-500/18 text-emerald-300 ring-1 ring-emerald-500/35'
+                    ? 'bg-[#5B6AF0]/18 text-[#7B87F5] font-semibold ring-1 ring-[#7B87F5]/35'
                     : 'text-slate-300 hover:bg-white/6 hover:text-white'
                 }`}
               >
@@ -2677,7 +2677,7 @@ export function App() {
                   navCollapsed ? 'justify-center px-0' : 'gap-2.5 px-2.5'
                 } ${
                   activeView === 'jumpRoutes'
-                    ? 'bg-emerald-500/18 text-emerald-300 ring-1 ring-emerald-500/35'
+                    ? 'bg-[#5B6AF0]/18 text-[#7B87F5] font-semibold ring-1 ring-[#7B87F5]/35'
                     : 'text-slate-300 hover:bg-white/6 hover:text-white'
                 }`}
               >
@@ -2700,7 +2700,7 @@ export function App() {
                   navCollapsed ? 'justify-center px-0' : 'gap-2.5 px-2.5'
                 } ${
                   activeView === 'portForward'
-                    ? 'bg-emerald-500/18 text-emerald-300 ring-1 ring-emerald-500/35'
+                    ? 'bg-[#5B6AF0]/18 text-[#7B87F5] font-semibold ring-1 ring-[#7B87F5]/35'
                     : 'text-slate-300 hover:bg-white/6 hover:text-white'
                 }`}
               >
@@ -2723,7 +2723,7 @@ export function App() {
                   navCollapsed ? 'justify-center px-0' : 'gap-2.5 px-2.5'
                 } ${
                   activeView === 'knownHosts'
-                    ? 'bg-emerald-500/18 text-emerald-300 ring-1 ring-emerald-500/35'
+                    ? 'bg-[#5B6AF0]/18 text-[#7B87F5] font-semibold ring-1 ring-[#7B87F5]/35'
                     : 'text-slate-300 hover:bg-white/6 hover:text-white'
                 }`}
               >
@@ -2746,7 +2746,7 @@ export function App() {
                   navCollapsed ? 'justify-center px-0' : 'gap-2.5 px-2.5'
                 } ${
                   activeView === 'snippets'
-                    ? 'bg-emerald-500/18 text-emerald-300 ring-1 ring-emerald-500/35'
+                    ? 'bg-[#5B6AF0]/18 text-[#7B87F5] font-semibold ring-1 ring-[#7B87F5]/35'
                     : 'text-slate-300 hover:bg-white/6 hover:text-white'
                 }`}
               >
@@ -2769,7 +2769,7 @@ export function App() {
                   navCollapsed ? 'justify-center px-0' : 'gap-2.5 px-2.5'
                 } ${
                   activeView === 'notes'
-                    ? 'bg-emerald-500/18 text-emerald-300 ring-1 ring-emerald-500/35'
+                    ? 'bg-[#5B6AF0]/18 text-[#7B87F5] font-semibold ring-1 ring-[#7B87F5]/35'
                     : 'text-slate-300 hover:bg-white/6 hover:text-white'
                 }`}
               >

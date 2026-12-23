@@ -240,10 +240,10 @@ export function HostsManagerPane({
             <button
               type="button"
               onClick={onImportHosts}
-              className="jelly-press flex items-center gap-1.5 rounded-lg border border-white/10 bg-white/5 px-2.5 py-1.5 font-medium text-slate-200 transition hover:bg-white/10"
+              className="jelly-press flex items-center gap-1.5 rounded-xl border border-[var(--issh-line)] bg-[var(--issh-surface)] px-3 py-1.5 font-medium text-slate-200 transition hover:bg-[var(--issh-surface-soft)]"
               title={isEn ? 'Import Hosts' : '导入主机'}
             >
-              <Upload className="h-3.5 w-3.5 text-emerald-400" />
+              <Upload className="h-3.5 w-3.5 text-[#7B87F5]" />
               <span>{isEn ? 'Import' : '导入'}</span>
             </button>
           )}
@@ -251,17 +251,17 @@ export function HostsManagerPane({
             <button
               type="button"
               onClick={handleExportHosts}
-              className="jelly-press flex items-center gap-1.5 rounded-lg border border-white/10 bg-white/5 px-2.5 py-1.5 font-medium text-slate-200 transition hover:bg-white/10"
+              className="jelly-press flex items-center gap-1.5 rounded-xl border border-[var(--issh-line)] bg-[var(--issh-surface)] px-3 py-1.5 font-medium text-slate-200 transition hover:bg-[var(--issh-surface-soft)]"
               title={isEn ? 'Export Hosts JSON' : '导出主机 JSON'}
             >
-              <Download className="h-3.5 w-3.5 text-sky-400" />
+              <Download className="h-3.5 w-3.5 text-[#7B87F5]" />
               <span>{isEn ? 'Export' : '导出'}</span>
             </button>
           )}
           <button
             type="button"
             onClick={onNewHost}
-            className="jelly-press flex items-center gap-1.5 rounded-lg bg-emerald-500 px-3.5 py-1.5 font-medium text-white transition hover:bg-emerald-400"
+            className="jelly-press flex items-center gap-1.5 rounded-xl bg-[#5B6AF0] px-4 py-1.5 font-semibold text-white shadow-md shadow-[#5B6AF0]/25 transition hover:bg-[#4756D9]"
           >
             <Plus className="h-3.5 w-3.5" />
             <span>{isEn ? 'New Host' : '新建主机'}</span>
@@ -270,24 +270,24 @@ export function HostsManagerPane({
       </div>
 
       {/* Horizontal Groups & Tags Filter Bar + View Controls */}
-      <div className="mb-4 flex flex-col gap-2 border-b border-white/10 pb-3">
+      <div className="mb-4 flex flex-col gap-2 border-b border-[var(--issh-line)] pb-3">
         <div className="flex items-center justify-between gap-2">
           <div className="flex min-w-0 flex-1 items-center gap-1.5 overflow-x-auto pb-0.5">
             <span className="mr-1 flex shrink-0 items-center gap-1 text-[11px] font-medium text-slate-400">
-              <FolderOpen className="h-3.5 w-3.5 text-amber-400" />
+              <FolderOpen className="h-3.5 w-3.5 text-[#7B87F5]" />
               <span>{isEn ? 'Groups' : '分组'}</span>
             </span>
             <button
               type="button"
               onClick={() => setSelectedGroup('__ALL__')}
-              className={`jelly-press flex shrink-0 items-center gap-1.5 rounded-full border px-2.5 py-1 text-[11px] transition ${
+              className={`jelly-press flex shrink-0 items-center gap-1.5 rounded-full border px-3 py-1 text-[11px] transition ${
                 selectedGroup === '__ALL__'
-                  ? 'border-emerald-500/45 bg-emerald-500/18 font-medium text-emerald-300'
-                  : 'border-white/10 bg-white/5 text-slate-300 hover:bg-white/10'
+                  ? 'border-[#7B87F5]/45 bg-[#5B6AF0]/18 font-semibold text-[#7B87F5]'
+                  : 'border-[var(--issh-line)] bg-[var(--issh-surface)] text-slate-300 hover:bg-[var(--issh-surface-soft)]'
               }`}
             >
               <span>{isEn ? 'All' : '全部'}</span>
-              <span className="rounded-full bg-black/25 px-1.5 text-[10px] opacity-80">
+              <span className="rounded-full bg-black/20 px-1.5 text-[10px] opacity-80">
                 {hosts.length}
               </span>
             </button>
@@ -296,16 +296,16 @@ export function HostsManagerPane({
                 key={g}
                 type="button"
                 onClick={() => setSelectedGroup(g)}
-                className={`jelly-press flex shrink-0 items-center gap-1.5 rounded-full border px-2.5 py-1 text-[11px] transition ${
+                className={`jelly-press flex shrink-0 items-center gap-1.5 rounded-full border px-3 py-1 text-[11px] transition ${
                   selectedGroup === g
-                    ? 'border-emerald-500/45 bg-emerald-500/18 font-medium text-emerald-300'
-                    : 'border-white/10 bg-white/5 text-slate-300 hover:bg-white/10'
+                    ? 'border-[#7B87F5]/45 bg-[#5B6AF0]/18 font-semibold text-[#7B87F5]'
+                    : 'border-[var(--issh-line)] bg-[var(--issh-surface)] text-slate-300 hover:bg-[var(--issh-surface-soft)]'
                 }`}
               >
                 <span className="max-w-[140px] truncate">
                   {g === '__UNGROUPED__' ? ungroupedLabel : g}
                 </span>
-                <span className="rounded-full bg-black/25 px-1.5 text-[10px] opacity-80">
+                <span className="rounded-full bg-black/20 px-1.5 text-[10px] opacity-80">
                   {count}
                 </span>
               </button>
@@ -419,12 +419,12 @@ export function HostsManagerPane({
           </p>
         </div>
       ) : viewMode === 'list' ? (
-        <div className="min-h-0 flex-1 space-y-1.5 overflow-y-auto">
+        <div className="min-h-0 flex-1 space-y-2 overflow-y-auto pr-0.5">
           {filtered.map((h) => (
             <div
               key={h.id}
               onDoubleClick={() => onConnect(h)}
-              className="group flex items-center justify-between gap-3 rounded-xl border border-white/10 bg-[#0e1420] px-3.5 py-2.5 transition hover:border-emerald-500/40 hover:bg-[#111827]"
+              className="issh-card-surface group flex items-center justify-between gap-3 rounded-2xl px-4 py-3 transition hover:border-[#7B87F5]/45"
             >
               <div className="flex min-w-0 flex-1 items-center gap-3">
                 <HostBadgeIcon host={h} size="sm" />
@@ -439,19 +439,19 @@ export function HostsManagerPane({
                   {h.port !== 22 ? `:${h.port}` : ''}
                 </div>
                 <span
-                  className={`hidden shrink-0 rounded px-1.5 py-0.5 font-mono text-[10px] font-semibold sm:inline-block ${
+                  className={`hidden shrink-0 rounded-full px-2 py-0.5 font-mono text-[10px] font-semibold sm:inline-block ${
                     h.protocol === 'rdp'
-                      ? 'bg-indigo-500/20 text-indigo-300'
+                      ? 'bg-[#5B6AF0]/20 text-[#7B87F5]'
                       : h.protocol === 'telnet'
                         ? 'bg-amber-500/15 text-amber-300'
                         : h.protocol === 'serial'
                           ? 'bg-cyan-500/15 text-cyan-300'
-                          : 'bg-sky-500/15 text-sky-300'
+                          : 'bg-[#5B6AF0]/15 text-[#7B87F5]'
                   }`}
                 >
                   {(h.protocol ?? 'ssh').toUpperCase()}
                 </span>
-                <span className="hidden shrink-0 rounded bg-white/5 px-1.5 py-0.5 text-[10px] text-slate-400 lg:inline-block">
+                <span className="hidden shrink-0 rounded-full bg-white/5 px-2 py-0.5 text-[10px] text-slate-400 lg:inline-block">
                   {h.group?.trim() || ungroupedLabel}
                 </span>
               </div>
@@ -460,7 +460,7 @@ export function HostsManagerPane({
                 <button
                   type="button"
                   onClick={() => onEditHost(h)}
-                  className="rounded p-1 text-slate-400 hover:bg-white/10 hover:text-white"
+                  className="rounded-lg p-1.5 text-slate-400 hover:bg-white/10 hover:text-white"
                   title={isEn ? 'Edit' : '编辑'}
                 >
                   <Edit2 className="h-3.5 w-3.5" />
@@ -468,7 +468,7 @@ export function HostsManagerPane({
                 <button
                   type="button"
                   onClick={() => onDuplicateHost(h)}
-                  className="rounded p-1 text-slate-400 hover:bg-white/10 hover:text-white"
+                  className="rounded-lg p-1.5 text-slate-400 hover:bg-white/10 hover:text-white"
                   title={isEn ? 'Duplicate' : '复制'}
                 >
                   <Copy className="h-3.5 w-3.5" />
@@ -487,7 +487,7 @@ export function HostsManagerPane({
                       if (ok) onDeleteHost(h.id);
                     });
                   }}
-                  className="rounded p-1 text-slate-400 hover:bg-white/10 hover:text-rose-400"
+                  className="rounded-lg p-1.5 text-slate-400 hover:bg-white/10 hover:text-rose-400"
                   title={isEn ? 'Delete' : '删除'}
                 >
                   <Trash2 className="h-3.5 w-3.5" />
@@ -495,7 +495,7 @@ export function HostsManagerPane({
                 <button
                   type="button"
                   onClick={() => onConnect(h)}
-                  className="jelly-press ml-1 flex shrink-0 items-center gap-1 whitespace-nowrap rounded-md border border-emerald-500/40 bg-emerald-500/20 px-2.5 py-1 text-[11px] font-medium text-emerald-300 transition hover:bg-emerald-500 hover:text-white"
+                  className="jelly-press ml-1 flex shrink-0 items-center gap-1 whitespace-nowrap rounded-xl border border-[#7B87F5]/40 bg-[#5B6AF0]/18 px-3 py-1.5 text-[11px] font-semibold text-[#7B87F5] transition hover:bg-[#5B6AF0] hover:text-white"
                 >
                   <Play className="h-3 w-3 shrink-0" />
                   {isEn ? 'Connect' : '连接'}
@@ -505,56 +505,56 @@ export function HostsManagerPane({
           ))}
         </div>
       ) : (
-        <div className="grid grid-cols-[repeat(auto-fill,minmax(270px,1fr))] content-start gap-3 overflow-y-auto">
+        <div className="grid grid-cols-[repeat(auto-fill,minmax(275px,1fr))] content-start gap-3.5 overflow-y-auto pr-0.5 pb-4">
           {filtered.map((h) => (
             <div
               key={h.id}
               onDoubleClick={() => onConnect(h)}
-              className="group flex flex-col justify-between rounded-xl border border-white/10 bg-[#0e1420] p-3.5 transition hover:border-sky-500/40 hover:bg-[#111827]"
+              className="issh-card-surface group flex flex-col justify-between rounded-[20px] p-4 transition duration-200 hover:-translate-y-0.5 hover:border-[#7B87F5]/45"
             >
               <div>
                 <div className="flex items-start justify-between gap-2">
-                  <div className="flex min-w-0 items-center gap-2.5">
+                  <div className="flex min-w-0 items-center gap-3">
                     <HostBadgeIcon host={h} size="md" />
                     <div className="min-w-0">
                       <div className="flex items-center gap-1.5">
-                        <span className="truncate font-semibold text-white">
+                        <span className="truncate text-[14px] font-bold tracking-tight text-white">
                           {h.name}
                         </span>
                         {h.protocol === 'rdp' && (
-                          <span className="shrink-0 rounded bg-indigo-500/20 px-1.5 py-0.5 font-mono text-[9.5px] font-semibold text-indigo-300">
+                          <span className="shrink-0 rounded-full bg-[#5B6AF0]/20 px-2 py-0.5 font-mono text-[9.5px] font-semibold text-[#7B87F5]">
                             RDP
                           </span>
                         )}
                         {h.protocol === 'telnet' && (
-                          <span className="shrink-0 rounded bg-amber-500/15 px-1.5 py-0.5 font-mono text-[9.5px] font-semibold text-amber-300">
+                          <span className="shrink-0 rounded-full bg-amber-500/15 px-2 py-0.5 font-mono text-[9.5px] font-semibold text-amber-300">
                             TELNET
                           </span>
                         )}
                         {h.protocol === 'serial' && (
-                          <span className="shrink-0 rounded bg-cyan-500/15 px-1.5 py-0.5 font-mono text-[9.5px] font-semibold text-cyan-300">
+                          <span className="shrink-0 rounded-full bg-cyan-500/15 px-2 py-0.5 font-mono text-[9.5px] font-semibold text-cyan-300">
                             SERIAL
                           </span>
                         )}
                       </div>
-                      <div className="truncate font-mono text-[11px] text-slate-400">
+                      <div className="mt-0.5 truncate font-mono text-[11px] text-slate-400">
                         {h.username}@{maskHostAddr(h.host, maskIp)}:{h.port}
                       </div>
                     </div>
                   </div>
 
-                  <span className="shrink-0 rounded bg-white/5 px-1.5 py-0.5 text-[10px] text-slate-400">
+                  <span className="shrink-0 rounded-full bg-white/5 px-2 py-0.5 text-[10px] text-slate-400">
                     {h.group?.trim() || ungroupedLabel}
                   </span>
                 </div>
 
                 {/* Tags */}
                 {(h.tags?.length ?? 0) > 0 && (
-                  <div className="mt-2.5 flex flex-wrap gap-1">
+                  <div className="mt-3 flex flex-wrap gap-1.5">
                     {h.tags!.map((tag) => (
                       <span
                         key={tag}
-                        className="rounded bg-violet-500/15 px-1.5 py-0.5 text-[10px] text-violet-300"
+                        className="rounded-full bg-[#5B6AF0]/15 px-2 py-0.5 text-[10px] font-medium text-[#7B87F5]"
                       >
                         #{tag}
                       </span>
@@ -564,8 +564,8 @@ export function HostsManagerPane({
               </div>
 
               {/* Actions */}
-              <div className="mt-3 flex items-center justify-between gap-2 border-t border-white/5 pt-2.5">
-                <span className="flex min-w-0 items-center gap-1 truncate text-[10px] text-slate-500">
+              <div className="mt-3.5 flex items-center justify-between gap-2 border-t border-[var(--issh-line-subtle)] pt-3">
+                <span className="flex min-w-0 items-center gap-1 truncate text-[10.5px] text-slate-400">
                   {h.auth.type === 'password' ? (
                     <>
                       <Lock className="h-3 w-3 shrink-0" /> {isEn ? 'Password' : '密码'}
@@ -585,7 +585,7 @@ export function HostsManagerPane({
                   <button
                     type="button"
                     onClick={() => onEditHost(h)}
-                    className="rounded p-1 text-slate-400 hover:bg-white/10 hover:text-white"
+                    className="rounded-lg p-1.5 text-slate-400 hover:bg-white/10 hover:text-white"
                     title={isEn ? 'Edit' : '编辑'}
                   >
                     <Edit2 className="h-3.5 w-3.5" />
@@ -593,7 +593,7 @@ export function HostsManagerPane({
                   <button
                     type="button"
                     onClick={() => onDuplicateHost(h)}
-                    className="rounded p-1 text-slate-400 hover:bg-white/10 hover:text-white"
+                    className="rounded-lg p-1.5 text-slate-400 hover:bg-white/10 hover:text-white"
                     title={isEn ? 'Duplicate' : '复制配置'}
                   >
                     <Copy className="h-3.5 w-3.5" />
@@ -612,7 +612,7 @@ export function HostsManagerPane({
                         if (ok) onDeleteHost(h.id);
                       });
                     }}
-                    className="rounded p-1 text-slate-400 hover:bg-white/10 hover:text-rose-400"
+                    className="rounded-lg p-1.5 text-slate-400 hover:bg-white/10 hover:text-rose-400"
                     title={isEn ? 'Delete' : '删除'}
                   >
                     <Trash2 className="h-3.5 w-3.5" />
@@ -620,7 +620,7 @@ export function HostsManagerPane({
                   <button
                     type="button"
                     onClick={() => onConnect(h)}
-                    className="jelly-press ml-1 flex shrink-0 items-center gap-1 whitespace-nowrap rounded-md border border-emerald-500/40 bg-emerald-500/20 px-2.5 py-1 text-[11px] font-medium text-emerald-300 transition hover:bg-emerald-500 hover:text-white"
+                    className="jelly-press ml-1 flex shrink-0 items-center gap-1 whitespace-nowrap rounded-xl border border-[#7B87F5]/40 bg-[#5B6AF0]/18 px-3 py-1.5 text-[11px] font-semibold text-[#7B87F5] transition hover:bg-[#5B6AF0] hover:text-white"
                   >
                     <Play className="h-3 w-3 shrink-0" />
                     {isEn ? 'Connect' : '连接'}

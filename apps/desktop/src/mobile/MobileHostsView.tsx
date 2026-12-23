@@ -184,8 +184,8 @@ export function MobileHostsView({
                 onClick={() => setSelectedGroup(g.id)}
                 className={`h-9 shrink-0 rounded-full border px-3.5 text-xs font-medium transition active:scale-95 ${
                   active
-                    ? 'border-sky-400/60 bg-sky-500/20 text-sky-300'
-                    : 'border-white/10 bg-white/[0.04] text-slate-400'
+                    ? 'border-[#7B87F5]/50 bg-[#5B6AF0]/20 font-semibold text-[#7B87F5]'
+                    : 'border-[var(--issh-line)] bg-[var(--issh-surface)] text-slate-400'
                 }`}
               >
                 {g.label}
@@ -195,11 +195,11 @@ export function MobileHostsView({
         </div>
       </div>
 
-      {/* Termius-Style Big Touch Cards */}
+      {/* GlobalMeow-Style Elevated Touch Cards */}
       <div className="min-h-0 flex-1 overflow-y-auto p-4 pb-24">
         {filtered.length === 0 ? (
           <div className="flex h-full flex-col items-center justify-center gap-3 text-center text-slate-500">
-            <div className="flex h-16 w-16 items-center justify-center rounded-2xl bg-white/5 text-slate-400">
+            <div className="issh-card-surface flex h-16 w-16 items-center justify-center rounded-[20px] text-[#7B87F5]">
               <Server className="h-8 w-8" />
             </div>
             <p className="text-sm text-slate-400">
@@ -208,14 +208,14 @@ export function MobileHostsView({
             <button
               type="button"
               onClick={onNewHost}
-              className="mt-1 flex h-11 items-center gap-2 rounded-xl bg-sky-500 px-5 text-sm font-medium text-white active:scale-95"
+              className="mt-1 flex h-11 items-center gap-2 rounded-2xl bg-[#5B6AF0] px-5 text-sm font-semibold text-white shadow-lg shadow-[#5B6AF0]/25 active:scale-95"
             >
               <Plus className="h-4 w-4" /> 添加第一台主机
             </button>
           </div>
         ) : (
           <div
-            className={`grid gap-3 ${
+            className={`grid gap-3.5 ${
               isTablet ? 'grid-cols-2 lg:grid-cols-3' : 'grid-cols-1'
             }`}
           >
@@ -223,13 +223,13 @@ export function MobileHostsView({
               <div
                 key={h.id}
                 onClick={() => onConnect(h)}
-                className="flex min-h-[76px] cursor-pointer items-center justify-between gap-3 rounded-2xl border border-white/10 bg-[#111827] px-4 py-3.5 shadow-sm transition active:scale-[0.98] active:border-sky-500/50 active:bg-[#162033]"
+                className="issh-card-surface flex min-h-[82px] cursor-pointer items-center justify-between gap-3 rounded-[20px] px-4 py-3.5 transition active:scale-[0.985] active:border-[#7B87F5]/50"
               >
                 <div className="flex min-w-0 items-center gap-3.5">
                   <HostBadgeIcon host={h} size="lg" />
                   <div className="min-w-0">
                     <div className="flex items-center gap-1.5">
-                      <span className="truncate text-[15px] font-semibold text-white">
+                      <span className="truncate text-[15px] font-bold tracking-tight text-white">
                         {h.name}
                       </span>
                     </div>
@@ -241,9 +241,9 @@ export function MobileHostsView({
                         {h.tags.slice(0, 3).map((tag) => (
                           <span
                             key={tag}
-                            className="rounded-md bg-white/5 px-1.5 py-0.5 text-[10px] text-slate-400"
+                            className="rounded-full bg-[#5B6AF0]/15 px-2 py-0.5 text-[10px] font-medium text-[#7B87F5]"
                           >
-                            {tag}
+                            #{tag}
                           </span>
                         ))}
                       </div>
@@ -258,7 +258,7 @@ export function MobileHostsView({
                       e.stopPropagation();
                       setSheetHost(h);
                     }}
-                    className="flex h-11 w-11 shrink-0 items-center justify-center rounded-xl text-slate-400 active:bg-white/10 active:text-white"
+                    className="flex h-10 w-10 shrink-0 items-center justify-center rounded-xl text-slate-400 active:bg-white/10 active:text-white"
                     aria-label="更多操作"
                   >
                     <MoreVertical className="h-5 w-5" />
@@ -270,11 +270,11 @@ export function MobileHostsView({
         )}
       </div>
 
-      {/* Termius-style Floating Action Button (+) */}
+      {/* Floating Action Button (+) */}
       <button
         type="button"
         onClick={onNewHost}
-        className="jelly-press fixed bottom-20 right-5 z-20 flex h-14 w-14 items-center justify-center rounded-2xl bg-gradient-to-br from-emerald-500 to-green-600 text-white shadow-xl shadow-emerald-500/30 transition md:bottom-6 md:right-6"
+        className="jelly-press fixed bottom-20 right-5 z-20 flex h-14 w-14 items-center justify-center rounded-[20px] bg-gradient-to-br from-[#5B6AF0] to-[#7B87F5] text-white shadow-xl shadow-[#5B6AF0]/35 transition md:bottom-6 md:right-6"
         aria-label={t('hosts.addHost')}
       >
         <Plus className="h-6 w-6" />
@@ -288,7 +288,7 @@ export function MobileHostsView({
         >
           <div
             onClick={(e) => e.stopPropagation()}
-            className="rounded-t-3xl border-t border-white/15 bg-[#101622] p-4 pb-[calc(1rem+env(safe-area-inset-bottom))] shadow-2xl"
+            className="rounded-t-[28px] border-t border-[var(--issh-line)] bg-[var(--issh-surface)] p-4 pb-[calc(1rem+env(safe-area-inset-bottom))] shadow-2xl"
           >
             <div className="mx-auto mb-3 h-1 w-10 rounded-full bg-white/20" />
             <div className="mb-3 px-2">

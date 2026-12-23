@@ -582,24 +582,24 @@ export function ConnectModal({
   };
 
   return (
-    <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/60 p-4 backdrop-blur-sm">
+    <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/65 p-4 backdrop-blur-md">
       <form
         onSubmit={handleSubmit}
-        className="flex max-h-[90vh] w-full max-w-lg flex-col rounded-xl border border-white/15 bg-[#111827] p-5 shadow-2xl"
+        className="jelly-modal-enter issh-card-surface flex max-h-[90vh] w-full max-w-lg flex-col rounded-[24px] p-5 shadow-2xl"
       >
-        <div className="mb-3 flex shrink-0 items-center justify-between">
-          <h2 className="flex items-center gap-2 text-sm font-semibold text-white">
+        <div className="mb-3.5 flex shrink-0 items-center justify-between">
+          <h2 className="flex items-center gap-2 text-[15px] font-bold tracking-tight text-white">
             {editingHost ? (
-              <Save className="h-4 w-4 text-emerald-400" />
+              <Save className="h-4 w-4 text-[#7B87F5]" />
             ) : (
-              <Plus className="h-4 w-4 text-emerald-400" />
+              <Plus className="h-4 w-4 text-[#7B87F5]" />
             )}
             {editingHost ? '编辑主机' : '新建主机'}
           </h2>
           <button
             type="button"
             onClick={onClose}
-            className="jelly-press rounded p-1 text-slate-400 hover:bg-white/10 hover:text-white"
+            className="jelly-press rounded-xl p-1.5 text-slate-400 hover:bg-white/10 hover:text-white"
           >
             <X className="h-4 w-4" />
           </button>

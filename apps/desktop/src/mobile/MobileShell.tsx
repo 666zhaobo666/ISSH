@@ -442,10 +442,10 @@ export function MobileShell({
                   onClick={() => onChangeTab('hosts')}
                   className="flex items-center gap-2 text-left"
                 >
-                  <div className="flex h-8 w-8 items-center justify-center rounded-xl bg-emerald-500/20 text-emerald-400 ring-1 ring-emerald-500/35">
+                  <div className="flex h-8 w-8 items-center justify-center rounded-xl bg-[#5B6AF0]/20 text-[#7B87F5] ring-1 ring-[#7B87F5]/35">
                     <TerminalIcon className="h-4 w-4" />
                   </div>
-                  <span className="text-sm font-bold tracking-wide text-slate-100">
+                  <span className="text-sm font-bold tracking-tight text-slate-100">
                     ISSH
                   </span>
                 </button>
@@ -484,17 +484,17 @@ export function MobileShell({
                     type="button"
                     onClick={() => onChangeTab(item.id)}
                     title={label}
-                    className={`jelly-press flex w-full items-center rounded-xl py-2.5 text-[13px] font-medium transition ${
+                    className={`jelly-press flex w-full items-center rounded-2xl py-2.5 text-[13px] font-medium transition ${
                       tabletNavCollapsed ? 'justify-center px-0' : 'gap-3 px-3'
                     } ${
                       active
-                        ? 'bg-emerald-500/18 text-emerald-300 ring-1 ring-emerald-500/40'
+                        ? 'bg-[#5B6AF0]/18 text-[#7B87F5] font-semibold ring-1 ring-[#7B87F5]/35'
                         : 'text-slate-300 active:bg-white/5 hover:bg-white/6 hover:text-white'
                     }`}
                   >
                     <Icon
                       className={`h-5 w-5 shrink-0 ${
-                        active ? 'jelly-icon-active text-emerald-400' : 'text-slate-400'
+                        active ? 'jelly-icon-active text-[#7B87F5]' : 'text-slate-400'
                       }`}
                     />
                     {!tabletNavCollapsed && (
@@ -509,17 +509,17 @@ export function MobileShell({
                 type="button"
                 onClick={() => setToolboxOpen(true)}
                 title={isEn ? 'Toolbox' : '工具箱'}
-                className={`jelly-press flex w-full items-center rounded-xl py-2.5 text-[13px] font-medium transition ${
+                className={`jelly-press flex w-full items-center rounded-2xl py-2.5 text-[13px] font-medium transition ${
                   tabletNavCollapsed ? 'justify-center px-0' : 'gap-3 px-3'
                 } ${
                   isToolboxTabActive
-                    ? 'bg-emerald-500/18 text-emerald-300 ring-1 ring-emerald-500/40'
+                    ? 'bg-[#5B6AF0]/18 text-[#7B87F5] font-semibold ring-1 ring-[#7B87F5]/35'
                     : 'text-slate-300 active:bg-white/5 hover:bg-white/6 hover:text-white'
                 }`}
               >
                 <LayoutGrid
                   className={`h-5 w-5 shrink-0 ${
-                    isToolboxTabActive ? 'jelly-icon-active text-emerald-400' : 'text-slate-400'
+                    isToolboxTabActive ? 'jelly-icon-active text-[#7B87F5]' : 'text-slate-400'
                   }`}
                 />
                 {!tabletNavCollapsed && (
@@ -1156,9 +1156,9 @@ export function MobileShell({
             )}
           </div>
 
-          {/* PHONE BOTTOM NAVIGATION BAR (auto-hidden when keyboard opens or in fullscreen) */}
+          {/* PHONE BOTTOM NAVIGATION BAR (GlobalMeow pill indicator, auto-hidden when keyboard opens or in fullscreen) */}
           {!isTablet && !keyboardOpen && !mobileFullscreen && (
-            <nav className="grid shrink-0 auto-cols-fr grid-flow-col border-t border-white/10 bg-[#101622] pb-[env(safe-area-inset-bottom)]">
+            <nav className="grid shrink-0 auto-cols-fr grid-flow-col border-t border-[var(--issh-line)] bg-[var(--issh-shell)]/95 px-1.5 pt-1 backdrop-blur-md pb-[max(0.25rem,env(safe-area-inset-bottom))]">
               {primaryNavItems.map((item) => {
                 const Icon = item.icon;
                 const active = activeTab === item.id;
@@ -1168,11 +1168,17 @@ export function MobileShell({
                     key={item.id}
                     type="button"
                     onClick={() => onChangeTab(item.id)}
-                    className={`jelly-press flex h-15 flex-col items-center justify-center gap-1 py-2 text-[10.5px] transition ${
-                      active ? 'font-semibold text-emerald-400' : 'text-slate-400'
+                    className={`jelly-press flex h-14 flex-col items-center justify-center gap-0.5 text-[10.5px] transition ${
+                      active ? 'font-semibold text-[#7B87F5]' : 'text-slate-400'
                     }`}
                   >
-                    <Icon className={`h-5 w-5 ${active ? 'jelly-icon-active' : ''}`} />
+                    <span
+                      className={`flex items-center justify-center rounded-full px-3.5 py-1 transition ${
+                        active ? 'bg-[#5B6AF0]/18' : ''
+                      }`}
+                    >
+                      <Icon className={`h-[19px] w-[19px] ${active ? 'jelly-icon-active' : ''}`} />
+                    </span>
                     <span className="max-w-[56px] truncate">{label}</span>
                   </button>
                 );
@@ -1180,22 +1186,26 @@ export function MobileShell({
               <button
                 type="button"
                 onClick={() => setToolboxOpen(true)}
-                className={`jelly-press relative flex h-15 flex-col items-center justify-center gap-1 py-2 text-[10.5px] transition ${
+                className={`jelly-press relative flex h-14 flex-col items-center justify-center gap-0.5 text-[10.5px] transition ${
                   isToolboxTabActive || toolboxOpen
-                    ? 'font-semibold text-emerald-400'
+                    ? 'font-semibold text-[#7B87F5]'
                     : 'text-slate-400'
                 }`}
               >
-                <div className="relative">
+                <span
+                  className={`relative flex items-center justify-center rounded-full px-3.5 py-1 transition ${
+                    isToolboxTabActive || toolboxOpen ? 'bg-[#5B6AF0]/18' : ''
+                  }`}
+                >
                   <LayoutGrid
-                    className={`h-5 w-5 ${
+                    className={`h-[19px] w-[19px] ${
                       isToolboxTabActive || toolboxOpen ? 'jelly-icon-active' : ''
                     }`}
                   />
                   {updateInfo?.hasUpdate && (
-                    <span className="absolute -right-1 -top-0.5 h-2 w-2 rounded-full bg-rose-500" />
+                    <span className="absolute right-2.5 top-0.5 h-2 w-2 rounded-full bg-rose-500" />
                   )}
-                </div>
+                </span>
                 <span className="max-w-[56px] truncate">{isEn ? 'Tools' : '工具箱'}</span>
               </button>
             </nav>

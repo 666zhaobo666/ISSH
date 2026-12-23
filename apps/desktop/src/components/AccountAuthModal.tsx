@@ -111,12 +111,14 @@ export function AccountAuthModal({
   };
 
   return (
-    <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/65 p-4 backdrop-blur-sm">
-      <div className="w-full max-w-md overflow-hidden rounded-2xl border border-white/10 bg-[#0e1420] text-xs text-slate-200 shadow-2xl">
-        <div className="flex items-center justify-between border-b border-white/10 px-5 py-3.5">
-          <div className="flex items-center gap-2">
-            <Cloud className="h-4 w-4 text-sky-400" />
-            <span className="text-sm font-semibold text-white">
+    <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/65 p-4 backdrop-blur-md">
+      <div className="jelly-modal-enter issh-card-surface w-full max-w-md overflow-hidden rounded-[24px] text-xs text-slate-200 shadow-2xl">
+        <div className="flex items-center justify-between border-b border-[var(--issh-line)] px-6 py-4">
+          <div className="flex items-center gap-2.5">
+            <div className="flex h-8 w-8 items-center justify-center rounded-xl bg-[#5B6AF0]/18 text-[#7B87F5]">
+              <Cloud className="h-4 w-4" />
+            </div>
+            <span className="text-[15px] font-bold tracking-tight text-white">
               {mode === 'login'
                 ? '登录 ISSH 云账号'
                 : mode === 'register'
@@ -128,43 +130,43 @@ export function AccountAuthModal({
             <button
               type="button"
               onClick={onClose}
-              className="rounded-lg p-1 text-slate-400 hover:bg-white/10 hover:text-white"
+              className="rounded-xl p-1.5 text-slate-400 hover:bg-white/10 hover:text-white"
             >
               <X className="h-4 w-4" />
             </button>
           )}
         </div>
 
-        <form onSubmit={handleSubmit} className="space-y-3.5 p-5">
+        <form onSubmit={handleSubmit} className="space-y-4 p-6">
           {/* Server Endpoint */}
           {!hideServerUrl && (
             <div>
-              <label className="mb-1 flex items-center gap-1 text-slate-400">
-                <Server className="h-3 w-3 text-sky-400" /> 云同步服务器地址
+              <label className="mb-1.5 flex items-center gap-1 text-slate-400">
+                <Server className="h-3 w-3 text-[#7B87F5]" /> 云同步服务器地址
               </label>
               <input
                 value={serverUrl}
                 onChange={(e) => setServerUrl(e.target.value)}
                 placeholder="https://ssh.yourdomain.com"
-                className="w-full rounded-lg border border-white/10 bg-[#090d14] px-3 py-1.5 font-mono text-[11px] text-slate-200 outline-none focus:border-sky-500"
+                className="w-full rounded-xl border border-[var(--issh-line)] bg-[var(--issh-surface-soft)] px-3.5 py-2.5 font-mono text-[11px] text-slate-200 outline-none focus:border-[#7B87F5]"
               />
             </div>
           )}
 
           {error && (
-            <div className="rounded-lg border border-rose-500/30 bg-rose-500/10 px-3 py-2 text-rose-300">
+            <div className="rounded-xl border border-rose-500/30 bg-rose-500/12 px-3.5 py-2.5 text-rose-300">
               {error}
             </div>
           )}
           {info && (
-            <div className="rounded-lg border border-emerald-500/30 bg-emerald-500/10 px-3 py-2 text-emerald-300">
+            <div className="rounded-xl border border-emerald-500/30 bg-emerald-500/12 px-3.5 py-2.5 text-emerald-300">
               {info}
             </div>
           )}
 
           <div>
-            <label className="mb-1 flex items-center gap-1 text-slate-400">
-              <Mail className="h-3 w-3" /> 邮箱地址
+            <label className="mb-1.5 flex items-center gap-1.5 text-slate-400">
+              <Mail className="h-3.5 w-3.5" /> 邮箱地址
             </label>
             <input
               type="email"
@@ -172,26 +174,26 @@ export function AccountAuthModal({
               value={email}
               onChange={(e) => setEmail(e.target.value)}
               placeholder="you@example.com"
-              className="w-full rounded-lg border border-white/10 bg-[#090d14] px-3 py-2 text-slate-200 outline-none focus:border-sky-500"
+              className="w-full rounded-xl border border-[var(--issh-line)] bg-[var(--issh-surface-soft)] px-3.5 py-2.5 text-sm text-slate-200 outline-none focus:border-[#7B87F5]"
             />
           </div>
 
           {mode !== 'login' && (
             <div>
-              <label className="mb-1 block text-slate-400">邮箱验证码</label>
+              <label className="mb-1.5 block text-slate-400">邮箱验证码</label>
               <div className="flex gap-2">
                 <input
                   required
                   value={code}
                   onChange={(e) => setCode(e.target.value)}
                   placeholder="6 位数字验证码"
-                  className="flex-1 rounded-lg border border-white/10 bg-[#090d14] px-3 py-2 font-mono text-slate-200 outline-none focus:border-sky-500"
+                  className="flex-1 rounded-xl border border-[var(--issh-line)] bg-[var(--issh-surface-soft)] px-3.5 py-2.5 font-mono text-sm text-slate-200 outline-none focus:border-[#7B87F5]"
                 />
                 <button
                   type="button"
                   disabled={busy || cooldown > 0}
                   onClick={() => void handleSendCode()}
-                  className="shrink-0 rounded-lg border border-sky-500/40 bg-sky-500/15 px-3 py-2 text-sky-300 hover:bg-sky-500/25 disabled:opacity-45"
+                  className="shrink-0 rounded-xl border border-[#7B87F5]/40 bg-[#5B6AF0]/18 px-3.5 py-2.5 font-medium text-[#7B87F5] hover:bg-[#5B6AF0]/28 disabled:opacity-45"
                 >
                   {cooldown > 0 ? `${cooldown}s 后重试` : '发送验证码'}
                 </button>
@@ -201,21 +203,21 @@ export function AccountAuthModal({
 
           {mode === 'register' && (
             <div>
-              <label className="mb-1 flex items-center gap-1 text-slate-400">
-                <User className="h-3 w-3" /> 昵称（可选）
+              <label className="mb-1.5 flex items-center gap-1.5 text-slate-400">
+                <User className="h-3.5 w-3.5" /> 昵称（可选）
               </label>
               <input
                 value={nickname}
                 onChange={(e) => setNickname(e.target.value)}
                 placeholder="默认取邮箱前缀"
-                className="w-full rounded-lg border border-white/10 bg-[#090d14] px-3 py-2 text-slate-200 outline-none focus:border-sky-500"
+                className="w-full rounded-xl border border-[var(--issh-line)] bg-[var(--issh-surface-soft)] px-3.5 py-2.5 text-sm text-slate-200 outline-none focus:border-[#7B87F5]"
               />
             </div>
           )}
 
           <div>
-            <label className="mb-1 flex items-center gap-1 text-slate-400">
-              <KeyRound className="h-3 w-3" />
+            <label className="mb-1.5 flex items-center gap-1.5 text-slate-400">
+              <KeyRound className="h-3.5 w-3.5" />
               {mode === 'reset' ? '新密码（6 位以上，支持字母/数字/特殊字符）' : '密码'}
             </label>
             <input
@@ -224,14 +226,14 @@ export function AccountAuthModal({
               value={password}
               onChange={(e) => setPassword(e.target.value)}
               placeholder="请输入密码"
-              className="w-full rounded-lg border border-white/10 bg-[#090d14] px-3 py-2 text-slate-200 outline-none focus:border-sky-500"
+              className="w-full rounded-xl border border-[var(--issh-line)] bg-[var(--issh-surface-soft)] px-3.5 py-2.5 text-sm text-slate-200 outline-none focus:border-[#7B87F5]"
             />
           </div>
 
           <button
             type="submit"
             disabled={busy}
-            className="w-full rounded-lg bg-sky-500 py-2 font-medium text-white transition hover:bg-sky-400 disabled:opacity-50"
+            className="jelly-press w-full rounded-2xl bg-[#5B6AF0] py-2.5 text-sm font-semibold text-white shadow-lg shadow-[#5B6AF0]/25 transition hover:bg-[#4756D9] disabled:opacity-50"
           >
             {busy
               ? '处理中...'

@@ -3,30 +3,37 @@
 :root {
   color-scheme: dark;
 
-  /* Motty-inspired Cool Graphite surface hierarchy + crisp readability */
-  --issh-terminal: #0b0e13;
-  --issh-workspace: #11151b;
-  --issh-shell: #181c23;
-  --issh-surface: #1f242d;
-  --issh-surface-soft: #252b35;
-  --issh-surface-hot: #364050;
-  --issh-line: rgba(148, 163, 184, 0.16);
-  --issh-line-subtle: rgba(148, 163, 184, 0.10);
+  /* GlobalMeow-inspired Soft Obsidian + Indigo-Iris hierarchy (Dark Default) */
+  --issh-terminal: #0b0d12;
+  --issh-workspace: #0e1016;
+  --issh-shell: #13161f;
+  --issh-surface: #171a23;
+  --issh-surface-soft: #1f2430;
+  --issh-surface-hot: #292f3e;
+  --issh-line: rgba(160, 167, 184, 0.14);
+  --issh-line-subtle: rgba(160, 167, 184, 0.08);
 
-  --issh-text: #e2e7ee;
-  --issh-muted: #9ea8b6;
-  --issh-faint: #717c8c;
+  --issh-text: #f2f4f8;
+  --issh-muted: #a0a7b8;
+  --issh-faint: #6c7385;
 
-  /* Semantic contrast accents (kept vivid for clear action affordance) */
-  --issh-connect: #22c55e;
-  --issh-connect-hover: #16a34a;
-  --issh-disconnect: #ef4444;
-  --issh-disconnect-hover: #dc2626;
+  /* Brand Indigo-Iris accents (unified with GlobalMeow & J-DevHub Admin) */
+  --issh-primary: #7b87f5;
+  --issh-primary-solid: #5b6af0;
+  --issh-primary-hover: #4756d9;
+  --issh-primary-soft: rgba(91, 106, 240, 0.18);
+  --issh-card-shadow: 0 8px 24px rgba(0, 0, 0, 0.24);
 
-  /* Dynamic corner radius & typography tokens */
-  --issh-radius-ctrl: 8px;
-  --issh-radius-card: 12px;
-  --issh-radius-modal: 16px;
+  /* Calmer semantic accents (matching GlobalMeow good/again) */
+  --issh-connect: #22a06b;
+  --issh-connect-hover: #1c875a;
+  --issh-disconnect: #e55353;
+  --issh-disconnect-hover: #cc4343;
+
+  /* Generous modern corner radius & typography tokens */
+  --issh-radius-ctrl: 12px;
+  --issh-radius-card: 18px;
+  --issh-radius-modal: 24px;
   --issh-ui-font-size: 14px;
   --issh-ui-font-family: "Inter", "Segoe UI", "PingFang SC", "Microsoft YaHei UI", system-ui, -apple-system, sans-serif;
   --issh-term-alpha: 1;
@@ -39,24 +46,30 @@
 
 :root.light {
   color-scheme: light;
-  --issh-terminal: #f4f4f7;
-  --issh-workspace: #f0f1f4;
-  --issh-shell: #e7e8ec;
+  --issh-terminal: #f4f5f9;
+  --issh-workspace: #f6f7fb;
+  --issh-shell: #ffffff;
   --issh-surface: #ffffff;
-  --issh-surface-soft: #eceef2;
-  --issh-surface-hot: #dfe2e8;
-  --issh-line: rgba(15, 23, 42, 0.12);
-  --issh-line-subtle: rgba(15, 23, 42, 0.08);
+  --issh-surface-soft: #f0f2f7;
+  --issh-surface-hot: #e6e9f0;
+  --issh-line: #e6e9f0;
+  --issh-line-subtle: rgba(24, 27, 37, 0.06);
 
-  --issh-text: #1e232a;
-  --issh-muted: #5b6472;
-  --issh-faint: #848e9c;
+  --issh-text: #181b25;
+  --issh-muted: #666e82;
+  --issh-faint: #9aa1b2;
+
+  --issh-primary: #5b6af0;
+  --issh-primary-solid: #5b6af0;
+  --issh-primary-hover: #4756d9;
+  --issh-primary-soft: #eef0fe;
+  --issh-card-shadow: 0 6px 20px rgba(26, 34, 64, 0.045);
 }
 
 :root.issh-corners-sharp {
-  --issh-radius-ctrl: 3px;
-  --issh-radius-card: 5px;
-  --issh-radius-modal: 7px;
+  --issh-radius-ctrl: 4px;
+  --issh-radius-card: 6px;
+  --issh-radius-modal: 10px;
 }
 
 body {
@@ -71,25 +84,58 @@ body {
   -moz-osx-font-smoothing: grayscale;
 }
 
-/* Harmonize existing dark surfaces to the calmer cool-graphite palette */
+/* Harmonize existing dark surfaces to GlobalMeow's calmer soft-obsidian palette */
 html:not(.light) .bg-\[\#0b0f17\],
-html:not(.light) .bg-\[\#0a0e17\] {
+html:not(.light) .bg-\[\#0a0e17\],
+html:not(.light) .bg-\[\#0b1019\] {
   background-color: var(--issh-workspace);
 }
-html:not(.light) .bg-\[\#090d14\] {
+html:not(.light) .bg-\[\#090d14\],
+html:not(.light) .bg-\[\#080c13\] {
   background-color: var(--issh-terminal);
 }
 html:not(.light) .bg-\[\#0e1420\],
 html:not(.light) .bg-\[\#0c111b\],
-html:not(.light) .bg-\[\#0d121c\] {
+html:not(.light) .bg-\[\#0d121c\],
+html:not(.light) .bg-\[\#0f1522\] {
   background-color: var(--issh-shell);
 }
 html:not(.light) .bg-\[\#101622\],
-html:not(.light) .bg-\[\#111827\] {
+html:not(.light) .bg-\[\#111827\],
+html:not(.light) .bg-\[\#121826\] {
   background-color: var(--issh-surface);
 }
-html:not(.light) .bg-\[\#141c2b\] {
+html:not(.light) .bg-\[\#141c2b\],
+html:not(.light) .hover\:bg-\[\#162033\]:hover {
   background-color: var(--issh-surface-soft);
+}
+
+/* Harmonize legacy cyber-sky accents into GlobalMeow Indigo-Iris (outside live terminal) */
+:not([data-terminal-surface="true"]) .bg-sky-500 {
+  background-color: var(--issh-primary-solid);
+}
+:not([data-terminal-surface="true"]) .hover\:bg-sky-400:hover {
+  background-color: var(--issh-primary-hover);
+}
+:not([data-terminal-surface="true"]) .bg-sky-500\/20,
+:not([data-terminal-surface="true"]) .bg-sky-500\/15 {
+  background-color: var(--issh-primary-soft);
+}
+:not([data-terminal-surface="true"]) .text-sky-400,
+:not([data-terminal-surface="true"]) .text-sky-300 {
+  color: var(--issh-primary);
+}
+:not([data-terminal-surface="true"]) .border-sky-500\/40,
+:not([data-terminal-surface="true"]) .border-sky-400\/60,
+:not([data-terminal-surface="true"]) .focus\:border-sky-500:focus {
+  border-color: rgba(123, 135, 245, 0.55);
+}
+
+/* Soft elevated card utility */
+.issh-card-surface {
+  background-color: var(--issh-surface);
+  border: 1px solid var(--issh-line);
+  box-shadow: var(--issh-card-shadow);
 }
 
 /* ================= Jelly / Spring Micro-Interactions ================= */
@@ -240,17 +286,17 @@ html.light [data-terminal-surface="true"] .hover\:bg-white\/10:hover {
   background-color: rgba(255, 255, 255, 0.12) !important;
 }
 
-/* Light theme semantic surface & high-contrast typography overrides */
+/* Light theme semantic surface & high-contrast typography overrides (GlobalMeow Light) */
 html.light body {
-  background-color: #eef2f6;
-  color: #0a0f1a;
+  background-color: #f6f7fb;
+  color: #181b25;
 }
 
 html.light .bg-\[\#0b0f17\],
 html.light .bg-\[\#090d14\],
 html.light .bg-\[\#0a0e17\],
 html.light .bg-\[\#0b1019\] {
-  background-color: #f1f5f9 !important;
+  background-color: #f6f7fb !important;
 }
 
 html.light .bg-\[\#080c13\],
@@ -270,29 +316,30 @@ html.light .bg-\[\#101622\],
 html.light .bg-\[\#101622\]\/90,
 html.light .bg-\[\#111827\],
 html.light .bg-\[\#111827\]\/95 {
-  background-color: #f8fafc !important;
+  background-color: #ffffff !important;
 }
 
 html.light .bg-\[\#141c2b\],
-html.light .hover\:bg-\[\#161f33\]:hover {
-  background-color: #e2e8f0 !important;
-  border-color: #cbd5e1 !important;
+html.light .hover\:bg-\[\#161f33\]:hover,
+html.light .hover\:bg-\[\#162033\]:hover {
+  background-color: #f0f2f7 !important;
+  border-color: #e6e9f0 !important;
 }
 
 html.light .bg-emerald-500\/18 {
-  background-color: rgba(16, 185, 129, 0.14) !important;
+  background-color: rgba(34, 160, 107, 0.12) !important;
 }
 
 html.light .bg-rose-500\/18 {
-  background-color: rgba(244, 63, 94, 0.12) !important;
+  background-color: rgba(229, 83, 83, 0.12) !important;
 }
 
 html.light .bg-sky-500\/\[0\.08\] {
-  background-color: rgba(14, 165, 233, 0.1) !important;
+  background-color: #eef0fe !important;
 }
 
 html.light .text-emerald-100 {
-  color: #065f46 !important;
+  color: #166534 !important;
 }
 
 html.light .text-rose-100 {
@@ -304,12 +351,12 @@ html.light .bg-white\/8,
 html.light .bg-white\/\[0\.02\],
 html.light .bg-white\/\[0\.03\],
 html.light .bg-white\/\[0\.04\] {
-  background-color: rgba(15, 23, 42, 0.05) !important;
+  background-color: #f0f2f7 !important;
 }
 
 html.light .bg-white\/10,
 html.light .bg-white\/15 {
-  background-color: rgba(15, 23, 42, 0.12) !important;
+  background-color: #e6e9f0 !important;
 }
 
 html.light .hover\:bg-white\/5:hover,
@@ -320,11 +367,11 @@ html.light .hover\:bg-white\/\[0\.03\]:hover,
 html.light .hover\:bg-white\/\[0\.04\]:hover,
 html.light .hover\:bg-white\/\[0\.05\]:hover,
 html.light .hover\:bg-white\/\[0\.06\]:hover {
-  background-color: rgba(15, 23, 42, 0.09) !important;
+  background-color: #e6e9f0 !important;
 }
 
 html.light .hover\:bg-\[\#111827\]:hover {
-  background-color: #f1f5f9 !important;
+  background-color: #f6f7fb !important;
 }
 
 html.light .border-white\/5,
@@ -332,53 +379,53 @@ html.light .border-white\/8,
 html.light .border-white\/10,
 html.light .border-white\/15,
 html.light .border-white\/20 {
-  border-color: #cbd5e1 !important;
+  border-color: #e6e9f0 !important;
 }
 
 html.light .text-white,
 html.light .text-slate-100,
 html.light .text-slate-200 {
-  color: #0a0f1a !important;
+  color: #181b25 !important;
 }
 
 html.light .text-slate-300 {
-  color: #1e293b !important;
+  color: #363c4d !important;
 }
 
 html.light .text-slate-400 {
-  color: #334155 !important;
+  color: #666e82 !important;
 }
 
 html.light .text-slate-500 {
-  color: #475569 !important;
+  color: #666e82 !important;
 }
 
 html.light .text-slate-600 {
-  color: #64748b !important;
+  color: #9aa1b2 !important;
 }
 
 html.light .even\:bg-white\/\[0\.025\]:nth-child(even) {
-  background-color: #f8fafc !important;
+  background-color: #f6f7fb !important;
 }
 
 html.light .hover\:bg-sky-500\/10:hover {
-  background-color: rgba(14, 165, 233, 0.12) !important;
+  background-color: #eef0fe !important;
 }
 
 html.light .issh-file-selected {
-  background-color: rgba(14, 165, 233, 0.18) !important;
+  background-color: #eef0fe !important;
 }
 
 html.light .text-sky-200,
 html.light .text-sky-300,
 html.light .text-sky-400 {
-  color: #0284c7 !important;
+  color: #5b6af0 !important;
 }
 
 html.light .text-emerald-200,
 html.light .text-emerald-300,
 html.light .text-emerald-400 {
-  color: #059669 !important;
+  color: #22a06b !important;
 }
 
 html.light .text-amber-200,
@@ -390,38 +437,42 @@ html.light .text-amber-400 {
 html.light .text-violet-200,
 html.light .text-violet-300,
 html.light .text-violet-400 {
-  color: #7c3aed !important;
+  color: #5b6af0 !important;
 }
 
 html.light .text-rose-200,
 html.light .text-rose-300,
 html.light .text-rose-400 {
-  color: #e11d48 !important;
+  color: #e55353 !important;
 }
 
 html.light .text-indigo-300,
 html.light .text-indigo-400 {
-  color: #4f46e5 !important;
+  color: #5b6af0 !important;
 }
 
 html.light .text-cyan-300 {
-  color: #0891b2 !important;
+  color: #5b6af0 !important;
 }
 
 /* Keep solid primary button text white in light mode */
 html.light .bg-sky-500,
+html.light .bg-indigo-500,
 html.light .bg-rose-500,
-html.light .bg-emerald-500 {
+html.light .bg-emerald-500,
+html.light .bg-\[\#5B6AF0\] {
   color: #ffffff !important;
 }
 html.light .bg-sky-500 *,
+html.light .bg-indigo-500 *,
 html.light .bg-rose-500 *,
-html.light .bg-emerald-500 * {
+html.light .bg-emerald-500 *,
+html.light .bg-\[\#5B6AF0\] * {
   color: #ffffff !important;
 }
 
 html.light .divide-white\/5 > :not([hidden]) ~ :not([hidden]) {
-  border-color: #e2e8f0 !important;
+  border-color: #e6e9f0 !important;
 }
 
 /* Light mode: markdown 后代选择器（.ai-markdown [&_...]）硬编码了深色文字色，

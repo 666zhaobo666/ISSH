@@ -103,7 +103,7 @@ export const DEFAULT_APP_PREFERENCES: AppPreferences = {
   jellyMotion: true,
   confirmCloseActiveTab: false,
 
-  appearanceMode: 'dark',
+  appearanceMode: 'system',
   cornerStyle: 'rounded',
   uiFontSize: 14,
   uiFontFamily: '',
