@@ -11,6 +11,7 @@ permissions:
 
 jobs:
   publish-windows:
+    needs: publish-web
     runs-on: windows-latest
     steps:
       - name: Checkout repository
@@ -125,7 +126,7 @@ jobs:
           prerelease: false
 
   publish-android:
-    needs: publish-windows
+    needs: publish-web
     runs-on: ubuntu-latest
     steps:
       - name: Checkout repository
@@ -1311,7 +1312,6 @@ jobs:
           gh release upload "${GITHUB_REF_NAME}" "$OUT_APK" --clobber
 
   publish-web:
-    needs: publish-windows
     runs-on: ubuntu-latest
     steps:
       - name: Checkout repository
@@ -1330,11 +1330,17 @@ jobs:
           npm run build:core
           npm --workspace=@issh/desktop run build
 
-      - name: Package & upload ISSH Web dist to GitHub Release
+      - name: Ensure GitHub Release & upload ISSH Web dist
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           set -euo pipefail
           OUT_TAR="issh-web-dist.tar.gz"
           tar -czf "$OUT_TAR" -C apps/desktop/dist .
+          if ! gh release view "${GITHUB_REF_NAME}" >/dev/null 2>&1; then
+            NOTES=$(printf "## ISSH %s\n\n- 已发布新版本，点击更新即可获取最新功能与体验优化。" "${GITHUB_REF_NAME}")
+            gh release create "${GITHUB_REF_NAME}" \
+              --title "ISSH ${GITHUB_REF_NAME}" \
+              --notes "$NOTES"
+          fi
           gh release upload "${GITHUB_REF_NAME}" "$OUT_TAR" --clobber
