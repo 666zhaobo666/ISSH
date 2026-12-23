@@ -16,3 +16,13 @@ services:
       - ISSH_CORS_ORIGIN=${ISSH_CORS_ORIGIN:-*}
     volumes:
       - ./issh-data:/data
+
+# 启用 IPv6（供 ISSH WebSocket SSH 网关直连 IPv6 目标服务器）。
+# 首次启用前，请先在宿主机 /etc/docker/daemon.json 开启 ipv6 + ip6tables（NAT66）并重启 docker。
+networks:
+  default:
+    enable_ipv6: true
+    ipam:
+      config:
+        - subnet: fd00:2027::/64
+
