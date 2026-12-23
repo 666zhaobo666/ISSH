@@ -12,8 +12,8 @@ export interface DockerElevationAuth {
 const SU_PTY_PY =
   'import fcntl,os,pty,select,shlex,sys,termios;' +
   'pw=os.environ.pop("_ISSH_RPW","");' +
-  'mark=b"__ISSH_SU_BEGIN__\\n";' +
-  'cmd="printf __ISSH_SU_BEGIN__\\\\n; export PATH=/usr/local/bin:/usr/sbin:/sbin:$PATH; "+" ".join(shlex.quote(a) for a in sys.argv[1:]);' +
+  'mark=b"__ISSH_SU_BEGIN__";' +
+  'cmd="echo __ISSH_SU_BEGIN__; export PATH=/usr/local/bin:/usr/sbin:/sbin:$PATH; "+" ".join(shlex.quote(a) for a in sys.argv[1:]);' +
   'm,s=pty.openpty();' +
   'a=termios.tcgetattr(s);a[1]&=~termios.ONLCR;termios.tcsetattr(s,termios.TCSANOW,a);' +
   'pid=os.fork()\n' +
@@ -26,15 +26,17 @@ const SU_PTY_PY =
   '  try:d=os.read(m,4096)\n' +
   '  except OSError:break\n' +
   '  if not d:break\n' +
-  '  if started:sys.stdout.buffer.write(d);sys.stdout.buffer.flush()\n' +
+  '  if started:sys.stdout.buffer.write(d.replace(b"\\r\\n",b"\\n"));sys.stdout.buffer.flush()\n' +
   '  else:\n' +
   '   buf+=d\n' +
   '   if not sent and (b":" in buf or b"assword" in buf or b"\\xe5\\xaf\\x86\\xe7\\xa0\\x81" in buf):os.write(m,(pw+"\\n").encode());sent=True\n' +
   '   idx=buf.find(mark)\n' +
   '   if idx!=-1:\n' +
-  '    started=True;rest=buf[idx+len(mark):]\n' +
-  '    if rest:sys.stdout.buffer.write(rest);sys.stdout.buffer.flush()\n' +
-  '    buf=b""\n' +
+  '    nl=buf.find(b"\\n",idx+len(mark))\n' +
+  '    if nl!=-1:\n' +
+  '     started=True;rest=buf[nl+1:]\n' +
+  '     if rest:sys.stdout.buffer.write(rest.replace(b"\\r\\n",b"\\n"));sys.stdout.buffer.flush()\n' +
+  '     buf=b""\n' +
   ' p,st=os.waitpid(pid,os.WNOHANG)\n' +
   ' if p!=0:\n' +
   '  exited=st\n' +
@@ -44,12 +46,15 @@ const SU_PTY_PY =
   '   try:d=os.read(m,4096)\n' +
   '   except OSError:break\n' +
   '   if not d:break\n' +
-  '   if started:sys.stdout.buffer.write(d);sys.stdout.buffer.flush()\n' +
+  '   if started:sys.stdout.buffer.write(d.replace(b"\\r\\n",b"\\n"));sys.stdout.buffer.flush()\n' +
   '   else:buf+=d\n' +
   '  break\n' +
   'if not started and buf:\n' +
   ' idx=buf.find(mark)\n' +
-  ' if idx!=-1:sys.stdout.buffer.write(buf[idx+len(mark):]);sys.stdout.buffer.flush()\n' +
+  ' if idx!=-1:\n' +
+  '  nl=buf.find(b"\\n",idx+len(mark))\n' +
+  '  rest=buf[nl+1:] if nl!=-1 else buf[idx+len(mark):]\n' +
+  '  sys.stdout.buffer.write(rest.replace(b"\\r\\n",b"\\n"));sys.stdout.buffer.flush()\n' +
   ' else:sys.stderr.buffer.write(buf);sys.stderr.buffer.flush()\n' +
   'if exited is None:_,exited=os.waitpid(pid,0)\n' +
   'sys.exit(os.waitstatus_to_exitcode(exited) if hasattr(os,"waitstatus_to_exitcode") else (exited>>8))';
