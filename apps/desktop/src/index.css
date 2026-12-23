@@ -118,17 +118,47 @@ html:not(.light) .hover\:bg-\[\#162033\]:hover {
   background-color: var(--issh-primary-hover);
 }
 :not([data-terminal-surface="true"]) .bg-sky-500\/20,
-:not([data-terminal-surface="true"]) .bg-sky-500\/15 {
+:not([data-terminal-surface="true"]) .bg-sky-500\/15,
+:not([data-terminal-surface="true"]) .bg-sky-500\/10,
+:not([data-terminal-surface="true"]) .hover\:bg-sky-500\/10:hover {
   background-color: var(--issh-primary-soft);
 }
 :not([data-terminal-surface="true"]) .text-sky-400,
-:not([data-terminal-surface="true"]) .text-sky-300 {
+:not([data-terminal-surface="true"]) .text-sky-300,
+:not([data-terminal-surface="true"]) .text-sky-200 {
   color: var(--issh-primary);
 }
+:not([data-terminal-surface="true"]) .border-sky-400,
 :not([data-terminal-surface="true"]) .border-sky-500\/40,
+:not([data-terminal-surface="true"]) .border-sky-500\/50,
 :not([data-terminal-surface="true"]) .border-sky-400\/60,
-:not([data-terminal-surface="true"]) .focus\:border-sky-500:focus {
-  border-color: rgba(123, 135, 245, 0.55);
+:not([data-terminal-surface="true"]) .hover\:border-sky-500\/40:hover,
+:not([data-terminal-surface="true"]) .hover\:border-sky-500\/50:hover,
+:not([data-terminal-surface="true"]) .focus\:border-sky-500:focus,
+:not([data-terminal-surface="true"]) .focus\:border-sky-500\/50:focus,
+:not([data-terminal-surface="true"]) .focus\:border-emerald-500:focus,
+:not([data-terminal-surface="true"]) .focus\:border-emerald-500\/60:focus {
+  border-color: rgba(123, 135, 245, 0.65);
+}
+:not([data-terminal-surface="true"]) .accent-emerald-500 {
+  accent-color: var(--issh-primary-solid);
+}
+
+/* Soften harsh borders and harmonize card/modal elevation globally across all panes */
+html:not(.light) :not([data-terminal-surface="true"]) .border-white\/10,
+html:not(.light) :not([data-terminal-surface="true"]) .border-white\/15 {
+  border-color: var(--issh-line);
+}
+:not([data-terminal-surface="true"]) .rounded-xl.border.bg-\[\#0e1420\],
+:not([data-terminal-surface="true"]) .rounded-xl.border.bg-\[\#111827\],
+:not([data-terminal-surface="true"]) .rounded-2xl.border.bg-\[\#111827\],
+:not([data-terminal-surface="true"]) .rounded-2xl.border.bg-\[\#0e1420\] {
+  border-radius: var(--issh-radius-card);
+  box-shadow: var(--issh-card-shadow);
+}
+.fixed.inset-0 > .rounded-xl.shadow-2xl,
+.fixed.inset-0 > .rounded-2xl.shadow-2xl {
+  border-radius: var(--issh-radius-modal);
 }
 
 /* Soft elevated card utility */

@@ -223,11 +223,14 @@ export function SettingsModal({
     }
   }, [open, initialTab]);
 
-  // Android hardware/gesture back button support inside SettingsModal
+  // Android hardware/gesture back button & Escape key guard inside SettingsModal
   useEffect(() => {
     if (!open) return;
     const win = window as Window & { __isshSettingsBack?: () => boolean };
     win.__isshSettingsBack = () => {
+      if (installingUpdate) {
+        return true;
+      }
       if (addPickerOpen) {
         setAddPickerOpen(false);
         return true;
@@ -239,10 +242,18 @@ export function SettingsModal({
       onClose();
       return true;
     };
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (installingUpdate && e.key === 'Escape') {
+        e.preventDefault();
+        e.stopPropagation();
+      }
+    };
+    window.addEventListener('keydown', onKeyDown, true);
     return () => {
       delete win.__isshSettingsBack;
+      window.removeEventListener('keydown', onKeyDown, true);
     };
-  }, [open, addPickerOpen, isPhone, mobileDetailOpen, onClose]);
+  }, [open, installingUpdate, addPickerOpen, isPhone, mobileDetailOpen, onClose]);
 
   const activeProvider =
     settings.providers.find((p) => p.id === selectedProviderId) ??
@@ -688,14 +699,14 @@ export function SettingsModal({
                       setTab(item.id);
                       setMobileDetailOpen(true);
                     }}
-                    className="jelly-press flex w-full items-center justify-between gap-3 rounded-[var(--issh-radius-card)] border border-[var(--issh-line)] bg-[var(--issh-surface)] px-4 py-3.5 text-left transition active:bg-white/5"
+                    className="jelly-press issh-card-surface flex w-full items-center justify-between gap-3 rounded-[var(--issh-radius-card)] px-4 py-3.5 text-left transition active:bg-white/5"
                   >
                     <div className="flex min-w-0 flex-1 items-center gap-3">
-                      <div className="flex h-10 w-10 shrink-0 items-center justify-center rounded-[var(--issh-radius-ctrl)] bg-[var(--issh-surface-soft)] text-[var(--issh-text)]">
+                      <div className="flex h-10 w-10 shrink-0 items-center justify-center rounded-[var(--issh-radius-ctrl)] bg-[#5B6AF0]/15 text-[#7B87F5]">
                         <Icon className="h-5 w-5" />
                       </div>
                       <div className="min-w-0 flex-1">
-                        <div className="truncate text-sm font-medium text-[var(--issh-text)]">{item.label}</div>
+                        <div className="truncate text-sm font-semibold text-[var(--issh-text)]">{item.label}</div>
                         <div className="mt-0.5 truncate text-[11px] text-[var(--issh-muted)]">
                           {item.desc}
                         </div>
@@ -714,7 +725,7 @@ export function SettingsModal({
           </div>
         ) : (
           <>
-            {/* Tablet / Desktop Left Sidebar Navigation (Motty-style with Search) */}
+            {/* Tablet / Desktop Left Sidebar Navigation (GlobalMeow Indigo-Iris style with Search) */}
             {!isPhone && (
               <nav className="flex w-52 shrink-0 flex-col border-r border-[var(--issh-line)] bg-[var(--issh-shell)] p-3">
                 <div className="mb-2.5 px-1.5 text-base font-bold tracking-tight text-[var(--issh-text)]">
@@ -727,10 +738,10 @@ export function SettingsModal({
                     value={navSearch}
                     onChange={(e) => setNavSearch(e.target.value)}
                     placeholder={t('settings.searchPlaceholder')}
-                    className="w-full rounded-[var(--issh-radius-ctrl)] border border-[var(--issh-line)] bg-[var(--issh-workspace)] py-1.5 pr-2.5 pl-8 text-xs text-[var(--issh-text)] placeholder:text-[var(--issh-faint)] outline-none transition focus:border-emerald-500/60"
+                    className="w-full rounded-[var(--issh-radius-ctrl)] border border-[var(--issh-line)] bg-[var(--issh-workspace)] py-1.5 pr-2.5 pl-8 text-xs text-[var(--issh-text)] placeholder:text-[var(--issh-faint)] outline-none transition focus:border-[#7B87F5]"
                   />
                 </div>
-                <div className="flex min-h-0 flex-1 flex-col space-y-0.5 overflow-y-auto pr-0.5">
+                <div className="flex min-h-0 flex-1 flex-col space-y-1 overflow-y-auto pr-0.5">
                   {filteredNavItems.length === 0 ? (
                     <div className="px-2 py-4 text-center text-[11px] text-[var(--issh-faint)]">
                       {t('settings.noResults')}
@@ -748,16 +759,16 @@ export function SettingsModal({
                           key={item.id}
                           type="button"
                           onClick={() => setTab(item.id)}
-                          className={`jelly-press flex w-full items-center justify-between gap-2 rounded-[var(--issh-radius-ctrl)] px-2.5 py-2 text-left text-[13px] transition ${
+                          className={`jelly-press flex w-full items-center justify-between gap-2 rounded-[var(--issh-radius-ctrl)] px-3 py-2 text-left text-[13px] transition ${
                             active
-                              ? 'bg-[var(--issh-surface-hot)] font-medium text-[var(--issh-text)] shadow-xs'
+                              ? 'bg-[#5B6AF0]/18 font-semibold text-[#7B87F5] ring-1 ring-[#7B87F5]/30'
                               : 'text-[var(--issh-muted)] hover:bg-[var(--issh-surface-soft)] hover:text-[var(--issh-text)]'
                           }`}
                         >
                           <span className="flex min-w-0 items-center gap-2.5">
                             <Icon
                               className={`h-4 w-4 shrink-0 ${
-                                active ? 'jelly-icon-active text-emerald-400' : ''
+                                active ? 'jelly-icon-active text-[#7B87F5]' : ''
                               }`}
                             />
                             <span className="truncate">{item.label}</span>
@@ -1689,7 +1700,7 @@ export function SettingsModal({
                                   setInstallingUpdate(false);
                                 }
                               }}
-                              className="inline-flex items-center gap-1.5 rounded-lg bg-emerald-500 px-3.5 py-2 font-medium text-white transition hover:bg-emerald-400 disabled:opacity-50"
+                              className="inline-flex items-center gap-1.5 rounded-xl bg-[#5B6AF0] px-4 py-2 font-semibold text-white shadow-md shadow-[#5B6AF0]/25 transition hover:bg-[#4756D9] disabled:opacity-50"
                             >
                               <Download className="h-3.5 w-3.5" />
                               {installingUpdate
@@ -1862,6 +1873,46 @@ export function SettingsModal({
                     + 创建并配置
                   </button>
                 </form>
+              </div>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* Non-dismissible full-screen update lock overlay (prevents accidental tap/close/back interruption) */}
+      {installingUpdate && (
+        <div className="fixed inset-0 z-[120] flex items-center justify-center bg-black/75 p-5 backdrop-blur-md">
+          <div className="jelly-modal-enter issh-card-surface w-full max-w-sm rounded-[24px] p-6 text-xs text-slate-200 shadow-2xl space-y-4">
+            <div className="flex items-center gap-3">
+              <div className="flex h-11 w-11 shrink-0 items-center justify-center rounded-2xl bg-[#5B6AF0]/20 text-[#7B87F5]">
+                <Download className="h-5 w-5 animate-bounce" />
+              </div>
+              <div className="min-w-0">
+                <div className="text-[15px] font-bold tracking-tight text-white">
+                  正在更新 {effectiveUpdateInfo?.tagName ?? ''}
+                </div>
+                <div className="mt-0.5 text-[11px] text-slate-400">
+                  下载安装期间已锁定界面，请勿退出应用
+                </div>
+              </div>
+            </div>
+
+            <div className="space-y-2">
+              <div className="flex items-center justify-between text-xs">
+                <span className="font-medium text-[#7B87F5]">
+                  {installPhase === 'checking'
+                    ? '正在校验更新包签名...'
+                    : installPhase === 'downloading'
+                      ? '正在下载更新包...'
+                      : '正在调起系统安装器...'}
+                </span>
+                <span className="font-mono font-bold text-white">{installProgress}%</span>
+              </div>
+              <div className="h-2.5 w-full overflow-hidden rounded-full bg-white/10">
+                <div
+                  className="h-full rounded-full bg-gradient-to-r from-[#5B6AF0] to-[#7B87F5] transition-all duration-200"
+                  style={{ width: `${Math.max(3, Math.min(100, installProgress))}%` }}
+                />
               </div>
             </div>
           </div>

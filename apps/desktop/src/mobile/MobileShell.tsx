@@ -1615,21 +1615,21 @@ export function MobileShell({
       {toolboxOpen && (
         <div
           onClick={() => setToolboxOpen(false)}
-          className="fixed inset-0 z-50 flex flex-col justify-end bg-black/60 backdrop-blur-sm sm:items-center sm:justify-center sm:p-6"
+          className="fixed inset-0 z-50 flex flex-col justify-end bg-black/65 backdrop-blur-md sm:items-center sm:justify-center sm:p-6"
         >
           <div
             onClick={(e) => e.stopPropagation()}
-            className="jelly-modal-enter w-full rounded-t-3xl border-t border-white/15 bg-[#101622] p-4 pb-[calc(1.25rem+env(safe-area-inset-bottom))] shadow-2xl sm:max-w-lg sm:rounded-3xl sm:border sm:pb-5"
+            className="jelly-modal-enter issh-card-surface w-full rounded-t-[28px] p-4 pb-[calc(1.25rem+env(safe-area-inset-bottom))] shadow-2xl sm:max-w-lg sm:rounded-[28px] sm:pb-5"
           >
             <div className="mx-auto mb-3 h-1 w-10 rounded-full bg-white/20 sm:hidden" />
             <div className="mb-3 flex items-center justify-between px-1">
-              <span className="text-sm font-semibold text-white">
+              <span className="text-[15px] font-bold tracking-tight text-white">
                 {isEn ? 'Toolbox' : '工具箱'}
               </span>
               <button
                 type="button"
                 onClick={() => setToolboxOpen(false)}
-                className="rounded-lg p-1.5 text-slate-400 active:bg-white/10"
+                className="rounded-xl p-1.5 text-slate-400 active:bg-white/10"
               >
                 <X className="h-4 w-4" />
               </button>
@@ -1637,7 +1637,7 @@ export function MobileShell({
 
             {/* Phone Quick Controls Row: Account Avatar, Theme Toggle (Sun/Moon), Download (Web), Settings */}
             {!isTablet && (
-              <div className="mb-3.5 flex items-center justify-between gap-2 rounded-2xl border border-white/10 bg-white/[0.04] px-3 py-2.5">
+              <div className="mb-3.5 flex items-center justify-between gap-2 rounded-2xl border border-[var(--issh-line)] bg-[var(--issh-surface-soft)] px-3.5 py-2.5">
                 <button
                   type="button"
                   onClick={() => {
@@ -1750,17 +1750,17 @@ export function MobileShell({
                       onChangeTab(item.id);
                       setToolboxOpen(false);
                     }}
-                    className={`jelly-press flex items-start gap-2.5 rounded-2xl border p-3 text-left transition ${
+                    className={`jelly-press flex items-start gap-2.5 rounded-2xl border p-3.5 text-left transition ${
                       active
-                        ? 'border-emerald-500/45 bg-emerald-500/18 text-emerald-200'
-                        : 'border-white/10 bg-white/[0.04] text-slate-200 active:bg-white/10'
+                        ? 'border-[#7B87F5]/45 bg-[#5B6AF0]/18 text-[#7B87F5]'
+                        : 'border-[var(--issh-line)] bg-[var(--issh-surface-soft)] text-slate-200 active:bg-white/10'
                     }`}
                   >
                     <div
                       className={`mt-0.5 flex h-8 w-8 shrink-0 items-center justify-center rounded-xl ${
                         active
-                          ? 'bg-emerald-500/25 text-emerald-300'
-                          : 'bg-white/8 text-slate-300'
+                          ? 'bg-[#5B6AF0]/25 text-[#7B87F5]'
+                          : 'bg-[#5B6AF0]/12 text-[#7B87F5]'
                       }`}
                     >
                       <Icon className="h-4 w-4" />

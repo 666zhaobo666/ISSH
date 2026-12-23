@@ -111,10 +111,10 @@ export function MobileMonitorView({
   return (
     <div className="h-full overflow-y-auto bg-[#0b0f17] p-4 pb-20 text-slate-100">
       {/* Host Header Card */}
-      <div className="mb-4 flex items-center justify-between rounded-2xl border border-white/10 bg-[#111827] p-4">
+      <div className="issh-card-surface mb-4 flex items-center justify-between rounded-[20px] p-4">
         <div className="min-w-0">
-          <div className="flex items-center gap-2 text-base font-semibold text-white">
-            <Server className="h-4 w-4 text-sky-400" />
+          <div className="flex items-center gap-2 text-base font-bold tracking-tight text-white">
+            <Server className="h-4 w-4 text-[#7B87F5]" />
             <span className="truncate">{metrics.hostname}</span>
           </div>
           <div className="mt-1 truncate text-xs text-slate-400">{metrics.osName}</div>
@@ -127,18 +127,18 @@ export function MobileMonitorView({
       {/* Responsive Metric Cards Grid */}
       <div className={`grid gap-3.5 ${isTablet ? 'grid-cols-2' : 'grid-cols-1'}`}>
         {/* CPU Card */}
-        <div className="rounded-2xl border border-white/10 bg-[#111827] p-4 space-y-2.5">
+        <div className="issh-card-surface rounded-[20px] p-4 space-y-2.5">
           <div className="flex items-center justify-between">
-            <span className="flex items-center gap-2 text-sm font-medium text-slate-200">
-              <Cpu className="h-4 w-4 text-sky-400" /> CPU ({isEn ? `${metrics.cpu.cores} cores` : `${metrics.cpu.cores} 核`})
+            <span className="flex items-center gap-2 text-sm font-semibold text-slate-200">
+              <Cpu className="h-4 w-4 text-[#7B87F5]" /> CPU ({isEn ? `${metrics.cpu.cores} cores` : `${metrics.cpu.cores} 核`})
             </span>
-            <span className="font-mono text-xl font-bold text-sky-300">
+            <span className="font-mono text-xl font-bold text-[#7B87F5]">
               {metrics.cpu.usagePercent.toFixed(1)}%
             </span>
           </div>
           <div className="h-2.5 w-full overflow-hidden rounded-full bg-white/10">
             <div
-              className="h-full rounded-full bg-gradient-to-r from-sky-500 to-cyan-400 transition-all"
+              className="h-full rounded-full bg-gradient-to-r from-[#5B6AF0] to-[#7B87F5] transition-all"
               style={{ width: `${Math.min(100, metrics.cpu.usagePercent)}%` }}
             />
           </div>
@@ -148,7 +148,7 @@ export function MobileMonitorView({
         </div>
 
         {/* Memory & Swap Card */}
-        <div className="rounded-2xl border border-white/10 bg-[#111827] p-4 space-y-2.5">
+        <div className="issh-card-surface rounded-[20px] p-4 space-y-2.5">
           <div className="flex items-center justify-between">
             <span className="flex items-center gap-2 text-sm font-medium text-slate-200">
               <MemoryStick className="h-4 w-4 text-violet-400" /> {isEn ? 'Memory' : '内存'}
@@ -174,9 +174,9 @@ export function MobileMonitorView({
         </div>
 
         {/* Network Card */}
-        <div className="rounded-2xl border border-white/10 bg-[#111827] p-4 space-y-3">
+        <div className="issh-card-surface rounded-[20px] p-4 space-y-3">
           <div className="flex items-center justify-between gap-2">
-            <span className="flex items-center gap-2 text-sm font-medium text-slate-200">
+            <span className="flex items-center gap-2 text-sm font-semibold text-slate-200">
               <Network className="h-4 w-4 text-emerald-400" /> {isEn ? 'Network' : '实时网络'}
             </span>
             {metrics.network.length > 0 && (
@@ -194,15 +194,15 @@ export function MobileMonitorView({
             )}
           </div>
           <div className="grid grid-cols-2 gap-3 font-mono">
-            <div className="rounded-xl bg-white/[0.03] p-3">
+            <div className="rounded-xl bg-[var(--issh-surface-soft)] p-3">
               <div className="text-[11px] text-slate-400">{isEn ? '↓ Download' : '↓ 下行速率'}</div>
               <div className="mt-1 text-base font-bold text-emerald-300">
                 {fmtBytes(activeNet?.rxBytesPerSec ?? 0)}/s
               </div>
             </div>
-            <div className="rounded-xl bg-white/[0.03] p-3">
+            <div className="rounded-xl bg-[var(--issh-surface-soft)] p-3">
               <div className="text-[11px] text-slate-400">{isEn ? '↑ Upload' : '↑ 上行速率'}</div>
-              <div className="mt-1 text-base font-bold text-sky-300">
+              <div className="mt-1 text-base font-bold text-[#7B87F5]">
                 {fmtBytes(activeNet?.txBytesPerSec ?? 0)}/s
               </div>
             </div>
@@ -210,8 +210,8 @@ export function MobileMonitorView({
         </div>
 
         {/* Disk Mounts Card */}
-        <div className="rounded-2xl border border-white/10 bg-[#111827] p-4 space-y-2.5">
-          <div className="flex items-center gap-2 text-sm font-medium text-slate-200">
+        <div className="issh-card-surface rounded-[20px] p-4 space-y-2.5">
+          <div className="flex items-center gap-2 text-sm font-semibold text-slate-200">
             <HardDrive className="h-4 w-4 text-amber-400" /> {isEn ? 'Disk Mounts' : '磁盘挂载'}
           </div>
           <div className="space-y-2.5">
@@ -238,7 +238,7 @@ export function MobileMonitorView({
       </div>
 
       {/* Top Processes Touch List */}
-      <div className="mt-4 rounded-2xl border border-white/10 bg-[#111827] p-4">
+      <div className="issh-card-surface mt-4 rounded-[20px] p-4">
         <div className="mb-3 flex items-center gap-2 text-sm font-semibold text-white">
           <Activity className="h-4 w-4 text-rose-400" />{' '}
           {isEn ? 'Top Processes (tap right to kill)' : 'Top 进程（点击右侧可结束）'}

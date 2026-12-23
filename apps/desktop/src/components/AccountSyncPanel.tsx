@@ -176,7 +176,7 @@ export function AccountSyncPanel({
       )}
 
       {/* User Identity Card */}
-      <div className="rounded-xl border border-white/10 bg-white/[0.02] p-4">
+      <div className="issh-card-surface rounded-2xl p-4">
         <div className="flex flex-col justify-between gap-3 sm:flex-row sm:items-center">
           <div className="flex items-center gap-3.5">
             <button
@@ -304,7 +304,7 @@ export function AccountSyncPanel({
       {/* VIP Token Redemption (no external shop links) */}
       <form
         onSubmit={handleRedeem}
-        className="flex items-center gap-2 rounded-xl border border-white/10 bg-white/[0.02] p-3.5"
+        className="flex items-center gap-2 issh-card-surface rounded-2xl p-3.5"
       >
         <Ticket className="h-4 w-4 shrink-0 text-amber-400" />
         <input
@@ -323,7 +323,7 @@ export function AccountSyncPanel({
       </form>
 
       {/* Heartbeat Sync Status */}
-      <div className="flex items-center justify-between rounded-xl border border-white/10 bg-white/[0.02] px-4 py-3">
+      <div className="flex items-center justify-between issh-card-surface rounded-2xl px-4 py-3">
         <div className="flex items-center gap-2.5">
           {user.vipActive ? (
             <Cloud className="h-4 w-4 text-emerald-400" />

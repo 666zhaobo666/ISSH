@@ -118,7 +118,7 @@ export function CustomSelect({
           <div
             ref={menuRef}
             style={{ top: pos.top, left: pos.left, minWidth: pos.minWidth }}
-            className="jelly-modal-enter fixed z-[9999] max-h-64 overflow-y-auto rounded-[var(--issh-radius-card)] border border-[var(--issh-line)] bg-[var(--issh-surface)] p-1 shadow-2xl"
+            className="jelly-modal-enter issh-card-surface fixed z-[9999] max-h-64 overflow-y-auto rounded-[var(--issh-radius-card)] p-1.5 shadow-2xl"
           >
             {options.map((opt) => {
               const active = opt.value === value;
@@ -130,11 +130,11 @@ export function CustomSelect({
                     onChange(opt.value);
                     setOpen(false);
                   }}
-                  className={`jelly-press flex w-full items-center justify-between gap-2 rounded-md px-2.5 py-1.5 text-left text-xs transition ${
+                  className={`jelly-press flex w-full items-center justify-between gap-2 rounded-xl px-2.5 py-2 text-left text-xs transition ${
                     mono ? 'font-mono' : ''
                   } ${
                     active
-                      ? 'bg-[var(--issh-surface-hot)] font-medium text-[var(--issh-text)]'
+                      ? 'bg-[#5B6AF0]/18 font-semibold text-[#7B87F5]'
                       : 'text-[var(--issh-text)] hover:bg-[var(--issh-surface-soft)]'
                   }`}
                 >
@@ -147,7 +147,7 @@ export function CustomSelect({
                     )}
                     <span className="truncate">{opt.label}</span>
                   </span>
-                  {active && <Check className="h-3.5 w-3.5 shrink-0 text-emerald-400" />}
+                  {active && <Check className="h-3.5 w-3.5 shrink-0 text-[#7B87F5]" />}
                 </button>
               );
             })}

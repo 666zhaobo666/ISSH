@@ -76,14 +76,14 @@ export function DialogProvider({ children }: { children: ReactNode }) {
       {children}
 
       {dialog && (
-        <div className="fixed inset-0 z-[100] flex items-center justify-center bg-black/55 p-4 backdrop-blur-sm">
-          <div className="w-full max-w-sm overflow-hidden rounded-xl border border-white/15 bg-[#111827] text-xs text-slate-200 shadow-2xl">
-            <div className="flex items-center justify-between border-b border-white/10 px-4 py-3">
-              <div className="flex items-center gap-2 font-semibold text-white">
+        <div className="fixed inset-0 z-[100] flex items-center justify-center bg-black/60 p-4 backdrop-blur-md">
+          <div className="jelly-modal-enter issh-card-surface w-full max-w-sm overflow-hidden rounded-[24px] text-xs text-slate-200 shadow-2xl">
+            <div className="flex items-center justify-between border-b border-[var(--issh-line)] px-5 py-3.5">
+              <div className="flex items-center gap-2 text-sm font-bold tracking-tight text-white">
                 {dialog.kind === 'confirm' && dialog.opts.danger ? (
-                  <AlertTriangle className="h-4 w-4 text-rose-400" />
+                  <AlertTriangle className="h-4 w-4 text-[#E55353]" />
                 ) : (
-                  <HelpCircle className="h-4 w-4 text-sky-400" />
+                  <HelpCircle className="h-4 w-4 text-[#7B87F5]" />
                 )}
                 <span>
                   {dialog.opts.title ??
@@ -95,22 +95,22 @@ export function DialogProvider({ children }: { children: ReactNode }) {
                 onClick={() =>
                   closeWith(dialog.kind === 'confirm' ? false : null)
                 }
-                className="rounded p-1 text-slate-400 hover:bg-white/10 hover:text-white"
+                className="rounded-xl p-1 text-slate-400 hover:bg-white/10 hover:text-white"
               >
                 <X className="h-4 w-4" />
               </button>
             </div>
 
             {dialog.kind === 'confirm' ? (
-              <div className="p-4">
-                <p className="leading-relaxed text-slate-300">
+              <div className="p-5">
+                <p className="text-[13px] leading-relaxed text-slate-300">
                   {dialog.opts.message}
                 </p>
                 <div className="mt-5 flex justify-end gap-2">
                   <button
                     type="button"
                     onClick={() => closeWith(false)}
-                    className="rounded-lg border border-white/10 px-3.5 py-1.5 text-slate-300 hover:bg-white/5"
+                    className="jelly-press rounded-xl border border-[var(--issh-line)] px-4 py-2 text-xs font-medium text-slate-300 hover:bg-white/5"
                   >
                     {dialog.opts.cancelText ?? '取消'}
                   </button>
@@ -118,10 +118,10 @@ export function DialogProvider({ children }: { children: ReactNode }) {
                     type="button"
                     autoFocus={!isTouchDevice()}
                     onClick={() => closeWith(true)}
-                    className={`rounded-lg px-3.5 py-1.5 font-medium text-white transition ${
+                    className={`jelly-press rounded-xl px-4 py-2 text-xs font-semibold text-white transition ${
                       dialog.opts.danger
-                        ? 'bg-rose-500 hover:bg-rose-400'
-                        : 'bg-sky-500 hover:bg-sky-400'
+                        ? 'bg-[#E55353] hover:bg-[#CC4343]'
+                        : 'bg-[#5B6AF0] hover:bg-[#4756D9] shadow-md shadow-[#5B6AF0]/25'
                     }`}
                   >
                     {dialog.opts.confirmText ?? '确定'}
@@ -134,10 +134,10 @@ export function DialogProvider({ children }: { children: ReactNode }) {
                   e.preventDefault();
                   closeWith(dialog.value);
                 }}
-                className="p-4"
+                className="p-5"
               >
                 {dialog.opts.message && (
-                  <p className="mb-2 text-slate-400">{dialog.opts.message}</p>
+                  <p className="mb-2.5 text-slate-400">{dialog.opts.message}</p>
                 )}
                 <input
                   autoFocus={!isTouchDevice()}
@@ -150,19 +150,19 @@ export function DialogProvider({ children }: { children: ReactNode }) {
                     )
                   }
                   placeholder={dialog.opts.placeholder}
-                  className="w-full rounded-lg border border-white/15 bg-[#090d14] px-3 py-2 text-slate-200 outline-none focus:border-sky-500"
+                  className="w-full rounded-xl border border-[var(--issh-line)] bg-[var(--issh-surface-soft)] px-3.5 py-2.5 text-sm text-slate-200 outline-none focus:border-[#7B87F5]"
                 />
                 <div className="mt-4 flex justify-end gap-2">
                   <button
                     type="button"
                     onClick={() => closeWith(null)}
-                    className="rounded-lg border border-white/10 px-3.5 py-1.5 text-slate-300 hover:bg-white/5"
+                    className="jelly-press rounded-xl border border-[var(--issh-line)] px-4 py-2 text-xs font-medium text-slate-300 hover:bg-white/5"
                   >
                     取消
                   </button>
                   <button
                     type="submit"
-                    className="rounded-lg bg-sky-500 px-3.5 py-1.5 font-medium text-white hover:bg-sky-400"
+                    className="jelly-press rounded-xl bg-[#5B6AF0] px-4 py-2 text-xs font-semibold text-white shadow-md shadow-[#5B6AF0]/25 hover:bg-[#4756D9]"
                   >
                     {dialog.opts.confirmText ?? '确定'}
                   </button>

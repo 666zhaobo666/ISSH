@@ -22,10 +22,10 @@ export function JellySwitch({
       aria-label={ariaLabel}
       disabled={disabled}
       onClick={() => !disabled && onChange(!checked)}
-      className={`jelly-switch relative inline-flex h-[22px] w-[40px] shrink-0 cursor-pointer items-center rounded-full border transition-colors duration-200 focus:outline-none focus-visible:ring-2 focus-visible:ring-emerald-400/50 disabled:cursor-not-allowed disabled:opacity-45 ${
+      className={`jelly-switch relative inline-flex h-[22px] w-[40px] shrink-0 cursor-pointer items-center rounded-full border transition-colors duration-200 focus:outline-none focus-visible:ring-2 focus-visible:ring-[#7B87F5]/50 disabled:cursor-not-allowed disabled:opacity-45 ${
         checked
-          ? 'border-emerald-400/30 bg-emerald-500 shadow-[inset_0_1px_2px_rgba(0,0,0,0.18)]'
-          : 'border-white/12 bg-[var(--issh-surface-hot)]'
+          ? 'border-[#7B87F5]/35 bg-[#5B6AF0] shadow-[inset_0_1px_2px_rgba(0,0,0,0.18)]'
+          : 'border-[var(--issh-line)] bg-[var(--issh-surface-hot)]'
       }`}
     >
       <span
@@ -94,7 +94,7 @@ export function JellySegmented<T extends string>({
       {pill.ready && pill.width > 0 && (
         <span
           aria-hidden="true"
-          className="jelly-segmented-pill pointer-events-none absolute top-0.5 bottom-0.5 rounded-[calc(var(--issh-radius-ctrl)-2px)] bg-[var(--issh-surface-hot)] shadow-[0_1px_3px_rgba(0,0,0,0.28)]"
+          className="jelly-segmented-pill pointer-events-none absolute top-0.5 bottom-0.5 rounded-[calc(var(--issh-radius-ctrl)-2px)] bg-[#5B6AF0]/20 ring-1 ring-[#7B87F5]/30 shadow-[0_1px_4px_rgba(0,0,0,0.16)]"
           style={{
             transform: `translateX(${pill.left - 2}px)`,
             width: `${pill.width}px`,
@@ -113,7 +113,7 @@ export function JellySegmented<T extends string>({
             onClick={() => onChange(opt.value)}
             className={`relative z-10 cursor-pointer rounded-[calc(var(--issh-radius-ctrl)-2px)] font-medium transition-colors duration-150 ${padCls} ${
               active
-                ? 'text-[var(--issh-text)]'
+                ? 'font-semibold text-[#7B87F5]'
                 : 'text-[var(--issh-muted)] hover:text-[var(--issh-text)]'
             }`}
           >
@@ -126,7 +126,7 @@ export function JellySegmented<T extends string>({
 }
 
 /**
- * Motty-style grouped settings card with clean horizontal dividers.
+ * GlobalMeow-style grouped settings card with clean horizontal dividers and soft shadow.
  */
 export function SettingCard({
   title,
@@ -138,11 +138,11 @@ export function SettingCard({
   return (
     <div className="space-y-2">
       {title && (
-        <div className="px-1 text-xs font-semibold tracking-wide text-[var(--issh-muted)]">
+        <div className="px-1.5 text-xs font-semibold tracking-wide text-[var(--issh-muted)]">
           {title}
         </div>
       )}
-      <div className="divide-y divide-[var(--issh-line-subtle)] overflow-hidden rounded-[var(--issh-radius-card)] border border-[var(--issh-line)] bg-[var(--issh-surface)]">
+      <div className="issh-card-surface divide-y divide-[var(--issh-line-subtle)] overflow-hidden rounded-[var(--issh-radius-card)]">
         {children}
       </div>
     </div>

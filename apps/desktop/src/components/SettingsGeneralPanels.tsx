@@ -262,7 +262,7 @@ export function SettingsGeneralPanels({
                     onClick={() => onChangeTerminalTheme(item.id)}
                     className={`jelly-press flex items-center justify-between gap-2 rounded-[var(--issh-radius-ctrl)] border px-3 py-2.5 text-left text-xs transition ${
                       active
-                        ? 'border-emerald-500/70 bg-emerald-500/12 text-[var(--issh-text)] shadow-[0_0_0_1px_rgba(34,197,94,0.25)]'
+                        ? 'border-[#7B87F5]/70 bg-[#5B6AF0]/16 text-[var(--issh-text)] shadow-[0_0_0_1px_rgba(123,135,245,0.28)]'
                         : 'border-[var(--issh-line)] bg-[var(--issh-workspace)] text-[var(--issh-muted)] hover:bg-[var(--issh-surface-soft)] hover:text-[var(--issh-text)]'
                     }`}
                   >
