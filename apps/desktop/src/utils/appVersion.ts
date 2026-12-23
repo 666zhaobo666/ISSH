@@ -64,10 +64,24 @@ export async function checkAppUpdate(_forceRefresh = false): Promise<UpdateCheck
       };
       const rel = data.release;
       const latest = (rel?.version ?? '').replace(/^v/i, '');
+      const derivedName = (() => {
+        if (rel?.downloadUrl) {
+          try {
+            const pathPart = new URL(rel.downloadUrl).pathname;
+            const baseName = pathPart.split('/').pop()?.trim();
+            if (baseName) return decodeURIComponent(baseName);
+          } catch {
+            // ignore invalid URL
+          }
+        }
+        const plat = (rel?.platform || platform).toLowerCase();
+        const ext = plat === 'android' ? '.apk' : plat === 'windows' ? '.exe' : '';
+        return `ISSH-${latest}-${plat}${ext}`;
+      })();
       const assets: ReleaseAsset[] = rel?.downloadUrl
         ? [
             {
-              name: `ISSH-${latest}-${rel.platform || platform}`,
+              name: derivedName,
               downloadUrl: rel.downloadUrl,
               size: 0,
             },

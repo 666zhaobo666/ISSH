@@ -58,6 +58,7 @@ import {
   hasAndroidInAppUpdater,
   installAndroidUpdate,
   installDesktopUpdate,
+  type ReleaseAsset,
   type UpdateCheckResult,
 } from '../utils/appVersion';
 import { isTauriRuntime } from '../transport/runtime';
@@ -1628,9 +1629,13 @@ export function SettingsModal({
                 )}
 
                 {!isWeb && effectiveUpdateInfo?.hasUpdate && (() => {
-                  const apkAsset = effectiveUpdateInfo.assets.find((a) =>
-                    a.name.toLowerCase().endsWith('.apk')
-                  );
+                  const findApk = (assets: ReleaseAsset[]) =>
+                    assets.find((a) => {
+                      const name = a.name.toLowerCase();
+                      const url = a.downloadUrl.toLowerCase().split('?')[0];
+                      return name.endsWith('.apk') || url.endsWith('.apk');
+                    });
+                  const apkAsset = findApk(effectiveUpdateInfo.assets);
                   return (
                     <div className="space-y-3 rounded-xl border border-emerald-500/35 bg-emerald-500/[0.07] p-4">
                       <div className="font-semibold text-white">
@@ -1675,9 +1680,7 @@ export function SettingsModal({
                                     const fresh = await checkAppUpdate(true);
                                     setLocalUpdateInfo(fresh);
                                     onUpdateChecked?.(fresh);
-                                    targetApk = fresh.assets.find((a) =>
-                                      a.name.toLowerCase().endsWith('.apk')
-                                    );
+                                    targetApk = findApk(fresh.assets);
                                   }
                                   if (!targetApk) {
                                     throw new Error(
