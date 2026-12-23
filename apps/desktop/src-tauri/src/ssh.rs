@@ -1049,7 +1049,7 @@ async fn run_exec_internal(
                 ChannelMsg::ExitStatus { exit_status } => {
                     exit_code = Some(exit_status);
                 }
-                ChannelMsg::Eof | ChannelMsg::Close => break,
+                ChannelMsg::Close => break,
                 _ => {}
             }
         }
@@ -1149,7 +1149,7 @@ pub async fn ssh_exec_stream(
                 ChannelMsg::ExitStatus { exit_status } => {
                     exit_code = Some(exit_status);
                 }
-                ChannelMsg::Eof | ChannelMsg::Close => break,
+                ChannelMsg::Close => break,
                 _ => {}
             }
         }

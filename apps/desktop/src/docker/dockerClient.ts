@@ -596,16 +596,19 @@ export async function grantUserPermissions(
     );
   }
   if (steps.length === 0) return { ok: true, output: '' };
-  const inner = steps.join(' && ');
+  const inner = `${steps.join(' && ')} && echo __ISSH_GRANT_OK__`;
   const runCmd = `if [ "$(id -u)" = "0" ]; then sh -c ${shQuote(inner)}; else ${buildElevatedExec(`sh -c ${shQuote(inner)}`, elevation)}; fi`;
   const res = await transport.exec(
     sessionId,
     `export PATH="/usr/local/bin:/usr/sbin:/sbin:$PATH"; ${runCmd} 2>&1`,
     { timeoutMs: 15_000 }
   );
+  const combined = [res.stdout, res.stderr].filter(Boolean).join('\n');
+  const hasOkMarker = combined.includes('__ISSH_GRANT_OK__');
+  const cleanOutput = combined.replace(/__ISSH_GRANT_OK__/g, '').trim();
   return {
-    ok: res.exitCode === 0,
-    output: [res.stdout, res.stderr].filter(Boolean).join('\n').trim(),
+    ok: res.exitCode === 0 || (res.exitCode == null && hasOkMarker),
+    output: cleanOutput,
   };
 }
 
