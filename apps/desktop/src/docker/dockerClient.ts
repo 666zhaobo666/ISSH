@@ -12,21 +12,47 @@ export interface DockerElevationAuth {
 const SU_PTY_PY =
   'import fcntl,os,pty,select,shlex,sys,termios;' +
   'pw=os.environ.pop("_ISSH_RPW","");' +
-  'cmd="export PATH=/usr/local/bin:/usr/sbin:/sbin:$PATH; "+" ".join(shlex.quote(a) for a in sys.argv[1:]);' +
-  'm,s=pty.openpty();pid=os.fork()\n' +
+  'mark=b"__ISSH_SU_BEGIN__\\n";' +
+  'cmd="printf __ISSH_SU_BEGIN__\\\\n; export PATH=/usr/local/bin:/usr/sbin:/sbin:$PATH; "+" ".join(shlex.quote(a) for a in sys.argv[1:]);' +
+  'm,s=pty.openpty();' +
+  'a=termios.tcgetattr(s);a[1]&=~termios.ONLCR;termios.tcsetattr(s,termios.TCSANOW,a);' +
+  'pid=os.fork()\n' +
   'if pid==0:\n' +
-  ' os.close(m);os.setsid();fcntl.ioctl(s,termios.TIOCSCTTY,0);os.dup2(s,0);os.close(s);os.execvp("su",["su","-c",cmd,"root"])\n' +
-  'os.close(s);sent=False\n' +
+  ' os.close(m);os.setsid();fcntl.ioctl(s,termios.TIOCSCTTY,0);os.dup2(s,0);os.dup2(s,1);os.dup2(s,2);os.close(s);os.execvp("su",["su","-c",cmd,"root"])\n' +
+  'os.close(s);sent=False;started=False;buf=b"";exited=None\n' +
   'while True:\n' +
   ' r,_,_=select.select([m],[],[],0.2)\n' +
   ' if m in r:\n' +
-  '  try:d=os.read(m,1024)\n' +
+  '  try:d=os.read(m,4096)\n' +
   '  except OSError:break\n' +
   '  if not d:break\n' +
-  '  if not sent and (b":" in d or b"assword" in d or b"\\xe5\\xaf\\x86\\xe7\\xa0\\x81" in d):os.write(m,(pw+"\\n").encode());sent=True\n' +
+  '  if started:sys.stdout.buffer.write(d);sys.stdout.buffer.flush()\n' +
+  '  else:\n' +
+  '   buf+=d\n' +
+  '   if not sent and (b":" in buf or b"assword" in buf or b"\\xe5\\xaf\\x86\\xe7\\xa0\\x81" in buf):os.write(m,(pw+"\\n").encode());sent=True\n' +
+  '   idx=buf.find(mark)\n' +
+  '   if idx!=-1:\n' +
+  '    started=True;rest=buf[idx+len(mark):]\n' +
+  '    if rest:sys.stdout.buffer.write(rest);sys.stdout.buffer.flush()\n' +
+  '    buf=b""\n' +
   ' p,st=os.waitpid(pid,os.WNOHANG)\n' +
-  ' if p!=0:sys.exit(os.waitstatus_to_exitcode(st) if hasattr(os,"waitstatus_to_exitcode") else (st>>8))\n' +
-  '_,st=os.waitpid(pid,0);sys.exit(os.waitstatus_to_exitcode(st) if hasattr(os,"waitstatus_to_exitcode") else (st>>8))';
+  ' if p!=0:\n' +
+  '  exited=st\n' +
+  '  while True:\n' +
+  '   r,_,_=select.select([m],[],[],0.05)\n' +
+  '   if m not in r:break\n' +
+  '   try:d=os.read(m,4096)\n' +
+  '   except OSError:break\n' +
+  '   if not d:break\n' +
+  '   if started:sys.stdout.buffer.write(d);sys.stdout.buffer.flush()\n' +
+  '   else:buf+=d\n' +
+  '  break\n' +
+  'if not started and buf:\n' +
+  ' idx=buf.find(mark)\n' +
+  ' if idx!=-1:sys.stdout.buffer.write(buf[idx+len(mark):]);sys.stdout.buffer.flush()\n' +
+  ' else:sys.stderr.buffer.write(buf);sys.stderr.buffer.flush()\n' +
+  'if exited is None:_,exited=os.waitpid(pid,0)\n' +
+  'sys.exit(os.waitstatus_to_exitcode(exited) if hasattr(os,"waitstatus_to_exitcode") else (exited>>8))';
 
 export function buildSudoExec(cmd: string, sudoPassword?: string): string {
   if (sudoPassword !== undefined) {
@@ -376,10 +402,7 @@ fi`
 fi`
         : '';
 
-  const suAvailCheck =
-    auth?.kind === 'su'
-      ? `if ! command -v python3 >/dev/null 2>&1 || ! command -v su >/dev/null 2>&1; then echo "__SU_UNAVAILABLE__=1"; fi`
-      : '';
+  const suAvailCheck = `if ! command -v python3 >/dev/null 2>&1 || ! command -v su >/dev/null 2>&1; then echo "__SU_UNAVAILABLE__=1"; fi`;
 
   const script = `
 export PATH="/usr/local/bin:/usr/sbin:/sbin:$PATH"
@@ -505,10 +528,10 @@ rm -f "/tmp/.issh_derr1_$$" "/tmp/.issh_derr2_$$" "/tmp/.issh_derr3_$$" 2>/dev/n
 
   const isPermErr =
     /permission denied/i.test(err1) ||
-    /password is required|需要密码|a terminal is required|must have a tty|requiretty|incorrect password|sorry, try again|not in the sudoers|permission denied|authentication failure|认证失败/i.test(
+    /password is required|需要密码|a terminal is required|must have a tty|requiretty|incorrect password|sorry, try again|not in the sudoers|不在\s*sudoers|permission denied|authentication failure|认证失败/i.test(
       `${err2} ${err3}`
     );
-  const noSudoAvailable = /not in the sudoers|sudo:\s*(command )?not found/i.test(
+  const noSudoAvailable = /not in the sudoers|不在\s*sudoers|sudo:\s*(command )?not found|sudo:.*未找到命令/i.test(
     `${err2} ${err3}`
   );
   const isStopped =

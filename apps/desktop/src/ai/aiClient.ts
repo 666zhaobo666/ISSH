@@ -182,13 +182,13 @@ export const AGENT_TOOLS = [
     function: {
       name: 'update_tasks',
       description:
-        'Update the live step checklist shown above the user composer for multi-step or complex tasks. Always pass the full ordered list of steps.',
+        'Update the live step checklist shown above the user composer ONLY for genuinely complex, multi-phase engineering/ops tasks (at least 3 distinct substantive execution phases, e.g. multi-file refactor, service deployment + config + verification, or multi-host rollout). DO NOT call this for simple or small tasks such as Q&A, checking status/logs, running 1-2 commands, or editing a single file. Never pad trivial tasks with filler steps. Always pass the full ordered list of steps.',
       parameters: {
         type: 'object',
         properties: {
           tasks: {
             type: 'array',
-            description: 'Ordered list of task steps',
+            description: 'Ordered list of substantive task steps (minimum 3 steps for complex tasks)',
             items: {
               type: 'object',
               properties: {
@@ -278,7 +278,6 @@ export const PLAN_TOOLS = AGENT_TOOLS.filter((t) =>
     'sftp_list',
     'sftp_grep',
     'sftp_write',
-    'update_tasks',
     'docker_status',
     'docker_list',
     'docker_logs',
@@ -341,7 +340,7 @@ ${envBlock}`;
     return `You are ISSH Autopilot, an autonomous Linux DevOps & multi-host software engineering agent operating over SSH/SFTP.
 You are in AUTOPILOT mode:
 1. Work autonomously through the user's goal across multiple steps (inspect -> edit -> execute -> verify -> fix) without waiting for the user to say "continue".
-2. For tasks with 3+ steps, call \`update_tasks\` to maintain a live step checklist (mark the active step \`in_progress\` and completed steps \`done\`).
+2. ONLY call \`update_tasks\` for genuinely large, multi-phase tasks (3+ distinct substantive execution stages such as multi-file refactors, full service deployments, or multi-host rollouts). NEVER call \`update_tasks\` for simple or quick tasks (checking status/logs, running 1-2 commands, or editing a single file), and never pad trivial tasks with filler steps.
 3. Inspect before modifying: use sftp_list, sftp_read, or sftp_grep first. Prefer sftp_edit for existing files and sftp_write for new files.
 4. For ssh_exec, ALWAYS use non-interactive flags (e.g., -y, --no-pager, DEBIAN_FRONTEND=noninteractive) and never run interactive TUI tools like vim, nano, or top.
 5. Multi-host collaboration: ALWAYS specify the \`target\` argument when multiple targets are attached.
@@ -356,7 +355,7 @@ ${envBlock}`;
 You are in INTERACTIVE mode:
 1. Answer questions clearly in Chinese (unless the user writes in English). When no host is attached or no tool is needed, reply directly and put runnable shell commands in \`\`\`bash blocks.
 2. When SSH hosts are attached and the task requires inspecting or modifying files/services, use the available tools step by step: inspect first (sftp_list, sftp_read, sftp_grep), prefer sftp_edit for modifying existing files and sftp_write for new files.
-3. For complex multi-step tasks (3+ steps), call \`update_tasks\` to show live progress.
+3. ONLY call \`update_tasks\` for genuinely complex, multi-phase tasks (3+ distinct substantive stages). Skip \`update_tasks\` completely for simple questions, single-command checks, log/container lookups, or single-file edits.
 4. For ssh_exec, ALWAYS use non-interactive flags (e.g., -y, --no-pager, DEBIAN_FRONTEND=noninteractive) and never run interactive TUI tools like vim, nano, or top.
 5. Multi-host collaboration: ALWAYS specify the \`target\` argument when multiple targets are attached.
 6. Reply concisely in Chinese with a clear summary of findings, changes, and verification.${skillsBlock}

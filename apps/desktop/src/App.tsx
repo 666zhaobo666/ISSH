@@ -1853,7 +1853,7 @@ export function App() {
           connectedContexts={buildConnectedContexts()}
           aiSettings={aiSettings}
           onChangeAiSettings={handleUpdateAiSettings}
-          onConnectHost={(h, opts) => void handleConnect(h, opts)}
+          onConnectHost={(h, opts) => handleConnect(h, opts)}
           onReconnectTab={handleReconnect}
           onDisconnectTab={handleDisconnectTab}
           onNewHost={() => {
@@ -3146,6 +3146,7 @@ export function App() {
             )}
 
             <div className="flex min-h-0 flex-1 overflow-hidden">
+              <div className="flex min-h-0 min-w-0 flex-1 flex-col overflow-hidden">
               {(() => {
                 const visibleSplitIds = validSplitTabIds;
                 const inSplitMode = isSplitActive;
@@ -3309,6 +3310,45 @@ export function App() {
                 );
               })()}
 
+                {features.commandInput && activeTab?.host.protocol !== 'rdp' && (
+                  <TerminalCommandInput
+                    disabled={activeTab?.status !== 'connected'}
+                    isMobile={false}
+                    terminalBg={
+                      tabs.length > 0 ? (currentTheme.theme.background ?? '#090d14') : undefined
+                    }
+                    connectionStatus={activeTab?.status}
+                    onToggleConnection={() => {
+                      if (!activeTab) return;
+                      if (activeTab.status === 'connected') {
+                        handleDisconnectTab(activeTab);
+                      } else if (activeTab.status !== 'connecting') {
+                        handleReconnect(activeTab);
+                      }
+                    }}
+                    onCopy={() => {
+                      if (activeTab) termContextMapRef.current.get(activeTab.tabId)?.copySelection();
+                    }}
+                    onPaste={() => {
+                      if (activeTab) termContextMapRef.current.get(activeTab.tabId)?.pasteFromClipboard();
+                    }}
+                    onSearch={() => {
+                      if (activeTab) termContextMapRef.current.get(activeTab.tabId)?.openSearch();
+                    }}
+                    focusKey={
+                      activeView === 'terminal' && activeTab?.status === 'connected'
+                        ? activeTab.tabId
+                        : null
+                    }
+                    onExecute={(payload) => {
+                      if (activeTab?.sessionId) {
+                        void appTransport.writePty(activeTab.sessionId, payload);
+                      }
+                    }}
+                  />
+                )}
+              </div>
+
               {activeTab && activeTab.host.protocol !== 'rdp' && (
                 <TerminalRightRail
                   sessionId={activeTab.sessionId}
@@ -3416,43 +3456,6 @@ export function App() {
                 />
               )}
             </div>
-            {features.commandInput && activeTab?.host.protocol !== 'rdp' && (
-              <TerminalCommandInput
-                disabled={activeTab?.status !== 'connected'}
-                isMobile={false}
-                terminalBg={
-                  tabs.length > 0 ? (currentTheme.theme.background ?? '#090d14') : undefined
-                }
-                connectionStatus={activeTab?.status}
-                onToggleConnection={() => {
-                  if (!activeTab) return;
-                  if (activeTab.status === 'connected') {
-                    handleDisconnectTab(activeTab);
-                  } else if (activeTab.status !== 'connecting') {
-                    handleReconnect(activeTab);
-                  }
-                }}
-                onCopy={() => {
-                  if (activeTab) termContextMapRef.current.get(activeTab.tabId)?.copySelection();
-                }}
-                onPaste={() => {
-                  if (activeTab) termContextMapRef.current.get(activeTab.tabId)?.pasteFromClipboard();
-                }}
-                onSearch={() => {
-                  if (activeTab) termContextMapRef.current.get(activeTab.tabId)?.openSearch();
-                }}
-                focusKey={
-                  activeView === 'terminal' && activeTab?.status === 'connected'
-                    ? activeTab.tabId
-                    : null
-                }
-                onExecute={(payload) => {
-                  if (activeTab?.sessionId) {
-                    void appTransport.writePty(activeTab.sessionId, payload);
-                  }
-                }}
-              />
-            )}
           </section>
 
           {/* Horizontal Resize Handle + File Manager / Commands (hidden with CSS instead of unmounting so SFTP state persists) */}

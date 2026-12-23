@@ -128,7 +128,7 @@ interface MobileShellProps {
   connectedContexts: TerminalSnapshotContext[];
   aiSettings: AiSettingsState;
   onChangeAiSettings: (next: AiSettingsState) => void;
-  onConnectHost: (host: HostConfig, options?: { silent?: boolean }) => void;
+  onConnectHost: (host: HostConfig, options?: { silent?: boolean }) => Promise<string> | void;
   onReconnectTab: (tab: MobileSessionTab) => void;
   onDisconnectTab: (tab: MobileSessionTab) => void;
   onNewHost: () => void;

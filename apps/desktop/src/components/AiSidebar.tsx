@@ -1175,6 +1175,9 @@ export function AiSidebar({
     let finalAssistantText = '';
 
     updateActiveMessages((prev) => [...prev, userItem, assistantItem], text);
+    setThreads((prev) =>
+      prev.map((t) => (t.id === targetThreadId && t.tasks?.length ? { ...t, tasks: [] } : t))
+    );
 
     const apiMessages: OpenAiMessage[] = [
       {
@@ -1280,17 +1283,21 @@ export function AiSidebar({
                   status,
                 };
               });
+            const effectiveTasks = nextTasks.length >= 3 ? nextTasks : [];
             setThreads((prev) =>
               prev.map((t) =>
                 t.id === activeThreadId
-                  ? { ...t, tasks: nextTasks, updatedAt: Date.now() }
+                  ? { ...t, tasks: effectiveTasks, updatedAt: Date.now() }
                   : t
               )
             );
             apiMessages.push({
               role: 'tool',
               tool_call_id: tc.id,
-              content: `Updated task checklist (${nextTasks.filter((t) => t.status === 'done').length}/${nextTasks.length} done).`,
+              content:
+                effectiveTasks.length >= 3
+                  ? `Updated task checklist (${effectiveTasks.filter((t) => t.status === 'done').length}/${effectiveTasks.length} done).`
+                  : 'Task checklist skipped: only use update_tasks for complex multi-phase tasks with 3 or more substantive steps.',
             });
             continue;
           }
@@ -1925,8 +1932,8 @@ export function AiSidebar({
           ))}
         </div>
 
-        {/* Task Check Bar (X/Y steps) */}
-        {activeThread.tasks && activeThread.tasks.length > 0 && (
+        {/* Task Check Bar (X/Y steps — only shown for complex multi-phase tasks) */}
+        {activeThread.tasks && activeThread.tasks.length >= 3 && (
           <TaskCheckBar tasks={activeThread.tasks} />
         )}
 

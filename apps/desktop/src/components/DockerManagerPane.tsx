@@ -44,7 +44,6 @@ import {
 import type { ConnectionStatus, HostConfig, SftpEntry } from '@issh/core';
 import type { AppSshTransport } from '../transport';
 import {
-  addUserToDockerGroup,
   buildElevatedExec,
   buildSafeRebuildCommand,
   deriveComposeProjectsFromContainers,
@@ -329,16 +328,11 @@ export function DockerManagerPane({
   const pollingTabsRef = useRef<Set<string>>(new Set());
   const elevationByTabRef = useRef<Record<string, DockerElevationAuth>>({});
   const [elevationByTab, setElevationByTab] = useState<Record<string, DockerElevationAuth>>({});
-  const [sudoInput, setSudoInput] = useState('');
-  const [sudoShowPassword, setSudoShowPassword] = useState(false);
-  const [sudoSubmitting, setSudoSubmitting] = useState(false);
-  const [sudoError, setSudoError] = useState<string | null>(null);
-  const [rootLoginStepByTab, setRootLoginStepByTab] = useState<Record<string, boolean>>({});
-  const [rootPromptDismissedByTab, setRootPromptDismissedByTab] = useState<Record<string, boolean>>({});
-  const [rootInput, setRootInput] = useState('');
-  const [rootShowPassword, setRootShowPassword] = useState(false);
-  const [rootSubmitting, setRootSubmitting] = useState(false);
-  const [rootError, setRootError] = useState<string | null>(null);
+  const [elevationModeByTab, setElevationModeByTab] = useState<Record<string, 'sudo' | 'su'>>({});
+  const [elevationInput, setElevationInput] = useState('');
+  const [elevationShowPassword, setElevationShowPassword] = useState(false);
+  const [elevationSubmitting, setElevationSubmitting] = useState(false);
+  const [elevationError, setElevationError] = useState<string | null>(null);
   const [grantModal, setGrantModal] = useState<{
     sessionId: string;
     targetUser: string;
@@ -349,15 +343,11 @@ export function DockerManagerPane({
   } | null>(null);
   const [dockerNotice, setDockerNotice] = useState<{ kind: 'ok' | 'err'; text: string } | null>(null);
   const dockerGroupPromptedRef = useRef<Set<string>>(new Set());
-  const pendingRootGrantRef = useRef<Record<string, string>>({});
 
   useEffect(() => {
-    setSudoInput('');
-    setSudoError(null);
-    setSudoShowPassword(false);
-    setRootInput('');
-    setRootError(null);
-    setRootShowPassword(false);
+    setElevationInput('');
+    setElevationError(null);
+    setElevationShowPassword(false);
   }, [selectedTabId]);
 
   useEffect(() => {
@@ -404,18 +394,6 @@ export function DockerManagerPane({
             elevationByTabRef.current[tab.tabId] = effectiveElevation;
             setElevationByTab((prev) => ({ ...prev, [tab.tabId]: effectiveElevation }));
           }
-        }
-        if (env.hasPermission && pendingRootGrantRef.current[tab.tabId]) {
-          const targetUser = pendingRootGrantRef.current[tab.tabId];
-          delete pendingRootGrantRef.current[tab.tabId];
-          setGrantModal({
-            sessionId: tab.sessionId,
-            targetUser,
-            elevation: undefined,
-            addDocker: true,
-            addSudo: false,
-            busy: false,
-          });
         }
         if (!env.installed || !env.running || !env.hasPermission) {
           setCacheByTab((prev) => ({
@@ -581,82 +559,28 @@ export function DockerManagerPane({
     return `${inner}\n`;
   };
 
-  const handleSubmitSudoPassword = async (e?: React.FormEvent) => {
-    e?.preventDefault();
-    if (!currentTab || !currentSessionId || sudoSubmitting) return;
-    const pw = sudoInput;
-    if (!pw) return;
-    setSudoSubmitting(true);
-    setSudoError(null);
-    try {
-      const auth: DockerElevationAuth = { kind: 'sudo', password: pw };
-      const env = await refreshHostDocker(currentTab, true, auth);
-      if (env?.hasPermission) {
-        setSudoInput('');
-        setSudoError(null);
-        if (
-          !env.inDockerGroup &&
-          env.currentUser &&
-          env.currentUser !== 'root' &&
-          !dockerGroupPromptedRef.current.has(currentTab.tabId)
-        ) {
-          dockerGroupPromptedRef.current.add(currentTab.tabId);
-          const wantAdd = await dialog.confirm({
-            title: isEn ? 'Add to docker group' : '加入 docker 用户组',
-            message: isEn
-              ? `Add user "${env.currentUser}" to the docker group so you won't need to enter the sudo password next time?`
-              : `当前用户「${env.currentUser}」不在 docker 用户组，是否将其加入 docker 组？加入后下次重新连接无需再输入密码。`,
-            confirmText: isEn ? 'Add' : '加入',
-            cancelText: isEn ? 'Not now' : '暂不',
-          });
-          if (wantAdd && currentTab.sessionId) {
-            const res = await addUserToDockerGroup(
-              transport,
-              currentTab.sessionId,
-              env.currentUser,
-              auth
-            );
-            if (res.ok) {
-              setDockerNotice({
-                kind: 'ok',
-                text: isEn
-                  ? `Added "${env.currentUser}" to docker group. Reconnect SSH to take effect.`
-                  : `已将「${env.currentUser}」加入 docker 用户组，下次重新连接 SSH 后生效。`,
-              });
-            } else {
-              setDockerNotice({
-                kind: 'err',
-                text:
-                  res.output ||
-                  (isEn ? 'Failed to add user to docker group.' : '加入 docker 用户组失败。'),
-              });
-            }
-          }
-        }
-      } else {
-        setSudoError(isEn ? 'Incorrect password' : '密码错误');
-      }
-    } finally {
-      setSudoSubmitting(false);
-    }
-  };
+  const activeElevationMode: 'sudo' | 'su' = currentTab
+    ? (elevationModeByTab[currentTab.tabId] ??
+      (currentCache.env?.canFallbackRoot ? 'su' : 'sudo'))
+    : 'sudo';
 
-  const handleSubmitRootPassword = async (e?: React.FormEvent) => {
+  const handleSubmitElevation = async (e?: React.FormEvent) => {
     e?.preventDefault();
-    if (!currentTab || !currentSessionId || rootSubmitting) return;
-    const pw = rootInput;
+    if (!currentTab || !currentSessionId || elevationSubmitting) return;
+    const pw = elevationInput;
     if (!pw) return;
-    setRootSubmitting(true);
-    setRootError(null);
+    const mode = activeElevationMode;
+    setElevationSubmitting(true);
+    setElevationError(null);
     const targetUser = currentCache.env?.currentUser || currentTab.host.username;
     try {
-      const suAuth: DockerElevationAuth = { kind: 'su', password: pw };
-      const env = await refreshHostDocker(currentTab, true, suAuth);
+      const auth: DockerElevationAuth = { kind: mode, password: pw };
+      const env = await refreshHostDocker(currentTab, true, auth);
       if (env?.hasPermission) {
-        setRootInput('');
-        setRootError(null);
-        setRootLoginStepByTab((prev) => ({ ...prev, [currentTab.tabId]: false }));
+        setElevationInput('');
+        setElevationError(null);
         if (
+          !env.inDockerGroup &&
           targetUser &&
           targetUser !== 'root' &&
           !dockerGroupPromptedRef.current.has(currentTab.tabId)
@@ -665,7 +589,7 @@ export function DockerManagerPane({
           setGrantModal({
             sessionId: currentSessionId,
             targetUser,
-            elevation: suAuth,
+            elevation: auth,
             addDocker: true,
             addSudo: false,
             busy: false,
@@ -674,36 +598,36 @@ export function DockerManagerPane({
         return;
       }
 
-      const isWrongPw = /authentication failure|认证失败|incorrect password|sorry/i.test(
-        env?.error || ''
-      );
-      if (isWrongPw && !env?.suUnavailable) {
-        setRootError(isEn ? 'Incorrect password' : '密码错误');
+      if (mode === 'su' && env?.suUnavailable) {
+        setElevationError(
+          isEn
+            ? 'In-session root elevation requires python3 and su on target host.'
+            : '目标主机缺少 python3 或 su，无法在当前连接内提权。'
+        );
         return;
       }
 
-      // Fallback: open a root SSH connection directly if in-session su is unavailable/restricted
-      const rootHost: HostConfig = {
-        ...currentTab.host,
-        id: `${currentTab.host.id}__root`,
-        name: `${currentTab.host.name} (root)`,
-        username: 'root',
-        auth: { type: 'password', password: pw },
-      };
-      const newTid = await Promise.resolve(onConnectHost(rootHost));
-      if (typeof newTid === 'string' && newTid) {
-        pendingSelectTabIdRef.current = newTid;
-        if (targetUser && targetUser !== 'root') {
-          pendingRootGrantRef.current[newTid] = targetUser;
-        }
-        setRootInput('');
-        setRootError(null);
-        setRootLoginStepByTab((prev) => ({ ...prev, [currentTab.tabId]: false }));
-      } else {
-        setRootError(isEn ? 'Incorrect password' : '密码错误');
+      if (mode === 'sudo' && env?.canFallbackRoot) {
+        setElevationModeByTab((prev) => ({ ...prev, [currentTab.tabId]: 'su' }));
+        setElevationError(
+          isEn
+            ? 'Current user is not in sudoers. Switched to root password.'
+            : '当前用户无 sudo 权限，已自动切换为 root 密码提权。'
+        );
+        return;
       }
+
+      setElevationError(
+        mode === 'sudo'
+          ? isEn
+            ? 'Incorrect sudo password'
+            : 'sudo 密码错误'
+          : isEn
+            ? 'Incorrect root password'
+            : 'root 密码错误'
+      );
     } finally {
-      setRootSubmitting(false);
+      setElevationSubmitting(false);
     }
   };
 
@@ -1473,173 +1397,128 @@ export function DockerManagerPane({
           </div>
         </div>
       ) : !currentCache.env.hasPermission ? (
-        currentCache.env.needsSudoPassword ? (
+        currentCache.env.needsSudoPassword || currentCache.env.canFallbackRoot ? (
           <div className="flex flex-1 flex-col items-center justify-center p-6">
             <form
-              onSubmit={(e) => void handleSubmitSudoPassword(e)}
-              className="w-full max-w-xs rounded-2xl border border-white/10 bg-[#101624] p-5 shadow-xl"
+              onSubmit={(e) => void handleSubmitElevation(e)}
+              className="w-full max-w-xs rounded-2xl border border-white/10 bg-[#111827] p-5 shadow-xl"
             >
-              <div className="mb-4 flex flex-col items-center gap-2.5 text-center">
-                <div className="flex h-11 w-11 items-center justify-center rounded-xl border border-sky-500/25 bg-sky-500/10 text-sky-400">
+              <div className="mb-3.5 flex flex-col items-center gap-2 text-center">
+                <div
+                  className={`flex h-11 w-11 items-center justify-center rounded-xl border ${
+                    activeElevationMode === 'sudo'
+                      ? 'border-sky-500/25 bg-sky-500/10 text-sky-400'
+                      : 'border-amber-500/25 bg-amber-500/10 text-amber-400'
+                  }`}
+                >
                   <Lock className="h-5 w-5" />
                 </div>
                 <div className="text-sm font-semibold text-white">
-                  {isEn ? 'Enter sudo password' : '请输入sudo密码'}
+                  {isEn ? 'Elevate Docker Permission' : 'Docker 权限提权'}
                 </div>
+                <p className="text-[11px] leading-relaxed text-slate-400">
+                  {currentCache.env.canFallbackRoot && activeElevationMode === 'su'
+                    ? isEn
+                      ? `User ${currentCache.env.currentUser || currentTab.host.username} lacks sudo access. Elevate in-session with root password.`
+                      : `当前用户「${currentCache.env.currentUser || currentTab.host.username}」无 sudo 权限，可在当前连接内使用 root 密码提权。`
+                    : isEn
+                      ? `Elevate in-session for ${currentCache.env.currentUser || currentTab.host.username} without opening a new connection.`
+                      : `在当前连接内为「${currentCache.env.currentUser || currentTab.host.username}」无感提权，无需新开连接。`}
+                </p>
               </div>
+
+              {/* Mode toggle: sudo (preferred) vs root */}
+              <div className="mb-3 grid grid-cols-2 gap-1 rounded-xl border border-white/10 bg-[#0b1019] p-1">
+                <button
+                  type="button"
+                  disabled={elevationSubmitting}
+                  onClick={() => {
+                    setElevationModeByTab((prev) => ({ ...prev, [currentTab.tabId]: 'sudo' }));
+                    setElevationError(null);
+                  }}
+                  className={`flex items-center justify-center gap-1 rounded-lg px-2 py-1.5 text-[11px] font-medium transition ${
+                    activeElevationMode === 'sudo'
+                      ? 'bg-sky-500 text-white shadow-sm'
+                      : 'text-slate-400 hover:bg-white/5 hover:text-slate-200'
+                  }`}
+                >
+                  <span>{isEn ? 'sudo' : 'sudo 密码'}</span>
+                  {!currentCache.env.canFallbackRoot && (
+                    <span
+                      className={`rounded px-1 py-0.5 text-[9px] leading-none ${
+                        activeElevationMode === 'sudo'
+                          ? 'bg-white/20 text-white'
+                          : 'bg-sky-500/15 text-sky-400'
+                      }`}
+                    >
+                      {isEn ? 'Rec' : '推荐'}
+                    </span>
+                  )}
+                </button>
+                <button
+                  type="button"
+                  disabled={elevationSubmitting}
+                  onClick={() => {
+                    setElevationModeByTab((prev) => ({ ...prev, [currentTab.tabId]: 'su' }));
+                    setElevationError(null);
+                  }}
+                  className={`flex items-center justify-center gap-1 rounded-lg px-2 py-1.5 text-[11px] font-medium transition ${
+                    activeElevationMode === 'su'
+                      ? 'bg-amber-500 text-white shadow-sm'
+                      : 'text-slate-400 hover:bg-white/5 hover:text-slate-200'
+                  }`}
+                >
+                  <span>{isEn ? 'root' : 'root 密码'}</span>
+                </button>
+              </div>
+
               <div className="relative">
                 <input
-                  type={sudoShowPassword ? 'text' : 'password'}
-                  value={sudoInput}
+                  type={elevationShowPassword ? 'text' : 'password'}
+                  value={elevationInput}
                   onChange={(e) => {
-                    setSudoInput(e.target.value);
-                    if (sudoError) setSudoError(null);
+                    setElevationInput(e.target.value);
+                    if (elevationError) setElevationError(null);
                   }}
-                  placeholder={isEn ? 'Enter sudo password' : '请输入sudo密码'}
+                  placeholder={
+                    activeElevationMode === 'sudo'
+                      ? isEn
+                        ? 'Enter sudo password'
+                        : '请输入 sudo 密码'
+                      : isEn
+                        ? 'Enter root password'
+                        : '请输入 root 密码'
+                  }
                   autoFocus
-                  disabled={sudoSubmitting}
+                  disabled={elevationSubmitting}
                   className="w-full rounded-xl border border-white/10 bg-[#0b1019] py-2 pl-3 pr-9 text-xs text-slate-100 placeholder:text-slate-500 focus:border-sky-500/50 focus:outline-none disabled:opacity-60"
                 />
                 <button
                   type="button"
-                  onClick={() => setSudoShowPassword((v) => !v)}
+                  onClick={() => setElevationShowPassword((v) => !v)}
                   className="absolute right-2.5 top-1/2 -translate-y-1/2 text-slate-400 hover:text-slate-200"
                   tabIndex={-1}
                 >
-                  {sudoShowPassword ? <EyeOff className="h-3.5 w-3.5" /> : <Eye className="h-3.5 w-3.5" />}
+                  {elevationShowPassword ? <EyeOff className="h-3.5 w-3.5" /> : <Eye className="h-3.5 w-3.5" />}
                 </button>
               </div>
-              {sudoError && (
-                <div className="mt-2 text-center text-xs text-rose-400">{sudoError}</div>
+              {elevationError && (
+                <div className="mt-2 text-center text-xs text-rose-400">{elevationError}</div>
               )}
               <button
                 type="submit"
-                disabled={sudoSubmitting || !sudoInput}
-                className="jelly-press mt-3.5 flex w-full items-center justify-center gap-1.5 rounded-xl bg-sky-500 px-3 py-2 text-xs font-medium text-white transition hover:bg-sky-400 disabled:cursor-not-allowed disabled:opacity-50"
+                disabled={elevationSubmitting || !elevationInput}
+                className={`jelly-press mt-3.5 flex w-full items-center justify-center gap-1.5 rounded-xl px-3 py-2 text-xs font-medium text-white transition disabled:cursor-not-allowed disabled:opacity-50 ${
+                  activeElevationMode === 'sudo'
+                    ? 'bg-sky-500 hover:bg-sky-400'
+                    : 'bg-amber-500 hover:bg-amber-400'
+                }`}
               >
-                {sudoSubmitting && <Loader2 className="h-3.5 w-3.5 animate-spin" />}
-                <span>{isEn ? 'Confirm' : '确认'}</span>
+                {elevationSubmitting && <Loader2 className="h-3.5 w-3.5 animate-spin" />}
+                <span>{isEn ? 'Confirm' : '确认提权'}</span>
               </button>
             </form>
           </div>
-        ) : currentCache.env.canFallbackRoot ? (
-          rootLoginStepByTab[currentTab.tabId] ? (
-            <div className="flex flex-1 flex-col items-center justify-center p-6">
-              <form
-                onSubmit={(e) => void handleSubmitRootPassword(e)}
-                className="w-full max-w-xs rounded-2xl border border-white/10 bg-[#101624] p-5 shadow-xl"
-              >
-                <div className="mb-4 flex flex-col items-center gap-2.5 text-center">
-                  <div className="flex h-11 w-11 items-center justify-center rounded-xl border border-amber-500/25 bg-amber-500/10 text-amber-400">
-                    <Lock className="h-5 w-5" />
-                  </div>
-                  <div className="text-sm font-semibold text-white">
-                    {isEn ? 'Enter root password' : '请输入root密码'}
-                  </div>
-                </div>
-                <div className="relative">
-                  <input
-                    type={rootShowPassword ? 'text' : 'password'}
-                    value={rootInput}
-                    onChange={(e) => {
-                      setRootInput(e.target.value);
-                      if (rootError) setRootError(null);
-                    }}
-                    placeholder={isEn ? 'Enter root password' : '请输入root密码'}
-                    autoFocus
-                    disabled={rootSubmitting}
-                    className="w-full rounded-xl border border-white/10 bg-[#0b1019] py-2 pl-3 pr-9 text-xs text-slate-100 placeholder:text-slate-500 focus:border-sky-500/50 focus:outline-none disabled:opacity-60"
-                  />
-                  <button
-                    type="button"
-                    onClick={() => setRootShowPassword((v) => !v)}
-                    className="absolute right-2.5 top-1/2 -translate-y-1/2 text-slate-400 hover:text-slate-200"
-                    tabIndex={-1}
-                  >
-                    {rootShowPassword ? <EyeOff className="h-3.5 w-3.5" /> : <Eye className="h-3.5 w-3.5" />}
-                  </button>
-                </div>
-                {rootError && (
-                  <div className="mt-2 text-center text-xs text-rose-400">{rootError}</div>
-                )}
-                <div className="mt-3.5 flex items-center gap-2">
-                  <button
-                    type="button"
-                    disabled={rootSubmitting}
-                    onClick={() => {
-                      setRootLoginStepByTab((prev) => ({ ...prev, [currentTab.tabId]: false }));
-                      setRootInput('');
-                      setRootError(null);
-                    }}
-                    className="jelly-press flex-1 rounded-xl border border-white/10 bg-white/[0.04] px-3 py-2 text-xs font-medium text-slate-300 transition hover:bg-white/10 disabled:opacity-50"
-                  >
-                    {isEn ? 'Back' : '返回'}
-                  </button>
-                  <button
-                    type="submit"
-                    disabled={rootSubmitting || !rootInput}
-                    className="jelly-press flex flex-1 items-center justify-center gap-1.5 rounded-xl bg-sky-500 px-3 py-2 text-xs font-medium text-white transition hover:bg-sky-400 disabled:cursor-not-allowed disabled:opacity-50"
-                  >
-                    {rootSubmitting && <Loader2 className="h-3.5 w-3.5 animate-spin" />}
-                    <span>{isEn ? 'Confirm' : '确认'}</span>
-                  </button>
-                </div>
-              </form>
-            </div>
-          ) : rootPromptDismissedByTab[currentTab.tabId] ? (
-            <div className="flex flex-1 flex-col items-center justify-center gap-3 p-6 text-center">
-              <AlertTriangle className="h-8 w-8 text-amber-400" />
-              <div className="text-sm font-semibold text-white">
-                {isEn ? 'No Docker permission' : '无权访问 Docker'}
-              </div>
-              <button
-                type="button"
-                onClick={() => {
-                  setRootPromptDismissedByTab((prev) => ({ ...prev, [currentTab.tabId]: false }));
-                  setRootLoginStepByTab((prev) => ({ ...prev, [currentTab.tabId]: true }));
-                }}
-                className="jelly-press rounded-xl border border-sky-500/30 bg-sky-500/15 px-3.5 py-1.5 text-xs font-medium text-sky-300 transition hover:bg-sky-500/25"
-              >
-                {isEn ? 'Login as root' : '使用 root 登录'}
-              </button>
-            </div>
-          ) : (
-            <div className="flex flex-1 flex-col items-center justify-center p-6">
-              <div className="w-full max-w-xs rounded-2xl border border-white/10 bg-[#101624] p-5 text-center shadow-xl">
-                <div className="mx-auto mb-3 flex h-11 w-11 items-center justify-center rounded-xl border border-amber-500/25 bg-amber-500/10 text-amber-400">
-                  <AlertTriangle className="h-5 w-5" />
-                </div>
-                <div className="text-sm font-semibold text-white">
-                  {isEn ? 'No Docker permission' : '无权访问 Docker'}
-                </div>
-                <p className="mt-2 text-xs leading-relaxed text-slate-400">
-                  {isEn
-                    ? `User ${currentCache.env.currentUser || currentTab.host.username} lacks Docker and sudo permissions. Switch to root?`
-                    : `用户 ${currentCache.env.currentUser || currentTab.host.username} 无 Docker 与 sudo 权限，是否切换 root 登录？`}
-                </p>
-                <div className="mt-4 flex items-center gap-2">
-                  <button
-                    type="button"
-                    onClick={() =>
-                      setRootPromptDismissedByTab((prev) => ({ ...prev, [currentTab.tabId]: true }))
-                    }
-                    className="jelly-press flex-1 rounded-xl border border-white/10 bg-white/[0.04] px-3 py-2 text-xs font-medium text-slate-300 transition hover:bg-white/10"
-                  >
-                    {isEn ? 'Not now' : '暂不'}
-                  </button>
-                  <button
-                    type="button"
-                    onClick={() =>
-                      setRootLoginStepByTab((prev) => ({ ...prev, [currentTab.tabId]: true }))
-                    }
-                    className="jelly-press flex-1 rounded-xl bg-sky-500 px-3 py-2 text-xs font-medium text-white transition hover:bg-sky-400"
-                  >
-                    {isEn ? 'Login as root' : '使用 root 登录'}
-                  </button>
-                </div>
-              </div>
-            </div>
-          )
         ) : (
           <div className="flex flex-1 flex-col items-center justify-center gap-3 p-6 text-center">
             <AlertTriangle className="h-8 w-8 text-amber-400" />
@@ -3279,8 +3158,8 @@ export function DockerManagerPane({
             <div
               className={`pointer-events-auto flex items-center gap-2 rounded-xl border px-3.5 py-2 text-xs shadow-2xl ${
                 dockerNotice.kind === 'ok'
-                  ? 'border-emerald-500/35 bg-[#101624] text-emerald-300'
-                  : 'border-rose-500/35 bg-[#101624] text-rose-300'
+                  ? 'border-emerald-500/35 bg-[#111827] text-emerald-300'
+                  : 'border-rose-500/35 bg-[#111827] text-rose-300'
               }`}
             >
               {dockerNotice.kind === 'ok' ? (
@@ -3301,7 +3180,7 @@ export function DockerManagerPane({
           document.body
         )}
 
-      {/* Grant docker / sudo group permissions modal after root login */}
+      {/* Grant docker / sudo group permissions modal after elevation */}
       {grantModal &&
         typeof document !== 'undefined' &&
         createPortal(
@@ -3313,7 +3192,7 @@ export function DockerManagerPane({
           >
             <div
               onClick={(e) => e.stopPropagation()}
-              className="jelly-modal-enter w-full max-w-xs rounded-2xl border border-white/15 bg-[#101624] p-5 shadow-2xl"
+              className="jelly-modal-enter w-full max-w-xs rounded-2xl border border-white/15 bg-[#111827] p-5 shadow-2xl"
             >
               <div className="text-sm font-semibold text-white">
                 {isEn
