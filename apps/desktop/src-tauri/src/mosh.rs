@@ -937,7 +937,18 @@ pub async fn spawn_mosh_udp_session(
                                                     remote_ack_of_local = inst.ack_num;
                                                     local_states.retain(|(num, _)| *num > remote_ack_of_local);
                                                 }
-                                                if inst.new_num > remote_num {
+                                                if inst.new_num > remote_num
+                                                    && (inst.old_num == remote_num || inst.old_num == 0)
+                                                {
+                                                    if inst.old_num == 0 {
+                                                        let _ = app.emit(
+                                                            "ssh-pty-data",
+                                                            PtyDataPayload {
+                                                                session_id: session_id.clone(),
+                                                                data_b64: B64.encode(b"\x1b[0m\x1b[2J\x1b[H"),
+                                                            },
+                                                        );
+                                                    }
                                                     remote_num = inst.new_num;
                                                     for chunk in decode_host_message_bytes(&inst.diff) {
                                                         if !chunk.is_empty() {
@@ -985,13 +996,26 @@ pub async fn spawn_mosh_udp_session(
         ));
     }
 
-    // Send immediate ACK for initial state
+    // Send immediate ACK for initial state (never claim new_num > old_num with an empty diff)
+    let init_ack_actions: Vec<UserAction> = local_states
+        .iter()
+        .filter(|(n, _)| *n > remote_ack_of_local)
+        .map(|(_, a)| a.clone())
+        .collect();
     let ack_inst = TransportInstruction {
         old_num: remote_ack_of_local,
-        new_num: local_num,
+        new_num: if init_ack_actions.is_empty() {
+            remote_ack_of_local
+        } else {
+            local_num
+        },
         ack_num: remote_num,
         throwaway_num: remote_ack_of_local,
-        diff: Vec::new(),
+        diff: if init_ack_actions.is_empty() {
+            Vec::new()
+        } else {
+            encode_user_message(&init_ack_actions)
+        },
     };
     for pkt in send_ssp_instruction(
         &cipher,
@@ -1009,7 +1033,6 @@ pub async fn spawn_mosh_udp_session(
     tokio::spawn(async move {
         let mut tick = tokio::time::interval(Duration::from_millis(250));
         let mut last_send_at = Instant::now();
-        let mut need_ack = false;
 
         loop {
             tokio::select! {
@@ -1042,7 +1065,6 @@ pub async fn spawn_mosh_udp_session(
                                 let _ = socket.send_to(&pkt, remote_addr).await;
                             }
                             last_send_at = Instant::now();
-                            need_ack = false;
                         }
                         Some(PtyCmd::Resize(c, r)) => {
                             local_num += 1;
@@ -1071,7 +1093,6 @@ pub async fn spawn_mosh_udp_session(
                                 let _ = socket.send_to(&pkt, remote_addr).await;
                             }
                             last_send_at = Instant::now();
-                            need_ack = false;
                         }
                         Some(PtyCmd::Close) | None => break,
                     }
@@ -1095,20 +1116,89 @@ pub async fn spawn_mosh_udp_session(
                                                         remote_ack_of_local = inst.ack_num;
                                                         local_states.retain(|(num, _)| *num > remote_ack_of_local);
                                                     }
+                                                    let mut should_send_ack_now = false;
                                                     if inst.new_num > remote_num {
-                                                        remote_num = inst.new_num;
-                                                        need_ack = true;
-                                                        for chunk in decode_host_message_bytes(&inst.diff) {
-                                                            if !chunk.is_empty() {
-                                                                let _ = app.emit(
-                                                                    "ssh-pty-data",
-                                                                    PtyDataPayload {
-                                                                        session_id: session_id.clone(),
-                                                                        data_b64: B64.encode(&chunk),
-                                                                    },
-                                                                );
+                                                        if inst.old_num == remote_num {
+                                                            // Exact incremental delta from our current state
+                                                            remote_num = inst.new_num;
+                                                            should_send_ack_now = true;
+                                                            for chunk in decode_host_message_bytes(&inst.diff) {
+                                                                if !chunk.is_empty() {
+                                                                    let _ = app.emit(
+                                                                        "ssh-pty-data",
+                                                                        PtyDataPayload {
+                                                                            session_id: session_id.clone(),
+                                                                            data_b64: B64.encode(&chunk),
+                                                                        },
+                                                                    );
+                                                                }
                                                             }
+                                                        } else if inst.old_num == 0 {
+                                                            // Full screen redraw from empty state 0 -> clear screen first
+                                                            remote_num = inst.new_num;
+                                                            should_send_ack_now = true;
+                                                            let _ = app.emit(
+                                                                "ssh-pty-data",
+                                                                PtyDataPayload {
+                                                                    session_id: session_id.clone(),
+                                                                    data_b64: B64.encode(b"\x1b[0m\x1b[2J\x1b[H"),
+                                                                },
+                                                            );
+                                                            for chunk in decode_host_message_bytes(&inst.diff) {
+                                                                if !chunk.is_empty() {
+                                                                    let _ = app.emit(
+                                                                        "ssh-pty-data",
+                                                                        PtyDataPayload {
+                                                                            session_id: session_id.clone(),
+                                                                            data_b64: B64.encode(&chunk),
+                                                                        },
+                                                                    );
+                                                                }
+                                                            }
+                                                        } else {
+                                                            // Server sent a re-diff from an older base state (old_num != remote_num).
+                                                            // Do NOT overlay it on xterm; immediately ACK remote_num so server
+                                                            // sends a clean incremental delta from remote_num -> latest.
+                                                            should_send_ack_now = true;
                                                         }
+                                                    } else if !inst.diff.is_empty() {
+                                                        // Duplicate/old state packet: re-ACK our current remote_num so server stops resending
+                                                        should_send_ack_now = true;
+                                                    }
+
+                                                    if should_send_ack_now {
+                                                        let actions: Vec<UserAction> = local_states
+                                                            .iter()
+                                                            .filter(|(n, _)| *n > remote_ack_of_local)
+                                                            .map(|(_, a)| a.clone())
+                                                            .collect();
+                                                        let ack = TransportInstruction {
+                                                            old_num: remote_ack_of_local,
+                                                            new_num: if actions.is_empty() {
+                                                                remote_ack_of_local
+                                                            } else {
+                                                                local_num
+                                                            },
+                                                            ack_num: remote_num,
+                                                            throwaway_num: remote_ack_of_local,
+                                                            diff: if actions.is_empty() {
+                                                                Vec::new()
+                                                            } else {
+                                                                encode_user_message(&actions)
+                                                            },
+                                                        };
+                                                        for pkt in send_ssp_instruction(
+                                                            &cipher,
+                                                            &mut seq,
+                                                            &mut inst_id,
+                                                            started_at,
+                                                            last_remote_ts,
+                                                            last_remote_ts_at,
+                                                            &ack,
+                                                        ) {
+                                                            let _ = socket.send_to(&pkt, remote_addr).await;
+                                                        }
+                                                        last_send_at = Instant::now();
                                                     }
                                                 }
                                             }
@@ -1122,7 +1212,7 @@ pub async fn spawn_mosh_udp_session(
                 _ = tick.tick() => {
                     let has_unacked = local_num > remote_ack_of_local;
                     let keepalive_due = last_send_at.elapsed() >= Duration::from_secs(3);
-                    if has_unacked || need_ack || keepalive_due {
+                    if has_unacked || keepalive_due {
                         let actions: Vec<UserAction> = if has_unacked {
                             local_states
                                 .iter()
@@ -1134,7 +1224,11 @@ pub async fn spawn_mosh_udp_session(
                         };
                         let inst = TransportInstruction {
                             old_num: remote_ack_of_local,
-                            new_num: local_num,
+                            new_num: if actions.is_empty() {
+                                remote_ack_of_local
+                            } else {
+                                local_num
+                            },
                             ack_num: remote_num,
                             throwaway_num: remote_ack_of_local,
                             diff: if actions.is_empty() {
@@ -1155,7 +1249,6 @@ pub async fn spawn_mosh_udp_session(
                             let _ = socket.send_to(&pkt, remote_addr).await;
                         }
                         last_send_at = Instant::now();
-                        need_ack = false;
                     }
                 }
             }
