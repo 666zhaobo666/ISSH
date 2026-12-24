@@ -8,6 +8,7 @@ import {
   Edit3,
   FilePlus,
   FolderInput,
+  FolderOpen,
   FolderPlus,
   Link2,
   MoreVertical,
@@ -594,7 +595,24 @@ export function MobileFileManager({
       )}
 
       {/* Touch File Rows (58px tall) */}
-      <div className="min-h-0 flex-1 divide-y divide-white/5 overflow-y-auto">
+      <div className="relative flex min-h-0 flex-1 flex-col overflow-hidden">
+        {loading && (
+          <div className="absolute inset-0 z-20 flex items-center justify-center bg-[#0d121c]/65 backdrop-blur-[1.5px]">
+            <div className="flex items-center gap-2.5 rounded-xl border border-white/15 bg-[#101622]/95 px-5 py-2.5 text-xs font-medium text-slate-100 shadow-2xl">
+              <RefreshCw className="h-4 w-4 animate-spin text-sky-400" />
+              <span>{isEn ? 'Loading...' : '正在加载...'}</span>
+            </div>
+          </div>
+        )}
+        {!loading && entries.length === 0 && (
+          <div className="pointer-events-none absolute inset-0 flex flex-col items-center justify-center gap-2 text-slate-500">
+            <FolderOpen className="h-9 w-9 opacity-35" />
+            <span className="text-xs font-medium tracking-wide opacity-70">
+              {isEn ? 'No files' : '无文件'}
+            </span>
+          </div>
+        )}
+        <div className="min-h-0 flex-1 divide-y divide-white/5 overflow-y-auto">
         {entries.map((entry) => {
           const isDir = entry.type === 'directory';
           const isLink = entry.type === 'symlink';
@@ -676,6 +694,7 @@ export function MobileFileManager({
             </div>
           );
         })}
+        </div>
       </div>
 
       {/* Multi-select bottom action bar */}

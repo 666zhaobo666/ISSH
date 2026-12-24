@@ -377,61 +377,91 @@ export function DockerManagerPane({
     return undefined;
   };
 
+  const cacheByTabRef = useRef<Record<string, DockerHostCache>>({});
+  cacheByTabRef.current = cacheByTab;
+
   const refreshHostDocker = useCallback(
     async (
       tab: DockerHostTabRef,
       manual = false,
-      overrideElevation?: DockerElevationAuth
+      overrideElevation?: DockerElevationAuth,
+      statsOnly = false
     ): Promise<DockerEnvStatus | null> => {
       if (!tab.sessionId || tab.status !== 'connected') return null;
       if (!manual && pollingTabsRef.current.has(tab.tabId)) return null;
       pollingTabsRef.current.add(tab.tabId);
       if (manual) setManualRefreshing(true);
       try {
-        const defaultPw = getHostDefaultPassword(tab.host);
-        const effectiveElevation: DockerElevationAuth | undefined =
-          overrideElevation !== undefined
-            ? overrideElevation
-            : (elevationByTabRef.current[tab.tabId] ??
-              (defaultPw ? { kind: 'sudo', password: defaultPw } : undefined));
-        const env = await probeDockerEnv(transport, tab.sessionId, effectiveElevation);
-        if (
-          env.hasPermission &&
-          effectiveElevation &&
-          (env.cmdPrefix.includes('sudo -S') || env.cmdPrefix.includes('_ISSH_RPW='))
-        ) {
-          const prevAuth = elevationByTabRef.current[tab.tabId];
+        const cached = cacheByTabRef.current[tab.tabId];
+        const canFastStats =
+          statsOnly &&
+          !manual &&
+          overrideElevation === undefined &&
+          Boolean(cached?.loaded && cached.env?.installed && cached.env?.running && cached.env?.hasPermission);
+
+        let env: DockerEnvStatus;
+        if (canFastStats && cached?.env) {
+          env = cached.env;
+        } else {
+          const defaultPw = getHostDefaultPassword(tab.host);
+          const effectiveElevation: DockerElevationAuth | undefined =
+            overrideElevation !== undefined
+              ? overrideElevation
+              : (elevationByTabRef.current[tab.tabId] ??
+                (defaultPw ? { kind: 'sudo', password: defaultPw } : undefined));
+          env = await probeDockerEnv(transport, tab.sessionId, effectiveElevation);
           if (
-            !prevAuth ||
-            prevAuth.kind !== effectiveElevation.kind ||
-            prevAuth.password !== effectiveElevation.password
+            env.hasPermission &&
+            effectiveElevation &&
+            (env.cmdPrefix.includes('sudo -S') || env.cmdPrefix.includes('_ISSH_RPW='))
           ) {
-            elevationByTabRef.current[tab.tabId] = effectiveElevation;
-            setElevationByTab((prev) => ({ ...prev, [tab.tabId]: effectiveElevation }));
+            const prevAuth = elevationByTabRef.current[tab.tabId];
+            if (
+              !prevAuth ||
+              prevAuth.kind !== effectiveElevation.kind ||
+              prevAuth.password !== effectiveElevation.password
+            ) {
+              elevationByTabRef.current[tab.tabId] = effectiveElevation;
+              setElevationByTab((prev) => ({ ...prev, [tab.tabId]: effectiveElevation }));
+            }
+          }
+          if (!env.installed || !env.running || !env.hasPermission) {
+            setCacheByTab((prev) => ({
+              ...prev,
+              [tab.tabId]: {
+                ...(prev[tab.tabId] ?? EMPTY_CACHE),
+                env,
+                loaded: true,
+              },
+            }));
+            return env;
           }
         }
-        if (!env.installed || !env.running || !env.hasPermission) {
-          setCacheByTab((prev) => ({
-            ...prev,
-            [tab.tabId]: {
-              ...(prev[tab.tabId] ?? EMPTY_CACHE),
-              env,
-              loaded: true,
-            },
-          }));
-          return env;
-        }
 
-        const [rawContainers, rawProjects, networks] = await Promise.all([
-          listContainers(transport, tab.sessionId, env.cmdPrefix, true),
-          listComposeProjects(transport, tab.sessionId, env.cmdPrefix),
-          listNetworks(transport, tab.sessionId, env.cmdPrefix),
-        ]);
-        const projects =
-          rawProjects.length > 0
-            ? rawProjects
-            : deriveComposeProjectsFromContainers(rawContainers);
-        const images = await listImages(transport, tab.sessionId, env.cmdPrefix, rawContainers);
+        let rawContainers: DockerContainerInfo[];
+        let projects: DockerComposeProject[];
+        let networks: DockerNetworkInfo[];
+        let images: DockerImageInfo[];
+
+        if (canFastStats && cached) {
+          rawContainers = await listContainers(transport, tab.sessionId, env.cmdPrefix, true);
+          projects = cached.projects;
+          networks = cached.networks;
+          images = cached.images;
+        } else {
+          const [cList, rawProjects, nList] = await Promise.all([
+            listContainers(transport, tab.sessionId, env.cmdPrefix, true),
+            listComposeProjects(transport, tab.sessionId, env.cmdPrefix),
+            listNetworks(transport, tab.sessionId, env.cmdPrefix),
+          ]);
+          rawContainers = cList;
+          projects =
+            rawProjects.length > 0
+              ? rawProjects
+              : deriveComposeProjectsFromContainers(rawContainers);
+          networks = nList;
+          images = await listImages(transport, tab.sessionId, env.cmdPrefix, rawContainers);
+        }
 
         const now = Date.now();
         const totalCpu = Math.min(
@@ -557,8 +587,11 @@ export function DockerManagerPane({
       return;
     }
     const intervalMs = active ? 1000 : 5000;
+    let tick = 0;
     const timer = window.setInterval(() => {
-      void refreshHostDocker(currentTab, false);
+      tick += 1;
+      // Fast stats-only tick keeps 1s chart snappy; full metadata refresh every 10 ticks
+      void refreshHostDocker(currentTab, false, undefined, tick % 10 !== 0);
     }, intervalMs);
     return () => window.clearInterval(timer);
   }, [active, currentTab, currentCache.loaded, currentCache.env?.running, isModalEditingOpen, refreshHostDocker]);

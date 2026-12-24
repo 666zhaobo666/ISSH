@@ -112,6 +112,7 @@ export function TerminalPane({
   const containerRef = useRef<HTMLDivElement>(null);
   const touchOverlayRef = useRef<HTMLDivElement>(null);
   const kbWasOpenOnOverlayTouchRef = useRef(false);
+  const lastOverlayTouchStartAtRef = useRef(0);
   const termRef = useRef<Terminal | null>(null);
   const fitRef = useRef<FitAddon | null>(null);
   const sessionIdRef = useRef<string | null>(sessionId);
@@ -546,13 +547,6 @@ export function TerminalPane({
       if (vv && window.innerHeight > 0 && vv.height < window.innerHeight - 100) {
         return true;
       }
-      const activeEl = document.activeElement as HTMLElement | null;
-      if (activeEl && activeEl !== touchOverlayRef.current) {
-        const tag = activeEl.tagName;
-        if (tag === 'TEXTAREA' || tag === 'INPUT' || activeEl.isContentEditable) {
-          if (activeEl.getAttribute('inputmode') !== 'none') return true;
-        }
-      }
       return false;
     };
 
@@ -584,8 +578,22 @@ export function TerminalPane({
         runFitAndResize();
       }
     };
+    const onVisibilityBlurKeyboard = () => {
+      if (document.visibilityState === 'hidden') {
+        const activeEl = document.activeElement as HTMLElement | null;
+        if (
+          activeEl &&
+          (activeEl.tagName === 'TEXTAREA' ||
+            activeEl.tagName === 'INPUT' ||
+            activeEl.isContentEditable)
+        ) {
+          activeEl.blur();
+        }
+      }
+    };
     if (isTouchEnv) {
       document.addEventListener('selectionchange', onSelectionChangeForFit);
+      document.addEventListener('visibilitychange', onVisibilityBlurKeyboard);
     }
 
     const onMouseUp = (e: MouseEvent) => {
@@ -770,6 +778,7 @@ export function TerminalPane({
     const hasNativeSelection = () => (window.getSelection()?.toString() ?? '').length > 0;
 
     const onTouchStart = (e: TouchEvent) => {
+      lastOverlayTouchStartAtRef.current = Date.now();
       // Preserve current soft keyboard state on long-press copy/paste:
       // - Keyboard open -> keep inputmode="text" so Android does NOT dismiss it & drift selection
       // - Keyboard closed -> keep inputmode="none" so Android does NOT pop it open
@@ -1042,6 +1051,7 @@ export function TerminalPane({
       observer.disconnect();
       if (isTouchEnv) {
         document.removeEventListener('selectionchange', onSelectionChangeForFit);
+        document.removeEventListener('visibilitychange', onVisibilityBlurKeyboard);
       }
       writeParsedDisposable.dispose();
       scrollDisposable.dispose();
@@ -1228,10 +1238,11 @@ export function TerminalPane({
             );
           }}
           onClick={() => {
-            // Single tap with no active text selection -> synchronously focus xterm's textarea
-            // inside the user gesture so Android/iOS immediately opens the virtual keyboard.
+            // Only a genuine short tap (< 350ms) with no active selection opens the virtual keyboard;
+            // long-press copy/paste must NEVER summon the keyboard.
+            const elapsed = Date.now() - lastOverlayTouchStartAtRef.current;
             const sel = window.getSelection()?.toString() ?? '';
-            if (!sel) {
+            if (!sel && elapsed < 350) {
               termRef.current?.focus();
             }
           }}

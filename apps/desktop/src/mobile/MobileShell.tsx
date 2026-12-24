@@ -965,7 +965,10 @@ export function MobileShell({
                     void transport.writePty(currentSessionTab.sessionId, seq);
                   }
                 }}
-                onOpenCommands={() => setCommandsOpen(true)}
+                onOpenCommands={() => {
+                  (document.activeElement as HTMLElement | null)?.blur?.();
+                  setCommandsOpen(true);
+                }}
               />
               )}
             </div>
