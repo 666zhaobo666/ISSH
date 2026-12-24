@@ -194,12 +194,27 @@ export function DockerManagerPane({
 
   const { mode: deviceMode, isTouch } = useDeviceLayout();
   const isPhone = deviceMode === 'phone';
-  const swipeStartRef = useRef<{ x: number; y: number; at: number } | null>(null);
-  const subTabContentRef = useRef<HTMLDivElement | null>(null);
+  const [pagerViewportEl, setPagerViewportEl] = useState<HTMLDivElement | null>(null);
+  const pagerTrackRef = useRef<HTMLDivElement | null>(null);
+  const subTabBarRef = useRef<HTMLElement | null>(null);
+  const subTabBtnRefs = useRef<Record<string, HTMLButtonElement | null>>({});
+  const panelRefs = useRef<Record<string, HTMLDivElement | null>>({});
+  const swipeDragRef = useRef<{
+    startX: number;
+    startY: number;
+    startAt: number;
+    lastX: number;
+    lastAt: number;
+    vx: number;
+    width: number;
+    startIdx: number;
+    axis: 'pending' | 'x' | 'y';
+  } | null>(null);
   const [selectedTabId, setSelectedTabId] = useState<string | null>(null);
   const pendingSelectTabIdRef = useRef<string | null>(null);
   const [subTab, setSubTab] = useState<DockerSubTab>('overview');
-  const [subTabSlideDir, setSubTabSlideDir] = useState<'left' | 'right' | null>(null);
+  const subTabRef = useRef<DockerSubTab>('overview');
+  subTabRef.current = subTab;
   const [cacheByTab, setCacheByTab] = useState<Record<string, DockerHostCache>>({});
   const [manualRefreshing, setManualRefreshing] = useState(false);
   const [connectMenuPos, setConnectMenuPos] = useState<{ left: number; top: number } | null>(null);
@@ -518,8 +533,10 @@ export function DockerManagerPane({
     });
   }, [active, currentTab, currentCache.loaded, refreshHostDocker]);
 
-  // Silent background heartbeat every 2s for the active Docker host when Docker view is open
-  // Paused while any detail/editor/command/logs modal is open so editing is never disrupted.
+  // Silent background heartbeat for the current Docker host once loaded:
+  // - 1s interval when Docker view is active
+  // - 5s interval when switched away (Terminal/Files/AI/background) so monitoring never stops
+  // Paused only while any detail/editor/command/logs modal is open so editing is never disrupted.
   const isModalEditingOpen = Boolean(
     detailContainer ||
       composeEditor ||
@@ -530,7 +547,7 @@ export function DockerManagerPane({
   );
   useEffect(() => {
     if (
-      !active ||
+      !currentCache.loaded ||
       !currentTab ||
       currentTab.status !== 'connected' ||
       !currentTab.sessionId ||
@@ -539,12 +556,12 @@ export function DockerManagerPane({
     ) {
       return;
     }
+    const intervalMs = active ? 1000 : 5000;
     const timer = window.setInterval(() => {
-      if (typeof document !== 'undefined' && document.visibilityState === 'hidden') return;
       void refreshHostDocker(currentTab, false);
-    }, 2000);
+    }, intervalMs);
     return () => window.clearInterval(timer);
-  }, [active, currentTab, currentCache.env?.running, isModalEditingOpen, refreshHostDocker]);
+  }, [active, currentTab, currentCache.loaded, currentCache.env?.running, isModalEditingOpen, refreshHostDocker]);
 
   const cmdPrefix = currentCache.env?.cmdPrefix || 'docker';
   const currentElevation = currentTab ? elevationByTab[currentTab.tabId] : undefined;
@@ -1144,72 +1161,218 @@ export function DockerManagerPane({
     { id: 'registry', zh: '镜像仓库', en: 'Registry', icon: Store },
     { id: 'networks', zh: '网络', en: 'Networks', icon: Network },
   ];
+  const subTabIds: DockerSubTab[] = [
+    'overview',
+    'containers',
+    'compose',
+    'images',
+    'registry',
+    'networks',
+  ];
+  const activeSubTabIdx = Math.max(0, subTabIds.indexOf(subTab));
 
-  const handleSubTabTouchStart = (e: React.TouchEvent<HTMLDivElement>) => {
-    if (!isTouch || e.touches.length !== 1) {
-      swipeStartRef.current = null;
-      return;
-    }
-    const touch = e.touches[0];
-    // Preserve OS edge-back gestures on Android/iOS
-    if (touch.clientX < 24 || touch.clientX > window.innerWidth - 24) {
-      swipeStartRef.current = null;
-      return;
-    }
-    // Don't hijack gestures starting inside form inputs or horizontally scrollable containers
-    let el = e.target as HTMLElement | null;
-    while (el && el !== e.currentTarget) {
-      const tag = el.tagName;
-      if (tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT') {
-        swipeStartRef.current = null;
+  const prefersReducedMotion =
+    typeof window !== 'undefined' &&
+    window.matchMedia?.('(prefers-reduced-motion: reduce)').matches;
+  const PAGER_EASE = 'cubic-bezier(0.22, 1, 0.36, 1)';
+
+  const snapTrackToIndex = useCallback(
+    (idx: number, durationMs = 280) => {
+      const track = pagerTrackRef.current;
+      if (!track) return;
+      const ms = prefersReducedMotion ? 0 : durationMs;
+      track.style.transition = ms > 0 ? `transform ${ms}ms ${PAGER_EASE}` : 'none';
+      track.style.transform = `translate3d(${-idx * 100}%, 0, 0)`;
+    },
+    [prefersReducedMotion]
+  );
+
+  const switchSubTab = useCallback(
+    (nextTab: DockerSubTab) => {
+      if (nextTab === subTabRef.current) {
+        panelRefs.current[nextTab]?.scrollTo({ top: 0, behavior: 'smooth' });
         return;
       }
-      if (el.scrollWidth > el.clientWidth + 4) {
-        const ox = window.getComputedStyle(el).overflowX;
-        if (ox === 'auto' || ox === 'scroll') {
-          swipeStartRef.current = null;
+      const nextIdx = subTabIds.indexOf(nextTab);
+      if (nextIdx !== -1) {
+        snapTrackToIndex(nextIdx, 280);
+      }
+      setSubTab(nextTab);
+    },
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+    [snapTrackToIndex]
+  );
+
+  // Keep the active sub-tab pill visible inside the horizontally scrollable mobile tab bar
+  useEffect(() => {
+    const bar = subTabBarRef.current;
+    const btn = subTabBtnRefs.current[subTab];
+    if (!bar || !btn) return;
+    if (bar.scrollWidth <= bar.clientWidth + 1) return;
+
+    const pad = 16;
+    const barLeft = bar.scrollLeft;
+    const barRight = barLeft + bar.clientWidth;
+    const btnLeft = btn.offsetLeft;
+    const btnRight = btnLeft + btn.offsetWidth;
+    const behavior: ScrollBehavior = prefersReducedMotion ? 'auto' : 'smooth';
+
+    if (btnRight + pad > barRight) {
+      bar.scrollTo({ left: btnRight + pad - bar.clientWidth, behavior });
+    } else if (btnLeft - pad < barLeft) {
+      bar.scrollTo({ left: Math.max(0, btnLeft - pad), behavior });
+    }
+  }, [subTab, prefersReducedMotion]);
+
+  useEffect(() => {
+    const viewport = pagerViewportEl;
+    if (!viewport || !isTouch) return;
+
+    const shouldIgnoreTarget = (target: EventTarget | null) => {
+      let el = target as HTMLElement | null;
+      while (el && el !== viewport) {
+        const tag = el.tagName;
+        if (tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT') {
+          return true;
+        }
+        if (el.scrollWidth > el.clientWidth + 4) {
+          const ox = window.getComputedStyle(el).overflowX;
+          if (ox === 'auto' || ox === 'scroll') {
+            return true;
+          }
+        }
+        el = el.parentElement;
+      }
+      return false;
+    };
+
+    const onTouchStart = (e: TouchEvent) => {
+      if (e.touches.length !== 1) {
+        swipeDragRef.current = null;
+        return;
+      }
+      const touch = e.touches[0];
+      // Preserve OS edge-back gestures on Android/iOS
+      if (touch.clientX < 24 || touch.clientX > window.innerWidth - 24) {
+        swipeDragRef.current = null;
+        return;
+      }
+      if (shouldIgnoreTarget(e.target)) {
+        swipeDragRef.current = null;
+        return;
+      }
+      const width = viewport.clientWidth || window.innerWidth || 1;
+      const startIdx = Math.max(0, subTabIds.indexOf(subTabRef.current));
+      const now = performance.now();
+      swipeDragRef.current = {
+        startX: touch.clientX,
+        startY: touch.clientY,
+        startAt: now,
+        lastX: touch.clientX,
+        lastAt: now,
+        vx: 0,
+        width,
+        startIdx,
+        axis: 'pending',
+      };
+    };
+
+    const onTouchMove = (e: TouchEvent) => {
+      const drag = swipeDragRef.current;
+      if (!drag || e.touches.length !== 1) return;
+      const touch = e.touches[0];
+      const dx = touch.clientX - drag.startX;
+      const dy = touch.clientY - drag.startY;
+
+      if (drag.axis === 'pending') {
+        if (Math.abs(dx) < 6 && Math.abs(dy) < 6) return;
+        if (Math.abs(dx) > Math.abs(dy) * 1.15) {
+          drag.axis = 'x';
+        } else {
+          drag.axis = 'y';
           return;
         }
       }
-      el = el.parentElement;
-    }
-    swipeStartRef.current = { x: touch.clientX, y: touch.clientY, at: Date.now() };
-  };
 
-  const switchSubTab = (nextTab: DockerSubTab) => {
-    if (nextTab === subTab) return;
-    const currentIdx = navItems.findIndex((item) => item.id === subTab);
-    const nextIdx = navItems.findIndex((item) => item.id === nextTab);
-    if (currentIdx !== -1 && nextIdx !== -1) {
-      setSubTabSlideDir(nextIdx > currentIdx ? 'right' : 'left');
-    } else {
-      setSubTabSlideDir(null);
-    }
-    setSubTab(nextTab);
-    subTabContentRef.current?.scrollTo({ top: 0 });
-  };
+      if (drag.axis !== 'x') return;
 
-  const handleSubTabTouchEnd = (e: React.TouchEvent<HTMLDivElement>) => {
-    const start = swipeStartRef.current;
-    swipeStartRef.current = null;
-    if (!start || !isTouch || e.changedTouches.length !== 1) return;
-    const touch = e.changedTouches[0];
-    const dx = touch.clientX - start.x;
-    const dy = touch.clientY - start.y;
-    const dt = Date.now() - start.at;
-    if (dt > 600 || Math.abs(dx) < 56 || Math.abs(dx) < Math.abs(dy) * 1.5) return;
+      // Prevent vertical scroll drift while actively dragging horizontally
+      if (e.cancelable) {
+        e.preventDefault();
+      }
 
-    const currentIdx = navItems.findIndex((item) => item.id === subTab);
-    if (currentIdx === -1) return;
-    const nextIdx = dx < 0 ? currentIdx + 1 : currentIdx - 1;
-    if (nextIdx >= 0 && nextIdx < navItems.length) {
-      switchSubTab(navItems[nextIdx].id);
-    }
-  };
+      const now = performance.now();
+      const dt = Math.max(1, now - drag.lastAt);
+      const instantVx = (touch.clientX - drag.lastX) / dt;
+      // Exponential smoothing for stable flick velocity
+      drag.vx = drag.vx * 0.65 + instantVx * 0.35;
+      drag.lastX = touch.clientX;
+      drag.lastAt = now;
 
-  const handleSubTabTouchCancel = () => {
-    swipeStartRef.current = null;
-  };
+      const atLeftEdge = drag.startIdx === 0 && dx > 0;
+      const atRightEdge = drag.startIdx === subTabIds.length - 1 && dx < 0;
+      const effectiveDx = atLeftEdge || atRightEdge ? dx * 0.28 : dx;
+
+      const track = pagerTrackRef.current;
+      if (track) {
+        track.style.transition = 'none';
+        track.style.transform = `translate3d(calc(${-drag.startIdx * 100}% + ${effectiveDx}px), 0, 0)`;
+      }
+    };
+
+    const finishDrag = (cancelled: boolean, endX?: number) => {
+      const drag = swipeDragRef.current;
+      swipeDragRef.current = null;
+      if (!drag || drag.axis !== 'x') return;
+
+      let targetIdx = drag.startIdx;
+      let durationMs = 260;
+
+      if (!cancelled) {
+        const finalX = endX ?? drag.lastX;
+        const dx = finalX - drag.startX;
+        const distanceThreshold = Math.min(drag.width * 0.22, 110);
+        const fastFlick = Math.abs(drag.vx) > 0.35 && Math.abs(dx) > 22;
+
+        if (dx < -distanceThreshold || (fastFlick && drag.vx < 0)) {
+          targetIdx = Math.min(subTabIds.length - 1, drag.startIdx + 1);
+        } else if (dx > distanceThreshold || (fastFlick && drag.vx > 0)) {
+          targetIdx = Math.max(0, drag.startIdx - 1);
+        }
+
+        if (fastFlick && targetIdx !== drag.startIdx) {
+          durationMs = 200;
+        }
+      }
+
+      snapTrackToIndex(targetIdx, durationMs);
+      const nextTab = subTabIds[targetIdx];
+      if (nextTab && nextTab !== subTabRef.current) {
+        setSubTab(nextTab);
+      }
+    };
+
+    const onTouchEnd = (e: TouchEvent) => {
+      const touch = e.changedTouches[0];
+      finishDrag(false, touch?.clientX);
+    };
+    const onTouchCancel = () => {
+      finishDrag(true);
+    };
+
+    viewport.addEventListener('touchstart', onTouchStart, { passive: true });
+    viewport.addEventListener('touchmove', onTouchMove, { passive: false });
+    viewport.addEventListener('touchend', onTouchEnd, { passive: true });
+    viewport.addEventListener('touchcancel', onTouchCancel, { passive: true });
+
+    return () => {
+      viewport.removeEventListener('touchstart', onTouchStart);
+      viewport.removeEventListener('touchmove', onTouchMove);
+      viewport.removeEventListener('touchend', onTouchEnd);
+      viewport.removeEventListener('touchcancel', onTouchCancel);
+    };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [pagerViewportEl, isTouch, snapTrackToIndex]);
 
   const isContainerErrorExit = (c: DockerContainerInfo) =>
     c.state === 'dead' ||
@@ -1535,14 +1698,20 @@ export function DockerManagerPane({
         )
       ) : (
         <div className="flex min-h-0 flex-1 flex-col overflow-hidden md:flex-row">
-          {/* Left Secondary Sidebar (wrapped pills on phone so no tab is clipped, left sidebar on tablet/PC) */}
-          <aside className="flex shrink-0 flex-wrap gap-1.5 border-b border-white/10 bg-[#0c111b] px-3 py-2 md:w-44 md:flex-col md:flex-nowrap md:gap-1 md:border-b-0 md:border-r md:p-2">
+          {/* Left Secondary Sidebar (single scrollable row on phone, left sidebar on tablet/PC) */}
+          <aside
+            ref={subTabBarRef}
+            className="relative flex shrink-0 flex-nowrap gap-1.5 overflow-x-auto border-b border-white/10 bg-[#0c111b] px-3 py-2 [scrollbar-width:none] [&::-webkit-scrollbar]:hidden md:w-44 md:flex-col md:gap-1 md:overflow-x-visible md:border-b-0 md:border-r md:p-2"
+          >
             {navItems.map((item) => {
               const Icon = item.icon;
               const active = subTab === item.id;
               return (
                 <button
                   key={item.id}
+                  ref={(el) => {
+                    subTabBtnRefs.current[item.id] = el;
+                  }}
                   type="button"
                   onClick={() => switchSubTab(item.id)}
                   className={`jelly-press flex shrink-0 items-center gap-1.5 whitespace-nowrap rounded-xl px-2.5 py-1.5 text-xs font-medium transition md:gap-2.5 md:px-3 md:py-2 ${
@@ -1558,26 +1727,26 @@ export function DockerManagerPane({
             })}
           </aside>
 
-          {/* Right Sub-Tab Content */}
+          {/* Right Sub-Tab Content (1:1 finger-following horizontal pager) */}
           <div
-            ref={subTabContentRef}
-            onTouchStart={handleSubTabTouchStart}
-            onTouchEnd={handleSubTabTouchEnd}
-            onTouchCancel={handleSubTabTouchCancel}
-            className="min-h-0 flex-1 overflow-y-auto overflow-x-hidden p-3 pb-6 sm:p-4"
+            ref={setPagerViewportEl}
+            className="min-h-0 flex-1 overflow-hidden touch-pan-y"
           >
             <div
-              key={subTab}
-              className={
-                subTabSlideDir === 'right'
-                  ? 'docker-tab-slide-right'
-                  : subTabSlideDir === 'left'
-                    ? 'docker-tab-slide-left'
-                    : ''
-              }
+              ref={pagerTrackRef}
+              className="flex h-full w-full will-change-transform"
+              style={{
+                transform: `translate3d(${-activeSubTabIdx * 100}%, 0, 0)`,
+                transition: prefersReducedMotion ? 'none' : `transform 280ms ${PAGER_EASE}`,
+              }}
             >
             {/* 1. OVERVIEW */}
-            {subTab === 'overview' && (
+            <div
+              ref={(el) => {
+                panelRefs.current.overview = el;
+              }}
+              className="h-full w-full shrink-0 overflow-y-auto overflow-x-hidden p-3 pb-6 sm:p-4"
+            >
               <div className="space-y-4">
                 <div className="grid grid-cols-1 gap-4 lg:grid-cols-2">
                   {/* Health Summary Card */}
@@ -1768,10 +1937,15 @@ export function DockerManagerPane({
                   />
                 </div>
               </div>
-            )}
+            </div>
 
             {/* 2. CONTAINERS */}
-            {subTab === 'containers' && (
+            <div
+              ref={(el) => {
+                panelRefs.current.containers = el;
+              }}
+              className="h-full w-full shrink-0 overflow-y-auto overflow-x-hidden p-3 pb-6 sm:p-4"
+            >
               <div className="space-y-3">
                 <div className="flex flex-wrap items-center justify-between gap-2">
                   <h2 className="text-sm font-semibold text-white">
@@ -2122,10 +2296,15 @@ export function DockerManagerPane({
                   })()}
                 </div>
               </div>
-            )}
+            </div>
 
             {/* 3. COMPOSE */}
-            {subTab === 'compose' && (
+            <div
+              ref={(el) => {
+                panelRefs.current.compose = el;
+              }}
+              className="h-full w-full shrink-0 overflow-y-auto overflow-x-hidden p-3 pb-6 sm:p-4"
+            >
               <div className="space-y-3">
                 <div className="flex flex-wrap items-center justify-between gap-2">
                   <h2 className="text-sm font-semibold text-white">
@@ -2351,10 +2530,15 @@ export function DockerManagerPane({
                   })()}
                 </div>
               </div>
-            )}
+            </div>
 
             {/* 4. LOCAL IMAGES */}
-            {subTab === 'images' && (
+            <div
+              ref={(el) => {
+                panelRefs.current.images = el;
+              }}
+              className="h-full w-full shrink-0 overflow-y-auto overflow-x-hidden p-3 pb-6 sm:p-4"
+            >
               <div className="space-y-3">
                 <div className="flex flex-wrap items-center justify-between gap-2">
                   <h2 className="text-sm font-semibold text-white">
@@ -2621,10 +2805,15 @@ export function DockerManagerPane({
                   })()}
                 </div>
               </div>
-            )}
+            </div>
 
             {/* 5. REGISTRY + MULTI-LINE COMMAND PARSE & INSTALL + MIRROR/PROXY SETTINGS */}
-            {subTab === 'registry' && (
+            <div
+              ref={(el) => {
+                panelRefs.current.registry = el;
+              }}
+              className="h-full w-full shrink-0 overflow-y-auto overflow-x-hidden p-3 pb-6 sm:p-4"
+            >
               <div className="space-y-4">
                 <div className="flex flex-wrap items-center justify-between gap-2">
                   <h2 className="text-sm font-semibold text-white">
@@ -2979,10 +3168,15 @@ export function DockerManagerPane({
                   );
                 })()}
               </div>
-            )}
+            </div>
 
             {/* 6. NETWORKS */}
-            {subTab === 'networks' && (
+            <div
+              ref={(el) => {
+                panelRefs.current.networks = el;
+              }}
+              className="h-full w-full shrink-0 overflow-y-auto overflow-x-hidden p-3 pb-6 sm:p-4"
+            >
               <div className="space-y-3">
                 <div className="flex items-center justify-between">
                   <h2 className="text-sm font-semibold text-white">
@@ -3110,7 +3304,7 @@ export function DockerManagerPane({
                   })}
                 </div>
               </div>
-            )}
+            </div>
             </div>
           </div>
         </div>

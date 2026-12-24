@@ -111,6 +111,7 @@ export function TerminalPane({
   const paneRef = useRef<HTMLDivElement>(null);
   const containerRef = useRef<HTMLDivElement>(null);
   const touchOverlayRef = useRef<HTMLDivElement>(null);
+  const kbWasOpenOnOverlayTouchRef = useRef(false);
   const termRef = useRef<Terminal | null>(null);
   const fitRef = useRef<FitAddon | null>(null);
   const sessionIdRef = useRef<string | null>(sessionId);
@@ -358,107 +359,148 @@ export function TerminalPane({
     }
 
     let syncRafId: number | null = null;
+    let syncDebounceTimer: number | null = null;
     let lastOverlaySig = '';
+    let lastGeomSig = '';
+    let lastFontSig = '';
+    let lastLetterSpacing = '0px';
+    let lastMeasuredGridSig = '';
     let isTouching = false;
     let inertiaRafId: number | null = null;
     let dragRafId: number | null = null;
     const measureCanvas = document.createElement('canvas');
     const measureCtx = measureCanvas.getContext('2d');
 
-    const syncTouchOverlay = () => {
-      if (!isTouchEnv) return;
-      // Pause overlay DOM updates during active touch drags / inertia scrolling:
-      // 1) Prevents forced reflow jank during 120/144fps scrolling
-      // 2) Guarantees touchstart target nodes are never disturbed mid-gesture
-      if (isTouching || inertiaRafId !== null) return;
-      if (syncRafId !== null) return;
-      syncRafId = window.requestAnimationFrame(() => {
-        syncRafId = null;
-        if (isTouching || inertiaRafId !== null) return;
-        const overlay = touchOverlayRef.current;
-        const pane = paneRef.current;
-        if (!overlay || !pane) return;
-        // Never overwrite DOM while user has an active native selection / dragging handles
-        if ((window.getSelection()?.toString() ?? '').length > 0) return;
+    const flushTouchOverlay = (forceMeasure = false) => {
+      syncRafId = null;
+      if (!isTouchEnv || isTouching || inertiaRafId !== null) return;
+      const overlay = touchOverlayRef.current;
+      const pane = paneRef.current;
+      if (!overlay || !pane) return;
+      // Never overwrite DOM while user has an active native selection / dragging handles
+      if ((window.getSelection()?.toString() ?? '').length > 0) return;
 
-        // Measure xterm's exact rendered grid geometry (works for both WebGL canvas & DOM renderer)
+      const fontSizePx = term.options.fontSize ?? DEFAULT_TERM_FONT_SIZE;
+      const fontFamily =
+        term.options.fontFamily ||
+        '"JetBrainsMono Nerd Font", "Cascadia Code", Consolas, monospace';
+      const gridSig = `${fontFamily}|${fontSizePx}|${term.cols}|${term.rows}`;
+
+      let rowH = Math.round(fontSizePx * 1.35);
+      // Only measure DOM bounding rects & canvas font metrics when layout/font/size actually changed
+      if (forceMeasure || gridSig !== lastMeasuredGridSig) {
+        lastMeasuredGridSig = gridSig;
         const screenEl = container.querySelector<HTMLElement>('.xterm-screen');
         const rowsEl = container.querySelector<HTMLElement>('.xterm-rows');
         const gridEl = screenEl && screenEl.getBoundingClientRect().width > 0 ? screenEl : rowsEl;
         const gridRect = gridEl?.getBoundingClientRect();
         const paneRect = pane.getBoundingClientRect();
-        const fontSizePx = term.options.fontSize ?? DEFAULT_TERM_FONT_SIZE;
-        const fontFamily =
-          term.options.fontFamily ||
-          '"JetBrainsMono Nerd Font", "Cascadia Code", Consolas, monospace';
-        const rowH =
+        rowH =
           gridRect && gridRect.height > 0 && term.rows > 0
             ? gridRect.height / term.rows
             : Math.round(fontSizePx * 1.35);
 
         if (gridRect && gridRect.width > 0 && paneRect.width > 0) {
-          overlay.style.left = `${gridRect.left - paneRect.left}px`;
-          overlay.style.top = `${gridRect.top - paneRect.top}px`;
-          overlay.style.width = `${gridRect.width}px`;
-          overlay.style.height = `${gridRect.height}px`;
-          overlay.style.fontFamily = fontFamily;
-          overlay.style.fontSize = `${fontSizePx}px`;
-          overlay.style.fontWeight = '400';
-          overlay.style.lineHeight = `${rowH}px`;
+          const left = gridRect.left - paneRect.left;
+          const top = gridRect.top - paneRect.top;
+          const geomSig = `${left}|${top}|${gridRect.width}|${gridRect.height}|${rowH}|${fontSizePx}|${fontFamily}`;
+          if (geomSig !== lastGeomSig) {
+            lastGeomSig = geomSig;
+            overlay.style.left = `${left}px`;
+            overlay.style.top = `${top}px`;
+            overlay.style.width = `${gridRect.width}px`;
+            overlay.style.height = `${gridRect.height}px`;
+            overlay.style.fontFamily = fontFamily;
+            overlay.style.fontSize = `${fontSizePx}px`;
+            overlay.style.fontWeight = '400';
+            overlay.style.lineHeight = `${rowH}px`;
+          }
 
-          // Compensate any sub-pixel difference between xterm cell width and browser monospace advance
-          if (measureCtx && term.cols > 0) {
+          const fontSig = `${fontFamily}|${fontSizePx}|${gridRect.width}|${term.cols}`;
+          if (measureCtx && term.cols > 0 && fontSig !== lastFontSig) {
+            lastFontSig = fontSig;
             measureCtx.font = `400 ${fontSizePx}px ${fontFamily}`;
             const measuredCellW = measureCtx.measureText('M'.repeat(40)).width / 40;
             const xtermCellW = gridRect.width / term.cols;
             const diff = xtermCellW - measuredCellW;
-            overlay.style.letterSpacing =
+            lastLetterSpacing =
               Math.abs(diff) > 0.02 && Math.abs(diff) < 8 ? `${diff.toFixed(3)}px` : '0px';
+            overlay.style.letterSpacing = lastLetterSpacing;
           }
         }
+      } else {
+        const cachedH = parseFloat(overlay.style.lineHeight);
+        if (Number.isFinite(cachedH) && cachedH > 0) {
+          rowH = cachedH;
+        }
+      }
 
-        const buf = term.buffer.active;
-        const startY = buf.viewportY;
-        const lines: string[] = [];
-        for (let i = 0; i < term.rows; i++) {
-          const line = buf.getLine(startY + i);
-          lines.push(line ? line.translateToString(true) : '');
-        }
-        const sig = `${rowH}|${lines.join('\n')}`;
-        if (sig !== lastOverlaySig) {
-          lastOverlaySig = sig;
-          // Reuse existing row <div> nodes in-place instead of replaceChildren() so
-          // touchstart target nodes are NEVER detached from the DOM!
-          const existingCount = overlay.children.length;
-          for (let i = 0; i < lines.length; i++) {
-            let div = overlay.children[i] as HTMLDivElement | undefined;
-            if (!div) {
-              div = document.createElement('div');
-              div.style.whiteSpace = 'pre';
-              div.style.margin = '0';
-              div.style.padding = '0';
-              overlay.appendChild(div);
-            }
-            const hStr = `${rowH}px`;
-            if (div.style.height !== hStr) {
-              div.style.height = hStr;
-              div.style.lineHeight = hStr;
-            }
-            const nextText = lines[i] || '\n';
-            if (div.textContent !== nextText) {
-              div.textContent = nextText;
-            }
+      const buf = term.buffer.active;
+      const startY = buf.viewportY;
+      const lines: string[] = [];
+      for (let i = 0; i < term.rows; i++) {
+        const line = buf.getLine(startY + i);
+        lines.push(line ? line.translateToString(true) : '');
+      }
+      const sig = `${rowH}|${lines.join('\n')}`;
+      if (sig !== lastOverlaySig) {
+        lastOverlaySig = sig;
+        // Reuse existing row <div> nodes in-place instead of replaceChildren() so
+        // touchstart target nodes are NEVER detached from the DOM!
+        const existingCount = overlay.children.length;
+        const hStr = `${rowH}px`;
+        for (let i = 0; i < lines.length; i++) {
+          let div = overlay.children[i] as HTMLDivElement | undefined;
+          if (!div) {
+            div = document.createElement('div');
+            div.style.whiteSpace = 'pre';
+            div.style.margin = '0';
+            div.style.padding = '0';
+            overlay.appendChild(div);
           }
-          for (let i = existingCount - 1; i >= lines.length; i--) {
-            overlay.children[i]?.remove();
+          if (div.style.height !== hStr) {
+            div.style.height = hStr;
+            div.style.lineHeight = hStr;
+          }
+          const nextText = lines[i] || '\n';
+          if (div.textContent !== nextText) {
+            div.textContent = nextText;
           }
         }
-      });
+        for (let i = existingCount - 1; i >= lines.length; i--) {
+          overlay.children[i]?.remove();
+        }
+      }
     };
 
-    const writeParsedDisposable = term.onWriteParsed(syncTouchOverlay);
-    const scrollDisposable = term.onScroll(syncTouchOverlay);
-    const resizeDisposable = term.onResize(syncTouchOverlay);
+    const syncTouchOverlay = (forceMeasure = false) => {
+      if (!isTouchEnv || isTouching || inertiaRafId !== null) return;
+      if (forceMeasure) {
+        if (syncDebounceTimer !== null) {
+          window.clearTimeout(syncDebounceTimer);
+          syncDebounceTimer = null;
+        }
+        if (syncRafId === null) {
+          syncRafId = window.requestAnimationFrame(() => flushTouchOverlay(true));
+        }
+        return;
+      }
+      // Debounce text-only updates during typing/streaming so the invisible selection overlay
+      // never causes frame drops on every single echoed character.
+      if (syncDebounceTimer !== null) {
+        window.clearTimeout(syncDebounceTimer);
+      }
+      syncDebounceTimer = window.setTimeout(() => {
+        syncDebounceTimer = null;
+        if (syncRafId === null) {
+          syncRafId = window.requestAnimationFrame(() => flushTouchOverlay(false));
+        }
+      }, 120);
+    };
+
+    const writeParsedDisposable = term.onWriteParsed(() => syncTouchOverlay(false));
+    const scrollDisposable = term.onScroll(() => syncTouchOverlay(false));
+    const resizeDisposable = term.onResize(() => syncTouchOverlay(true));
 
     fitAddon.fit();
     onReady?.({ cols: term.cols, rows: term.rows });
@@ -498,15 +540,53 @@ export function TerminalPane({
       }
     });
 
-    const observer = new ResizeObserver(() => {
+    let pendingFitAfterSelection = false;
+    const isSoftKeyboardOpen = () => {
+      const vv = window.visualViewport;
+      if (vv && window.innerHeight > 0 && vv.height < window.innerHeight - 100) {
+        return true;
+      }
+      const activeEl = document.activeElement as HTMLElement | null;
+      if (activeEl && activeEl !== touchOverlayRef.current) {
+        const tag = activeEl.tagName;
+        if (tag === 'TEXTAREA' || tag === 'INPUT' || activeEl.isContentEditable) {
+          if (activeEl.getAttribute('inputmode') !== 'none') return true;
+        }
+      }
+      return false;
+    };
+
+    const runFitAndResize = () => {
       if (!container.offsetParent) return;
       fitAddon.fit();
       const sid = sessionIdRef.current;
       if (sid) {
         void transport.resizePty(sid, { cols: term.cols, rows: term.rows });
       }
+    };
+
+    const observer = new ResizeObserver(() => {
+      if (!container.offsetParent) return;
+      // Do not reflow terminal rows/cols while the user is actively selecting text on touch
+      if (isTouchEnv && (window.getSelection()?.toString() ?? '').length > 0) {
+        pendingFitAfterSelection = true;
+        return;
+      }
+      pendingFitAfterSelection = false;
+      runFitAndResize();
     });
     observer.observe(container);
+
+    const onSelectionChangeForFit = () => {
+      if (!pendingFitAfterSelection) return;
+      if ((window.getSelection()?.toString() ?? '').length === 0) {
+        pendingFitAfterSelection = false;
+        runFitAndResize();
+      }
+    };
+    if (isTouchEnv) {
+      document.addEventListener('selectionchange', onSelectionChangeForFit);
+    }
 
     const onMouseUp = (e: MouseEvent) => {
       if (e.button !== 0 || lastPointerTypeRef.current === 'touch') return;
@@ -690,6 +770,15 @@ export function TerminalPane({
     const hasNativeSelection = () => (window.getSelection()?.toString() ?? '').length > 0;
 
     const onTouchStart = (e: TouchEvent) => {
+      // Preserve current soft keyboard state on long-press copy/paste:
+      // - Keyboard open -> keep inputmode="text" so Android does NOT dismiss it & drift selection
+      // - Keyboard closed -> keep inputmode="none" so Android does NOT pop it open
+      const kbOpen = isSoftKeyboardOpen();
+      kbWasOpenOnOverlayTouchRef.current = kbOpen;
+      const overlayEl = touchOverlayRef.current;
+      if (overlayEl) {
+        overlayEl.setAttribute('inputmode', kbOpen ? 'text' : 'none');
+      }
       wasInertialOnStart = inertiaRafId !== null;
       stopInertia();
       if (hasNativeSelection()) {
@@ -811,7 +900,10 @@ export function TerminalPane({
             } else {
               singleAxis = 'v';
               accumX = 0;
-              if (document.activeElement === touchOverlayRef.current) {
+              if (
+                document.activeElement === touchOverlayRef.current &&
+                !kbWasOpenOnOverlayTouchRef.current
+              ) {
                 touchOverlayRef.current?.blur();
               }
               if (cachedScreenEl) {
@@ -939,6 +1031,7 @@ export function TerminalPane({
       stopInertia();
       resetSubpixelTransform();
       if (syncRafId !== null) window.cancelAnimationFrame(syncRafId);
+      if (syncDebounceTimer !== null) window.clearTimeout(syncDebounceTimer);
       window.removeEventListener(APP_PREFS_CHANGED_EVENT, onPrefsChanged);
       selectionDisposable.dispose();
       container.removeEventListener('mouseup', onMouseUp);
@@ -947,6 +1040,9 @@ export function TerminalPane({
       gestureTarget.removeEventListener('touchend', onTouchEnd, true);
       gestureTarget.removeEventListener('touchcancel', onTouchCancel, true);
       observer.disconnect();
+      if (isTouchEnv) {
+        document.removeEventListener('selectionchange', onSelectionChangeForFit);
+      }
       writeParsedDisposable.dispose();
       scrollDisposable.dispose();
       resizeDisposable.dispose();
@@ -1125,6 +1221,12 @@ export function TerminalPane({
           spellCheck={false}
           autoCorrect="off"
           autoCapitalize="off"
+          onFocus={(e) => {
+            e.currentTarget.setAttribute(
+              'inputmode',
+              kbWasOpenOnOverlayTouchRef.current ? 'text' : 'none'
+            );
+          }}
           onClick={() => {
             // Single tap with no active text selection -> synchronously focus xterm's textarea
             // inside the user gesture so Android/iOS immediately opens the virtual keyboard.

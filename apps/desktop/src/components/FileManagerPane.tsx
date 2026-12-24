@@ -1224,61 +1224,70 @@ export function FileManagerPane({
         </div>
 
         {/* File List (supports click/Ctrl/Shift multi-select, marquee drag-select, and drag-to-folder move) */}
-        <div
-          ref={listContainerRef}
-          onMouseDown={(e) => {
-            if (e.button !== 0) return;
-            const target = e.target as HTMLElement;
-            // Don't start marquee on header, buttons, scrollbar, or when dragging an already-selected row
-            if (target.closest('thead') || target.closest('button')) return;
-            const row = target.closest<HTMLTableRowElement>('tr[data-entry-path]');
-            if (row && row.dataset.entryPath && selectedPaths.has(row.dataset.entryPath)) {
-              return;
-            }
-            const container = listContainerRef.current;
-            if (!container) return;
-            const rect = container.getBoundingClientRect();
-            const startX = e.clientX - rect.left + container.scrollLeft;
-            const startY = e.clientY - rect.top + container.scrollTop;
-            marqueeActiveRef.current = false;
-            marqueeBaseSelectionRef.current =
-              e.ctrlKey || e.metaKey ? new Set(selectedPaths) : new Set();
-            setMarquee({ startX, startY, curX: startX, curY: startY });
-          }}
-          onClick={(e) => {
-            if (marqueeActiveRef.current) return;
-            if (!(e.target as HTMLElement).closest('tr[data-entry-path]')) {
-              setSelectedPaths(new Set());
-            }
-          }}
-          onContextMenu={(e) => {
-            if (!(e.target as HTMLElement).closest('tr[data-entry-path]')) {
-              openContextMenu(e, null);
-            }
-          }}
-          className="relative min-w-0 flex-1 select-none overflow-auto"
-        >
-          {marquee &&
-            (Math.abs(marquee.curX - marquee.startX) > 4 ||
-              Math.abs(marquee.curY - marquee.startY) > 4) && (
-              <div
-                style={{
-                  left: Math.min(marquee.startX, marquee.curX),
-                  top: Math.min(marquee.startY, marquee.curY),
-                  width: Math.abs(marquee.curX - marquee.startX),
-                  height: Math.abs(marquee.curY - marquee.startY),
-                }}
-                className="pointer-events-none absolute z-30 rounded-[2px] border border-sky-400 bg-sky-500/20"
-              />
-            )}
+        <div className="relative flex min-h-0 min-w-0 flex-1 flex-col overflow-hidden">
           {loading && (
-            <div className="absolute inset-0 z-10 flex items-center justify-center bg-[#0d121c]/70 backdrop-blur-[1px]">
-              <div className="flex items-center gap-2 rounded-lg border border-white/15 bg-[#101622] px-4 py-2 text-xs text-slate-200 shadow-xl">
-                <RefreshCw className="h-3.5 w-3.5 animate-spin text-sky-400" />
-                <span>{isEn ? 'Loading...' : '加载中...'}</span>
+            <div className="absolute inset-x-0 bottom-0 top-7 z-20 flex items-center justify-center bg-[#0d121c]/65 backdrop-blur-[1.5px]">
+              <div className="flex items-center gap-2.5 rounded-xl border border-white/15 bg-[#101622]/95 px-5 py-2.5 text-xs font-medium text-slate-100 shadow-2xl">
+                <RefreshCw className="h-4 w-4 animate-spin text-sky-400" />
+                <span>{isEn ? 'Loading...' : '正在加载...'}</span>
               </div>
             </div>
           )}
+          {!loading && entries.length === 0 && (
+            <div className="pointer-events-none absolute inset-0 top-8 flex flex-col items-center justify-center gap-2 text-slate-500">
+              <FolderOpen className="h-9 w-9 opacity-35" />
+              <span className="text-xs font-medium tracking-wide opacity-70">
+                {isEn ? 'No files' : '无文件'}
+              </span>
+            </div>
+          )}
+          <div
+            ref={listContainerRef}
+            onMouseDown={(e) => {
+              if (e.button !== 0) return;
+              const target = e.target as HTMLElement;
+              // Don't start marquee on header, buttons, scrollbar, or when dragging an already-selected row
+              if (target.closest('thead') || target.closest('button')) return;
+              const row = target.closest<HTMLTableRowElement>('tr[data-entry-path]');
+              if (row && row.dataset.entryPath && selectedPaths.has(row.dataset.entryPath)) {
+                return;
+              }
+              const container = listContainerRef.current;
+              if (!container) return;
+              const rect = container.getBoundingClientRect();
+              const startX = e.clientX - rect.left + container.scrollLeft;
+              const startY = e.clientY - rect.top + container.scrollTop;
+              marqueeActiveRef.current = false;
+              marqueeBaseSelectionRef.current =
+                e.ctrlKey || e.metaKey ? new Set(selectedPaths) : new Set();
+              setMarquee({ startX, startY, curX: startX, curY: startY });
+            }}
+            onClick={(e) => {
+              if (marqueeActiveRef.current) return;
+              if (!(e.target as HTMLElement).closest('tr[data-entry-path]')) {
+                setSelectedPaths(new Set());
+              }
+            }}
+            onContextMenu={(e) => {
+              if (!(e.target as HTMLElement).closest('tr[data-entry-path]')) {
+                openContextMenu(e, null);
+              }
+            }}
+            className="relative min-w-0 flex-1 select-none overflow-auto"
+          >
+            {marquee &&
+              (Math.abs(marquee.curX - marquee.startX) > 4 ||
+                Math.abs(marquee.curY - marquee.startY) > 4) && (
+                <div
+                  style={{
+                    left: Math.min(marquee.startX, marquee.curX),
+                    top: Math.min(marquee.startY, marquee.curY),
+                    width: Math.abs(marquee.curX - marquee.startX),
+                    height: Math.abs(marquee.curY - marquee.startY),
+                  }}
+                  className="pointer-events-none absolute z-30 rounded-[2px] border border-sky-400 bg-sky-500/20"
+                />
+              )}
           <table
             style={{
               width: Object.values(colWidths).reduce((a, b) => a + b, 0),
@@ -1482,6 +1491,7 @@ export function FileManagerPane({
               })}
             </tbody>
           </table>
+          </div>
         </div>
       </div>
 

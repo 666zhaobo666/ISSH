@@ -115,10 +115,11 @@ interface TerminalKeybarProps {
   onOpenCommands?: () => void;
 }
 
-const REPEAT_DELAY_MS = 350;
+const REPEAT_DELAY_MS = 380;
 const REPEAT_INTERVAL_MS = 65;
 const MOD_LONG_PRESS_MS = 450;
 const MOD_DOUBLE_TAP_MS = 320;
+const TAP_MOVE_THRESHOLD_PX = 8;
 
 /**
  * Termius / Termux-style mobile virtual shortcut keybar for SSH terminal:
@@ -172,10 +173,22 @@ export function TerminalKeybar({
 
   const repeatDelayRef = useRef<number | null>(null);
   const repeatIntervalRef = useRef<number | null>(null);
+  const pendingPressRef = useRef<{
+    pointerId: number;
+    startX: number;
+    startY: number;
+    moved: boolean;
+    repeated: boolean;
+    action: () => void;
+  } | null>(null);
   const modLongPressRef = useRef<{ ctrl: number | null; alt: number | null }>({
     ctrl: null,
     alt: null,
   });
+  const modPressStartRef = useRef<{
+    ctrl: { pointerId: number; startX: number; startY: number; moved: boolean } | null;
+    alt: { pointerId: number; startX: number; startY: number; moved: boolean } | null;
+  }>({ ctrl: null, alt: null });
   const modLockedByHoldRef = useRef<{ ctrl: boolean; alt: boolean }>({
     ctrl: false,
     alt: false,
@@ -222,42 +235,69 @@ export function TerminalKeybar({
   };
 
   const handleRepeatPointerDown =
-    (action: () => void) => (e: PointerEvent<HTMLButtonElement>) => {
-      e.preventDefault();
+    (action: () => void, allowRepeat = true) => (e: PointerEvent<HTMLButtonElement>) => {
       if (disabled) return;
       stopRepeat();
-      try {
-        e.currentTarget.setPointerCapture(e.pointerId);
-      } catch {
-        // ignore if unsupported
+      pendingPressRef.current = {
+        pointerId: e.pointerId,
+        startX: e.clientX,
+        startY: e.clientY,
+        moved: false,
+        repeated: false,
+        action,
+      };
+      if (allowRepeat) {
+        repeatDelayRef.current = window.setTimeout(() => {
+          const p = pendingPressRef.current;
+          if (!p || p.pointerId !== e.pointerId || p.moved) return;
+          p.repeated = true;
+          p.action();
+          repeatIntervalRef.current = window.setInterval(() => {
+            const cur = pendingPressRef.current;
+            if (!cur || cur.moved) {
+              stopRepeat();
+              return;
+            }
+            cur.action();
+          }, REPEAT_INTERVAL_MS);
+        }, REPEAT_DELAY_MS);
       }
-      action();
-      repeatDelayRef.current = window.setTimeout(() => {
-        repeatIntervalRef.current = window.setInterval(action, REPEAT_INTERVAL_MS);
-      }, REPEAT_DELAY_MS);
     };
+
+  const handleRepeatPointerMove = (e: PointerEvent<HTMLButtonElement>) => {
+    const p = pendingPressRef.current;
+    if (!p || p.pointerId !== e.pointerId || p.moved) return;
+    if (Math.hypot(e.clientX - p.startX, e.clientY - p.startY) > TAP_MOVE_THRESHOLD_PX) {
+      p.moved = true;
+      stopRepeat();
+    }
+  };
 
   const handleRepeatPointerUp = (e: PointerEvent<HTMLButtonElement>) => {
     stopRepeat();
-    try {
-      if (e.currentTarget.hasPointerCapture(e.pointerId)) {
-        e.currentTarget.releasePointerCapture(e.pointerId);
-      }
-    } catch {
-      // ignore
+    const p = pendingPressRef.current;
+    pendingPressRef.current = null;
+    if (!p || p.pointerId !== e.pointerId) return;
+    if (!p.moved && !p.repeated) {
+      p.action();
     }
+  };
+
+  const handleRepeatPointerCancel = () => {
+    stopRepeat();
+    pendingPressRef.current = null;
   };
 
   const handleModPointerDown =
     (which: 'ctrl' | 'alt') => (e: PointerEvent<HTMLButtonElement>) => {
-      e.preventDefault();
       if (disabled) return;
       activePointersRef.current.add(e.pointerId);
-      try {
-        e.currentTarget.setPointerCapture(e.pointerId);
-      } catch {
-        // ignore
-      }
+      modPressStartRef.current[which] = {
+        pointerId: e.pointerId,
+        startX: e.clientX,
+        startY: e.clientY,
+        moved: false,
+      };
       usedRef.current[which] = false;
       modLockedByHoldRef.current[which] = false;
       if (which === 'ctrl') {
@@ -271,6 +311,8 @@ export function TerminalKeybar({
       }
       modLongPressRef.current[which] = window.setTimeout(() => {
         modLongPressRef.current[which] = null;
+        const press = modPressStartRef.current[which];
+        if (!press || press.moved) return;
         if (!usedRef.current[which]) {
           modLockedByHoldRef.current[which] = true;
           if (which === 'ctrl') setCtrlMode('locked');
@@ -279,17 +321,29 @@ export function TerminalKeybar({
       }, MOD_LONG_PRESS_MS);
     };
 
+  const handleModPointerMove =
+    (which: 'ctrl' | 'alt') => (e: PointerEvent<HTMLButtonElement>) => {
+      const press = modPressStartRef.current[which];
+      if (!press || press.pointerId !== e.pointerId || press.moved) return;
+      if (
+        Math.hypot(e.clientX - press.startX, e.clientY - press.startY) >
+        TAP_MOVE_THRESHOLD_PX
+      ) {
+        press.moved = true;
+        if (modLongPressRef.current[which] !== null) {
+          window.clearTimeout(modLongPressRef.current[which]!);
+          modLongPressRef.current[which] = null;
+        }
+        if (which === 'ctrl') setCtrlHeld(false);
+        else setAltHeld(false);
+      }
+    };
+
   const handleModPointerUp =
     (which: 'ctrl' | 'alt') => (e: PointerEvent<HTMLButtonElement>) => {
-      e.preventDefault();
       if (!activePointersRef.current.delete(e.pointerId)) return;
-      try {
-        if (e.currentTarget.hasPointerCapture(e.pointerId)) {
-          e.currentTarget.releasePointerCapture(e.pointerId);
-        }
-      } catch {
-        // ignore
-      }
+      const press = modPressStartRef.current[which];
+      modPressStartRef.current[which] = null;
       if (modLongPressRef.current[which] !== null) {
         window.clearTimeout(modLongPressRef.current[which]!);
         modLongPressRef.current[which] = null;
@@ -299,6 +353,12 @@ export function TerminalKeybar({
       const curMode = which === 'ctrl' ? stateRef.current.ctrl : stateRef.current.alt;
       if (which === 'ctrl') setCtrlHeld(false);
       else setAltHeld(false);
+
+      // Ignore horizontal scroll gesture starting on Ctrl/Alt
+      if (press?.moved) {
+        modLockedByHoldRef.current[which] = false;
+        return;
+      }
 
       // Long-press already transitioned into locked mode -> stay locked
       if (modLockedByHoldRef.current[which]) {
@@ -331,6 +391,7 @@ export function TerminalKeybar({
   const handleModPointerCancel =
     (which: 'ctrl' | 'alt') => (e: PointerEvent<HTMLButtonElement>) => {
       activePointersRef.current.delete(e.pointerId);
+      modPressStartRef.current[which] = null;
       if (modLongPressRef.current[which] !== null) {
         window.clearTimeout(modLongPressRef.current[which]!);
         modLongPressRef.current[which] = null;
@@ -349,13 +410,32 @@ export function TerminalKeybar({
 
   return (
     <div className="flex items-center gap-1.5 overflow-x-auto border-t border-white/10 bg-[#0d121c] px-2.5 py-2 select-none">
+      {onOpenCommands && (
+        <>
+          <button
+            type="button"
+            onMouseDown={preventFocus}
+            onClick={onOpenCommands}
+            className={`${btnBase} border-sky-500/30 bg-sky-500/15 text-sky-300`}
+            title={isEn ? 'Snippets' : '常用命令'}
+          >
+            <TerminalSquare className="mr-1 h-3.5 w-3.5" />
+            {isEn ? 'Cmds' : '命令'}
+          </button>
+          <div
+            aria-hidden="true"
+            className="mx-0.5 h-6 w-px shrink-0 bg-white/15"
+          />
+        </>
+      )}
       <button
         type="button"
         disabled={disabled}
         onMouseDown={preventFocus}
         onPointerDown={handleRepeatPointerDown(() => sendKey('\x1b'))}
+        onPointerMove={handleRepeatPointerMove}
         onPointerUp={handleRepeatPointerUp}
-        onPointerCancel={handleRepeatPointerUp}
+        onPointerCancel={handleRepeatPointerCancel}
         className={btnBase}
       >
         ESC
@@ -365,8 +445,9 @@ export function TerminalKeybar({
         disabled={disabled}
         onMouseDown={preventFocus}
         onPointerDown={handleRepeatPointerDown(() => sendKey('\t'))}
+        onPointerMove={handleRepeatPointerMove}
         onPointerUp={handleRepeatPointerUp}
-        onPointerCancel={handleRepeatPointerUp}
+        onPointerCancel={handleRepeatPointerCancel}
         className={btnBase}
       >
         TAB
@@ -376,6 +457,7 @@ export function TerminalKeybar({
         disabled={disabled}
         onMouseDown={preventFocus}
         onPointerDown={handleModPointerDown('ctrl')}
+        onPointerMove={handleModPointerMove('ctrl')}
         onPointerUp={handleModPointerUp('ctrl')}
         onPointerCancel={handleModPointerCancel('ctrl')}
         title="点按单次生效 · 长按或双击锁定 · 按住同时输入组合键"
@@ -399,6 +481,7 @@ export function TerminalKeybar({
         disabled={disabled}
         onMouseDown={preventFocus}
         onPointerDown={handleModPointerDown('alt')}
+        onPointerMove={handleModPointerMove('alt')}
         onPointerUp={handleModPointerUp('alt')}
         onPointerCancel={handleModPointerCancel('alt')}
         title="点按单次生效 · 长按或双击锁定 · 按住同时输入组合键"
@@ -421,10 +504,10 @@ export function TerminalKeybar({
         type="button"
         disabled={disabled}
         onMouseDown={preventFocus}
-        onPointerDown={(e) => {
-          e.preventDefault();
-          if (!disabled) onSendSequence('\x03');
-        }}
+        onPointerDown={handleRepeatPointerDown(() => onSendSequence('\x03'), false)}
+        onPointerMove={handleRepeatPointerMove}
+        onPointerUp={handleRepeatPointerUp}
+        onPointerCancel={handleRepeatPointerCancel}
         className={`${btnBase} text-rose-300`}
         title="中断当前命令 (Ctrl+C)"
       >
@@ -435,8 +518,9 @@ export function TerminalKeybar({
         disabled={disabled}
         onMouseDown={preventFocus}
         onPointerDown={handleRepeatPointerDown(() => sendKey('\x1b[A'))}
+        onPointerMove={handleRepeatPointerMove}
         onPointerUp={handleRepeatPointerUp}
-        onPointerCancel={handleRepeatPointerUp}
+        onPointerCancel={handleRepeatPointerCancel}
         className={btnBase}
         title="上方向键（支持长按连发）"
       >
@@ -447,8 +531,9 @@ export function TerminalKeybar({
         disabled={disabled}
         onMouseDown={preventFocus}
         onPointerDown={handleRepeatPointerDown(() => sendKey('\x1b[B'))}
+        onPointerMove={handleRepeatPointerMove}
         onPointerUp={handleRepeatPointerUp}
-        onPointerCancel={handleRepeatPointerUp}
+        onPointerCancel={handleRepeatPointerCancel}
         className={btnBase}
         title="下方向键（支持长按连发）"
       >
@@ -459,8 +544,9 @@ export function TerminalKeybar({
         disabled={disabled}
         onMouseDown={preventFocus}
         onPointerDown={handleRepeatPointerDown(() => sendKey('\x1b[D'))}
+        onPointerMove={handleRepeatPointerMove}
         onPointerUp={handleRepeatPointerUp}
-        onPointerCancel={handleRepeatPointerUp}
+        onPointerCancel={handleRepeatPointerCancel}
         className={btnBase}
         title="左方向键（支持长按连发）"
       >
@@ -471,8 +557,9 @@ export function TerminalKeybar({
         disabled={disabled}
         onMouseDown={preventFocus}
         onPointerDown={handleRepeatPointerDown(() => sendKey('\x1b[C'))}
+        onPointerMove={handleRepeatPointerMove}
         onPointerUp={handleRepeatPointerUp}
-        onPointerCancel={handleRepeatPointerUp}
+        onPointerCancel={handleRepeatPointerCancel}
         className={btnBase}
         title="右方向键（支持长按连发）"
       >
@@ -485,25 +572,14 @@ export function TerminalKeybar({
           disabled={disabled}
           onMouseDown={preventFocus}
           onPointerDown={handleRepeatPointerDown(() => sendKey(ch))}
+          onPointerMove={handleRepeatPointerMove}
           onPointerUp={handleRepeatPointerUp}
-          onPointerCancel={handleRepeatPointerUp}
+          onPointerCancel={handleRepeatPointerCancel}
           className={btnBase}
         >
           {ch}
         </button>
       ))}
-      {onOpenCommands && (
-        <button
-          type="button"
-          onMouseDown={preventFocus}
-          onClick={onOpenCommands}
-          className={`${btnBase} border-sky-500/30 bg-sky-500/15 text-sky-300`}
-          title={isEn ? 'Snippets' : '常用命令'}
-        >
-          <TerminalSquare className="mr-1 h-3.5 w-3.5" />
-          {isEn ? 'Cmds' : '命令'}
-        </button>
-      )}
     </div>
   );
 }
