@@ -315,6 +315,7 @@ pub struct SshManager {
     sessions: RwLock<HashMap<String, Arc<SshSession>>>,
     known_hosts: Arc<KnownHostStore>,
     pending_auth_prompts: Arc<Mutex<HashMap<String, oneshot::Sender<Option<Vec<String>>>>>>,
+    active_streams: Arc<Mutex<HashMap<String, oneshot::Sender<()>>>>,
 }
 
 impl SshManager {
@@ -884,11 +885,17 @@ pub async fn ssh_connect(
         local_forwards: Mutex::new(HashMap::new()),
     });
 
+    let prewarm_session = session.clone();
     state
         .sessions
         .write()
         .await
         .insert(session_id.clone(), session);
+
+    // Pre-warm SFTP subsystem in background so file read/upload/download has zero initial handshake wait
+    tokio::spawn(async move {
+        let _ = prewarm_session.get_sftp().await;
+    });
 
     if let Err(e) = app.emit(
         "ssh-status",
@@ -1120,39 +1127,58 @@ pub async fn ssh_exec_stream(
         .await
         .map_err(|e| format!("Stream exec failed: {e}"))?;
 
+    let (cancel_tx, mut cancel_rx) = oneshot::channel::<()>();
+    let streams_map = state.active_streams.clone();
+    {
+        let mut guard = streams_map.lock().await;
+        if let Some(prev) = guard.insert(stream_id.clone(), cancel_tx) {
+            let _ = prev.send(());
+        }
+    }
+
     tokio::spawn(async move {
         let mut exit_code = None;
-        while let Some(msg) = channel.wait().await {
-            match msg {
-                ChannelMsg::Data { data } => {
-                    let chunk = String::from_utf8_lossy(&data).into_owned();
-                    let _ = app.emit(
-                        "ssh-exec-stream-data",
-                        ExecStreamDataPayload {
-                            stream_id: stream_id.clone(),
-                            chunk,
-                            is_stderr: false,
-                        },
-                    );
+        loop {
+            tokio::select! {
+                _ = &mut cancel_rx => {
+                    let _ = channel.eof().await;
+                    let _ = channel.close().await;
+                    break;
                 }
-                ChannelMsg::ExtendedData { data, ext } if ext == 1 => {
-                    let chunk = String::from_utf8_lossy(&data).into_owned();
-                    let _ = app.emit(
-                        "ssh-exec-stream-data",
-                        ExecStreamDataPayload {
-                            stream_id: stream_id.clone(),
-                            chunk,
-                            is_stderr: true,
-                        },
-                    );
+                msg = channel.wait() => {
+                    match msg {
+                        Some(ChannelMsg::Data { data }) => {
+                            let chunk = String::from_utf8_lossy(&data).into_owned();
+                            let _ = app.emit(
+                                "ssh-exec-stream-data",
+                                ExecStreamDataPayload {
+                                    stream_id: stream_id.clone(),
+                                    chunk,
+                                    is_stderr: false,
+                                },
+                            );
+                        }
+                        Some(ChannelMsg::ExtendedData { data, ext }) if ext == 1 => {
+                            let chunk = String::from_utf8_lossy(&data).into_owned();
+                            let _ = app.emit(
+                                "ssh-exec-stream-data",
+                                ExecStreamDataPayload {
+                                    stream_id: stream_id.clone(),
+                                    chunk,
+                                    is_stderr: true,
+                                },
+                            );
+                        }
+                        Some(ChannelMsg::ExitStatus { exit_status }) => {
+                            exit_code = Some(exit_status);
+                        }
+                        Some(ChannelMsg::Close) | None => break,
+                        _ => {}
+                    }
                 }
-                ChannelMsg::ExitStatus { exit_status } => {
-                    exit_code = Some(exit_status);
-                }
-                ChannelMsg::Close => break,
-                _ => {}
             }
         }
+        streams_map.lock().await.remove(&stream_id);
         let _ = app.emit(
             "ssh-exec-stream-done",
             ExecStreamDonePayload {
@@ -1163,6 +1189,17 @@ pub async fn ssh_exec_stream(
         );
     });
 
+    Ok(())
+}
+
+#[tauri::command]
+pub async fn ssh_exec_stream_cancel(
+    state: State<'_, SshManager>,
+    stream_id: String,
+) -> Result<(), String> {
+    if let Some(tx) = state.active_streams.lock().await.remove(&stream_id) {
+        let _ = tx.send(());
+    }
     Ok(())
 }
 

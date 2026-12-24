@@ -380,6 +380,7 @@ pub fn run() {
             ssh::ssh_disconnect,
             ssh::ssh_exec,
             ssh::ssh_exec_stream,
+            ssh::ssh_exec_stream_cancel,
             ssh::ssh_fetch_metrics,
             ssh::ssh_start_reverse_forward,
             ssh::ssh_stop_reverse_forward,

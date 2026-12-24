@@ -26,6 +26,7 @@ import { FileEditorModal } from '../components/FileEditorModal';
 import { FileTypeIcon, FolderIcon } from '../components/FileIcons';
 import { useDialog } from '../components/DialogProvider';
 import { useI18n } from '../i18n';
+import { fastListDir } from '../utils/fastSftpList';
 
 interface MobileFileManagerProps {
   sessionId: string | null;
@@ -70,6 +71,7 @@ export function MobileFileManager({
   const [selectMode, setSelectMode] = useState(false);
   const [selectedPaths, setSelectedPaths] = useState<Set<string>>(() => new Set());
   const homeDirRef = useRef<string | null>(null);
+  const dirCacheRef = useRef<Map<string, SftpEntry[]>>(new Map());
   const prevSessionIdRef = useRef<string | null>(null);
   const hasLoadedSessionRef = useRef(false);
   const lastFollowedCwdRef = useRef<string | null>(null);
@@ -263,39 +265,56 @@ export function MobileFileManager({
   };
 
   const loadDir = useCallback(
-    async (targetPath: string) => {
+    async (targetPath: string, forceRefresh = false) => {
       if (!sessionId) return;
       const seq = ++loadSeqRef.current;
-      setLoading(true);
       setError(null);
+
+      let normalizedTarget = targetPath.trim() || '~';
+      if (normalizedTarget === '~' && homeDirRef.current) {
+        normalizedTarget = homeDirRef.current;
+      } else if (normalizedTarget.startsWith('~/') && homeDirRef.current) {
+        normalizedTarget = `${homeDirRef.current.replace(/\/+$/, '')}/${normalizedTarget.slice(2)}`;
+      }
+
+      const cached =
+        !forceRefresh && normalizedTarget.startsWith('/')
+          ? dirCacheRef.current.get(normalizedTarget)
+          : undefined;
+
+      if (cached) {
+        // Refresh LRU position & open instantaneously from cache
+        dirCacheRef.current.delete(normalizedTarget);
+        dirCacheRef.current.set(normalizedTarget, cached);
+        setCurrentPath(normalizedTarget);
+        setEntries(cached);
+        setLoading(false);
+      } else {
+        setLoading(true);
+      }
+
       try {
-        let effective = targetPath.trim() || '~';
-        if (effective === '~' || effective.startsWith('~/')) {
-          if (!homeDirRef.current) {
-            const realHome = await transport.sftpRealpath(sessionId, '~');
-            if (seq !== loadSeqRef.current) return;
-            homeDirRef.current = realHome;
-          }
-          effective =
-            effective === '~'
-              ? homeDirRef.current
-              : `${homeDirRef.current.replace(/\/+$/, '')}/${effective.slice(2)}`;
+        const { resolvedPath, entries: list } = await fastListDir(
+          transport,
+          sessionId,
+          normalizedTarget,
+          homeDirRef.current
+        );
+        if (seq !== loadSeqRef.current) return;
+        if (targetPath.trim() === '~' || targetPath.trim() === '') {
+          homeDirRef.current = resolvedPath;
         }
-        const resolved = effective.startsWith('/')
-          ? effective
-          : await transport.sftpRealpath(sessionId, effective);
-        if (seq !== loadSeqRef.current) return;
-        const list = await transport.sftpList(sessionId, resolved);
-        if (seq !== loadSeqRef.current) return;
-        list.sort((a, b) => {
-          if (a.type === 'directory' && b.type !== 'directory') return -1;
-          if (a.type !== 'directory' && b.type === 'directory') return 1;
-          return a.name.localeCompare(b.name);
-        });
-        setCurrentPath(resolved);
+        dirCacheRef.current.delete(resolvedPath);
+        dirCacheRef.current.set(resolvedPath, list);
+        while (dirCacheRef.current.size > 60) {
+          const oldest = dirCacheRef.current.keys().next().value;
+          if (oldest === undefined) break;
+          dirCacheRef.current.delete(oldest);
+        }
+        setCurrentPath(resolvedPath);
         setEntries(list);
       } catch (err) {
-        if (seq === loadSeqRef.current) {
+        if (seq === loadSeqRef.current && !cached) {
           setError(err instanceof Error ? err.message : String(err));
         }
       } finally {
@@ -315,6 +334,7 @@ export function MobileFileManager({
       lastFollowedCwdRef.current = null;
       loadSeqRef.current += 1;
       homeDirRef.current = null;
+      dirCacheRef.current.clear();
       setEntries([]);
       setCurrentPath('/');
       setSheetEntry(null);
@@ -548,7 +568,7 @@ export function MobileFileManager({
             />
             <button
               type="button"
-              onClick={() => void loadDir(currentPath)}
+              onClick={() => void loadDir(currentPath, true)}
               className="flex h-10 w-10 items-center justify-center rounded-xl border border-white/10 bg-white/5 text-slate-200 active:bg-white/15"
               title={isEn ? 'Refresh' : '刷新'}
             >
@@ -597,8 +617,8 @@ export function MobileFileManager({
       {/* Touch File Rows (58px tall) */}
       <div className="relative flex min-h-0 flex-1 flex-col overflow-hidden">
         {loading && (
-          <div className="absolute inset-0 z-20 flex items-center justify-center bg-[#0d121c]/65 backdrop-blur-[1.5px]">
-            <div className="flex items-center gap-2.5 rounded-xl border border-white/15 bg-[#101622]/95 px-5 py-2.5 text-xs font-medium text-slate-100 shadow-2xl">
+          <div className="issh-loading-mask absolute inset-0 z-20 flex items-center justify-center backdrop-blur-[1.5px]">
+            <div className="flex items-center gap-2.5 rounded-xl border border-white/15 bg-[#101622] px-5 py-2.5 text-xs font-medium text-slate-100 shadow-2xl">
               <RefreshCw className="h-4 w-4 animate-spin text-sky-400" />
               <span>{isEn ? 'Loading...' : '正在加载...'}</span>
             </div>

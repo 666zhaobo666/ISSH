@@ -31,6 +31,7 @@ import { FileTypeIcon, FolderIcon } from './FileIcons';
 import { RemoteFolderPicker } from './RemoteFolderPicker';
 import { useDialog } from './DialogProvider';
 import { useI18n } from '../i18n';
+import { fastListDir } from '../utils/fastSftpList';
 
 function formatSize(bytes: number): string {
   if (bytes <= 0) return '0 B';
@@ -328,7 +329,12 @@ export function FileManagerPane({
       if (!sessionId || treeCacheRef.current.has(dirPath)) return;
       const targetSessionId = sessionId;
       try {
-        const list = await transport.sftpList(targetSessionId, dirPath);
+        const { entries: list } = await fastListDir(
+          transport,
+          targetSessionId,
+          dirPath,
+          homeDirRef.current
+        );
         if (prevSessionIdRef.current !== targetSessionId) return;
         treeCacheRef.current.set(dirPath, list);
         setTreeChildren(new Map(treeCacheRef.current));
@@ -349,38 +355,28 @@ export function FileManagerPane({
       const normalizedTarget =
         targetPath === '~' && homeDirRef.current ? homeDirRef.current : targetPath;
 
-      // Instant open if already cached and not forcing refresh
-      if (
-        !forceRefresh &&
-        normalizedTarget.startsWith('/') &&
-        treeCacheRef.current.has(normalizedTarget)
-      ) {
-        const cached = treeCacheRef.current.get(normalizedTarget)!;
+      const cached =
+        !forceRefresh && normalizedTarget.startsWith('/')
+          ? treeCacheRef.current.get(normalizedTarget)
+          : undefined;
+
+      // Instant 0ms open if already cached, then quietly refresh in background
+      if (cached) {
         setCurrentPath(normalizedTarget);
         setPathInput(normalizedTarget);
         setEntries(cached);
         setLoading(false);
-        return;
+      } else {
+        setLoading(true);
       }
 
-      setLoading(true);
       try {
-        let effectiveTarget = normalizedTarget;
-        if (effectiveTarget === '~' || effectiveTarget.startsWith('~/')) {
-          let home = homeDirRef.current;
-          if (!home) {
-            home = await transport.sftpRealpath(sessionId, '~');
-            homeDirRef.current = home;
-          }
-          effectiveTarget =
-            effectiveTarget === '~'
-              ? home
-              : `${home.replace(/\/+$/, '')}/${effectiveTarget.slice(2)}`;
-        }
-
-        const resolved = effectiveTarget.startsWith('/')
-          ? effectiveTarget
-          : await transport.sftpRealpath(sessionId, effectiveTarget);
+        const { resolvedPath: resolved, entries: list } = await fastListDir(
+          transport,
+          sessionId,
+          normalizedTarget,
+          homeDirRef.current
+        );
 
         if (seq !== loadSeqRef.current) return;
 
@@ -388,23 +384,17 @@ export function FileManagerPane({
           homeDirRef.current = resolved;
         }
 
-        if (!forceRefresh && treeCacheRef.current.has(resolved)) {
-          const cached = treeCacheRef.current.get(resolved)!;
-          setCurrentPath(resolved);
-          setPathInput(resolved);
-          setEntries(cached);
-          setLoading(false);
-          return;
-        }
-
-        const list = await transport.sftpList(sessionId, resolved);
-        if (seq !== loadSeqRef.current) return;
-
         setCurrentPath(resolved);
         setPathInput(resolved);
         setEntries(list);
 
+        treeCacheRef.current.delete(resolved);
         treeCacheRef.current.set(resolved, list);
+        while (treeCacheRef.current.size > 120) {
+          const oldest = treeCacheRef.current.keys().next().value;
+          if (oldest === undefined) break;
+          treeCacheRef.current.delete(oldest);
+        }
         setTreeChildren(new Map(treeCacheRef.current));
 
         const ancestors = getAncestorPaths(resolved);
@@ -419,7 +409,7 @@ export function FileManagerPane({
           }
         }
       } catch (err) {
-        if (seq === loadSeqRef.current) {
+        if (seq === loadSeqRef.current && !cached) {
           setError(formatSftpError(err));
         }
       } finally {
@@ -1226,8 +1216,8 @@ export function FileManagerPane({
         {/* File List (supports click/Ctrl/Shift multi-select, marquee drag-select, and drag-to-folder move) */}
         <div className="relative flex min-h-0 min-w-0 flex-1 flex-col overflow-hidden">
           {loading && (
-            <div className="absolute inset-x-0 bottom-0 top-7 z-20 flex items-center justify-center bg-[#0d121c]/65 backdrop-blur-[1.5px]">
-              <div className="flex items-center gap-2.5 rounded-xl border border-white/15 bg-[#101622]/95 px-5 py-2.5 text-xs font-medium text-slate-100 shadow-2xl">
+            <div className="issh-loading-mask absolute inset-x-0 bottom-0 top-7 z-20 flex items-center justify-center backdrop-blur-[1.5px]">
+              <div className="flex items-center gap-2.5 rounded-xl border border-white/15 bg-[#101622] px-5 py-2.5 text-xs font-medium text-slate-100 shadow-2xl">
                 <RefreshCw className="h-4 w-4 animate-spin text-sky-400" />
                 <span>{isEn ? 'Loading...' : '正在加载...'}</span>
               </div>

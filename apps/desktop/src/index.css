@@ -344,9 +344,17 @@ html.light .bg-black\/25 {
 
 html.light .bg-\[\#101622\],
 html.light .bg-\[\#101622\]\/90,
+html.light .bg-\[\#101622\]\/95,
 html.light .bg-\[\#111827\],
 html.light .bg-\[\#111827\]\/95 {
   background-color: #ffffff !important;
+}
+
+.issh-loading-mask {
+  background-color: rgba(13, 18, 28, 0.62);
+}
+html.light .issh-loading-mask {
+  background-color: rgba(246, 247, 251, 0.72);
 }
 
 html.light .bg-\[\#141c2b\],

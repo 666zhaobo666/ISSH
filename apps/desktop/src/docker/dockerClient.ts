@@ -696,6 +696,65 @@ ${statsPart}`;
   });
 }
 
+export interface DockerStatSample {
+  id: string;
+  name: string;
+  cpuPercent: number;
+  memUsage: string;
+  memPercent: number;
+  netIo: string;
+  netRxTotalBytes: number;
+  netTxTotalBytes: number;
+}
+
+const ANSI_ESCAPE_RE = /\x1b\[[0-9;?]*[A-Za-z]/g;
+
+/**
+ * Parses a single JSON line emitted by persistent `docker stats --format '{{json .}}'`.
+ */
+export function parseDockerStatLine(rawLine: string): DockerStatSample | null {
+  const cleaned = rawLine.replace(ANSI_ESCAPE_RE, '').replace(/\r/g, '').trim();
+  if (!cleaned) return null;
+  const start = cleaned.indexOf('{');
+  const end = cleaned.lastIndexOf('}');
+  if (start === -1 || end <= start) return null;
+  try {
+    const obj = JSON.parse(cleaned.slice(start, end + 1)) as {
+      ID?: string;
+      Name?: string;
+      CPUPerc?: string;
+      MemUsage?: string;
+      MemPerc?: string;
+      NetIO?: string;
+    };
+    const id = (obj.ID || '').trim();
+    const name = (obj.Name || '').replace(/^\//, '').trim();
+    if (!id && !name) return null;
+    const netBytes = parseNetIoBytes(obj.NetIO || '');
+    return {
+      id,
+      name,
+      cpuPercent: parsePercent(obj.CPUPerc),
+      memUsage: obj.MemUsage ? obj.MemUsage.split('/')[0].trim() : '',
+      memPercent: parsePercent(obj.MemPerc),
+      netIo: obj.NetIO || '',
+      netRxTotalBytes: netBytes.rx,
+      netTxTotalBytes: netBytes.tx,
+    };
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * Builds a single long-lived streaming command for `docker stats`.
+ * Avoids `exec` when cmdPrefix contains a pipe (e.g. `printf ... | sudo -S`).
+ */
+export function buildDockerStatsStreamCmd(cmdPrefix: string): string {
+  const runner = cmdPrefix.includes('|') ? cmdPrefix : `exec ${cmdPrefix}`;
+  return `export PATH="/usr/local/bin:/usr/sbin:/sbin:$PATH"; ${runner} stats --format '{{json .}}'`;
+}
+
 /**
  * Fallback for hosts with only docker-compose v1 (or without `docker compose ls --format json`):
  * reconstructs Compose projects from container labels.
