@@ -1133,27 +1133,31 @@ export function MobileShell({
               </div>
             )}
 
-            {activeTab === 'ai' && (
-              <div className="h-full w-full">
-                <AiSidebar
-                  standalone
-                  activeSessionId={currentSessionTab?.sessionId ?? null}
-                  connectedContexts={connectedContexts}
-                  savedHosts={hosts}
-                  onConnectHost={(h) => onConnectHost(h, { silent: true })}
-                  settings={aiSettings}
-                  transport={transport}
-                  onChangeSettings={onChangeAiSettings}
-                  onOpenSettings={onOpenSettings}
-                  onInsertCommand={(cmd) => {
-                    if (currentSessionTab?.sessionId) {
-                      void transport.writePty(currentSessionTab.sessionId, cmd);
-                      onChangeTab('terminal');
-                    }
-                  }}
-                />
-              </div>
-            )}
+            {/* Keep AI Workbench mounted so switching tabs on mobile never aborts running AI tasks */}
+            <div
+              className={`h-full w-full ${
+                activeTab === 'ai' ? 'block' : 'hidden'
+              }`}
+            >
+              <AiSidebar
+                standalone
+                visible={activeTab === 'ai'}
+                activeSessionId={currentSessionTab?.sessionId ?? null}
+                connectedContexts={connectedContexts}
+                savedHosts={hosts}
+                onConnectHost={(h) => onConnectHost(h, { silent: true })}
+                settings={aiSettings}
+                transport={transport}
+                onChangeSettings={onChangeAiSettings}
+                onOpenSettings={onOpenSettings}
+                onInsertCommand={(cmd) => {
+                  if (currentSessionTab?.sessionId) {
+                    void transport.writePty(currentSessionTab.sessionId, cmd);
+                    onChangeTab('terminal');
+                  }
+                }}
+              />
+            </div>
           </div>
 
           {/* PHONE BOTTOM NAVIGATION BAR (GlobalMeow pill indicator, auto-hidden when keyboard opens or in fullscreen) */}

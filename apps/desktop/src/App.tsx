@@ -81,6 +81,7 @@ import { FileManagerPane } from './components/FileManagerPane';
 import { HostsManagerPane } from './components/HostsManagerPane';
 import { inferCountryCode, inferCountryFromTimezone, inferOsType } from './components/HostBadges';
 import { AiSidebar } from './components/AiSidebar';
+import { setActiveSshSessionCount } from './utils/keepAlive';
 import { useDeviceLayout } from './hooks/useDeviceLayout';
 import { MobileShell, type MobileNavTab } from './mobile/MobileShell';
 import type { AiContextSyncPayload } from './components/AiStandaloneWindow';
@@ -1482,13 +1483,10 @@ export function App() {
 
   // Notify Android native foreground keep-alive service whenever active SSH session count changes
   useEffect(() => {
-    const win = window as Window & {
-      ISSHAndroidKeepAlive?: { setActiveSessions: (count: number) => void };
-    };
     const activeCount = tabs.filter(
       (t) => t.status === 'connected' || t.status === 'connecting'
     ).length;
-    win.ISSHAndroidKeepAlive?.setActiveSessions(activeCount);
+    setActiveSshSessionCount(activeCount);
   }, [tabs]);
 
   const handleCloseTab = async (tab: SessionTab) => {
@@ -1526,16 +1524,16 @@ export function App() {
     });
   };
 
-  // Auto-reconnect sessions dropped while the app was backgrounded, AND actively probe
-  // sessions still marked 'connected' (mobile OSes often freeze sockets silently in the
-  // background, leaving stale 'connected' UI even though the SSH/WS session is already dead).
+  // Auto-reconnect sessions genuinely dropped while backgrounded, without falsely
+  // killing live SSH connections when returning from a brief app switch (e.g. copying commands).
   useEffect(() => {
     let hiddenAt = 0;
     const checkingIds = new Set<string>();
+    const sleep = (ms: number) => new Promise((r) => window.setTimeout(r, ms));
 
     const verifyAndRecover = async () => {
       if (document.visibilityState !== 'visible') {
-        hiddenAt = Date.now();
+        if (hiddenAt === 0) hiddenAt = Date.now();
         return;
       }
       const awayMs = hiddenAt > 0 ? Date.now() - hiddenAt : 0;
@@ -1547,28 +1545,44 @@ export function App() {
         await appTransport.resumeSessions();
       }
 
+      // Let mobile radio / WebView IPC finish waking up before probing liveness
+      if (awayMs > 0) {
+        await sleep(700);
+        if (document.visibilityState !== 'visible') return;
+      }
+
       for (const t of tabsRef.current) {
         if (t.status === 'disconnected' || t.status === 'error') {
           reconnectRef.current(t);
           continue;
         }
-        // If we came back from background (or after >1.5s away), run a fast liveness check
-        if (t.status === 'connected' && t.sessionId && awayMs >= 1500) {
+        // Only run an active probe after a longer background absence (>= 5s), and require
+        // two consecutive failures with generous timeout before concluding the socket is dead.
+        if (t.status === 'connected' && t.sessionId && awayMs >= 5000) {
           const sid = t.sessionId;
           if (checkingIds.has(sid)) continue;
           checkingIds.add(sid);
-          void appTransport
-            .exec(sid, 'true', { timeoutMs: 3500 })
-            .catch(() => {
-              // Session is dead on the server/network — reconnect seamlessly
-              const cur = tabsRef.current.find((x) => x.tabId === t.tabId);
-              if (cur && cur.sessionId === sid && cur.status === 'connected') {
-                reconnectRef.current(cur);
+          void (async () => {
+            try {
+              await appTransport.exec(sid, 'true', { timeoutMs: 6000 });
+            } catch {
+              await sleep(1500);
+              const stillSame = tabsRef.current.find((x) => x.tabId === t.tabId);
+              if (!stillSame || stillSame.sessionId !== sid || stillSame.status !== 'connected') {
+                return;
               }
-            })
-            .finally(() => {
+              try {
+                await appTransport.exec(sid, 'true', { timeoutMs: 6000 });
+              } catch {
+                const cur = tabsRef.current.find((x) => x.tabId === t.tabId);
+                if (cur && cur.sessionId === sid && cur.status === 'connected') {
+                  reconnectRef.current(cur);
+                }
+              }
+            } finally {
               checkingIds.delete(sid);
-            });
+            }
+          })();
         }
       }
     };
@@ -3593,9 +3607,14 @@ export function App() {
           </section>
         </main>
 
-        {/* Right: Global Multi-Thread / Multi-Host AI Copilot (collapsed by default) */}
-        {showAi && !terminalFullscreen && (
+        {/* Right: Global Multi-Thread / Multi-Host AI Copilot (kept mounted so collapsing never aborts running tasks) */}
+        <div
+          className={
+            showAi && !terminalFullscreen ? 'flex h-full shrink-0' : 'hidden'
+          }
+        >
           <AiSidebar
+            visible={showAi && !terminalFullscreen}
             activeSessionId={activeTab?.sessionId ?? null}
             connectedContexts={buildConnectedContexts()}
             savedHosts={hosts}
@@ -3619,7 +3638,7 @@ export function App() {
             }
             onClose={() => setShowAi(false)}
           />
-        )}
+        </div>
       </div>
 
       <SettingsModal

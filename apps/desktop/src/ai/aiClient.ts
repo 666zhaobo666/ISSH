@@ -3,6 +3,7 @@ import { listen } from '@tauri-apps/api/event';
 import type { AiMode, AiProviderConfig, AiSkill, HostProtocol, SystemMetrics } from '@issh/core';
 import type { AppSshTransport } from '../transport';
 import { isTauriRuntime } from '../transport/runtime';
+import { streamHttpLines } from './httpTransport';
 import {
   deriveComposeProjectsFromContainers,
   listComposeProjects,
@@ -462,7 +463,11 @@ export async function streamChatCompletion(
     body.tools = options.tools;
   }
 
-  const res = await fetch(url, {
+  let content = '';
+  const toolCallsMap = new Map<number, OpenAiToolCall>();
+
+  await streamHttpLines({
+    url,
     method: 'POST',
     headers: {
       'Content-Type': 'application/json',
@@ -470,36 +475,11 @@ export async function streamChatCompletion(
     },
     body: JSON.stringify(body),
     signal: options.signal,
-  });
-
-  if (!res.ok) {
-    const errText = await res.text().catch(() => res.statusText);
-    throw new Error(`AI API 错误 (${res.status}): ${errText.slice(0, 300)}`);
-  }
-
-  const reader = res.body?.getReader();
-  if (!reader) {
-    throw new Error('AI API 未返回流式响应');
-  }
-
-  const decoder = new TextDecoder();
-  let buffer = '';
-  let content = '';
-  const toolCallsMap = new Map<number, OpenAiToolCall>();
-
-  while (true) {
-    const { done, value } = await reader.read();
-    if (done) break;
-    buffer += decoder.decode(value, { stream: true });
-
-    const lines = buffer.split('\n');
-    buffer = lines.pop() ?? '';
-
-    for (const rawLine of lines) {
+    onLine: (rawLine) => {
       const line = rawLine.trim();
-      if (!line.startsWith('data:')) continue;
+      if (!line.startsWith('data:')) return;
       const data = line.slice(5).trim();
-      if (data === '[DONE]') continue;
+      if (data === '[DONE]') return;
 
       try {
         const json = JSON.parse(data) as {
@@ -515,7 +495,7 @@ export async function streamChatCompletion(
           }>;
         };
         const delta = json.choices?.[0]?.delta;
-        if (!delta) continue;
+        if (!delta) return;
 
         if (delta.content) {
           content += delta.content;
@@ -541,8 +521,8 @@ export async function streamChatCompletion(
       } catch {
         // Ignore partial or non-JSON SSE lines
       }
-    }
-  }
+    },
+  });
 
   return {
     content,

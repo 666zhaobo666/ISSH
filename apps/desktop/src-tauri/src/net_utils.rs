@@ -240,6 +240,7 @@ pub async fn connect_tcp_smart(
                         TcpSocket::new_v6()
                     };
                     if let Ok(sock) = sock_res {
+                        let _ = sock.set_keepalive(true);
                         if android_net::bind_socket_to_network(&sock, handle).is_ok() {
                             if let Ok(Ok(stream)) =
                                 tokio::time::timeout(lan_try, sock.connect(target)).await
@@ -261,6 +262,7 @@ pub async fn connect_tcp_smart(
             TcpSocket::new_v6()
         }
         .map_err(|e| format!("创建 TCP Socket 失败: {e}"))?;
+        let _ = sock.set_keepalive(true);
 
         match tokio::time::timeout(per_try, sock.connect(target)).await {
             Ok(Ok(stream)) => {

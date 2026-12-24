@@ -9,6 +9,14 @@ import {
   WEB_KNOWN_HOSTS_UPDATED_EVENT,
 } from '../utils/webKnownHosts';
 import { useI18n, type Locale } from '../i18n';
+import {
+  getAndroidKeepAliveStatus,
+  isAndroidKeepAliveAvailable,
+  openAndroidOemBackgroundSettings,
+  requestAndroidBatteryExemption,
+  requestAndroidNotificationPermission,
+  type AndroidKeepAliveStatus,
+} from '../utils/keepAlive';
 import type { FeatureFlags } from '../utils/featureFlags';
 import {
   DEFAULT_APP_PREFERENCES,
@@ -53,6 +61,20 @@ export function SettingsGeneralPanels({
   const [knownHosts, setKnownHosts] = useState<
     Array<{ hostKey: string; keyType: string; fingerprint: string; trustedAt: number }>
   >([]);
+  const [androidKeepAlive, setAndroidKeepAlive] = useState<AndroidKeepAliveStatus | null>(null);
+  const hasAndroidKeepAlive = isAndroidKeepAliveAvailable();
+
+  useEffect(() => {
+    if (tab !== 'connection' || !hasAndroidKeepAlive) return;
+    const syncStatus = () => setAndroidKeepAlive(getAndroidKeepAliveStatus());
+    syncStatus();
+    window.addEventListener('focus', syncStatus);
+    document.addEventListener('visibilitychange', syncStatus);
+    return () => {
+      window.removeEventListener('focus', syncStatus);
+      document.removeEventListener('visibilitychange', syncStatus);
+    };
+  }, [tab, hasAndroidKeepAlive]);
 
   useEffect(() => {
     if (tab !== 'connection') return;
@@ -486,6 +508,79 @@ export function SettingsGeneralPanels({
             />
           </SettingRow>
         </SettingCard>
+
+        {hasAndroidKeepAlive && (
+          <SettingCard
+            title={
+              locale === 'en'
+                ? 'Android Background Keep-Alive'
+                : 'Android 后台保活（防断连 / AI 后台运行）'
+            }
+          >
+            <SettingRow
+              title={locale === 'en' ? 'Notification Permission' : '常驻保活通知权限'}
+              description={
+                locale === 'en'
+                  ? 'Required on Android 13–17 so the foreground service stays active in background.'
+                  : 'Android 13~17（含 ColorOS）必须开启通知权限，前台保活服务才不会被系统降级冻结。'
+              }
+            >
+              {androidKeepAlive?.notificationsEnabled ? (
+                <span className="inline-flex items-center rounded-full border border-emerald-500/35 bg-emerald-500/15 px-2.5 py-1 text-[11px] font-semibold text-emerald-400">
+                  {locale === 'en' ? 'Enabled' : '已开启'}
+                </span>
+              ) : (
+                <button
+                  type="button"
+                  onClick={() => requestAndroidNotificationPermission()}
+                  className="jelly-press rounded-lg bg-sky-500 px-3 py-1.5 text-xs font-medium text-white hover:bg-sky-400"
+                >
+                  {locale === 'en' ? 'Enable' : '一键开启'}
+                </button>
+              )}
+            </SettingRow>
+
+            <SettingRow
+              title={locale === 'en' ? 'Battery Optimization Exemption' : '忽略电池优化（推荐）'}
+              description={
+                locale === 'en'
+                  ? 'Prevents OS freezer (ColorOS Hans / HyperOS / OneUI) from suspending SSH sockets & AI tasks.'
+                  : '放行后可防止 ColorOS 墓碑机制 / HyperOS / 鸿蒙等在切后台时冻结 SSH 连接与 AI 任务。'
+              }
+            >
+              {androidKeepAlive?.ignoringBatteryOptimizations ? (
+                <span className="inline-flex items-center rounded-full border border-emerald-500/35 bg-emerald-500/15 px-2.5 py-1 text-[11px] font-semibold text-emerald-400">
+                  {locale === 'en' ? 'Allowed' : '已放行'}
+                </span>
+              ) : (
+                <button
+                  type="button"
+                  onClick={() => requestAndroidBatteryExemption()}
+                  className="jelly-press rounded-lg bg-sky-500 px-3 py-1.5 text-xs font-medium text-white hover:bg-sky-400"
+                >
+                  {locale === 'en' ? 'Allow Background' : '允许后台运行'}
+                </button>
+              )}
+            </SettingRow>
+
+            <SettingRow
+              title={locale === 'en' ? 'System Background Manager' : '系统耗电与后台管理'}
+              description={
+                locale === 'en'
+                  ? 'Open OEM power settings (ColorOS: enable "Allow background activity" and lock card in Recents).'
+                  : 'ColorOS / 国产机型建议在此打开「允许完全后台行为」并在多任务页面锁定 ISSH。'
+              }
+            >
+              <button
+                type="button"
+                onClick={() => openAndroidOemBackgroundSettings()}
+                className="jelly-press rounded-lg border border-white/15 bg-white/5 px-3 py-1.5 text-xs font-medium text-[var(--issh-text)] hover:bg-white/10"
+              >
+                {locale === 'en' ? 'Open Settings' : '打开系统设置'}
+              </button>
+            </SettingRow>
+          </SettingCard>
+        )}
 
         <SettingCard
           title={locale === 'en' ? 'Known Hosts (Trusted Fingerprints)' : '已知主机指纹 (Known Hosts)'}

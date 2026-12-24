@@ -286,13 +286,13 @@ jobs:
           </resources>
           EOF
 
-          # 3. Enable REQUEST_INSTALL_PACKAGES + Network/Wi-Fi state + Foreground Service (SSH background keep-alive) + FileProvider cache-path
+          # 3. Enable REQUEST_INSTALL_PACKAGES + Network/Wi-Fi state + Foreground Service (specialUse for Android 14-17 / ColorOS 14-17) + WakeLock + Battery Optimization Exemption + FileProvider cache-path
           MANIFEST="src-tauri/gen/android/app/src/main/AndroidManifest.xml"
           if [ -f "$MANIFEST" ] && ! grep -q "REQUEST_INSTALL_PACKAGES" "$MANIFEST"; then
-            sed -i 's|<application|<uses-permission android:name="android.permission.ACCESS_NETWORK_STATE" />\n    <uses-permission android:name="android.permission.ACCESS_WIFI_STATE" />\n    <uses-permission android:name="android.permission.CHANGE_NETWORK_STATE" />\n    <uses-permission android:name="android.permission.ACCESS_LOCAL_NETWORK" />\n    <uses-permission android:name="android.permission.USE_LOOPBACK_INTERFACE" />\n    <uses-permission android:name="android.permission.NEARBY_WIFI_DEVICES" android:usesPermissionFlags="neverForLocation" />\n    <uses-permission android:name="android.permission.REQUEST_INSTALL_PACKAGES" />\n    <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />\n    <uses-permission android:name="android.permission.FOREGROUND_SERVICE_DATA_SYNC" />\n    <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />\n    <application|' "$MANIFEST"
+            sed -i 's|<application|<uses-permission android:name="android.permission.ACCESS_NETWORK_STATE" />\n    <uses-permission android:name="android.permission.ACCESS_WIFI_STATE" />\n    <uses-permission android:name="android.permission.CHANGE_NETWORK_STATE" />\n    <uses-permission android:name="android.permission.ACCESS_LOCAL_NETWORK" />\n    <uses-permission android:name="android.permission.USE_LOOPBACK_INTERFACE" />\n    <uses-permission android:name="android.permission.NEARBY_WIFI_DEVICES" android:usesPermissionFlags="neverForLocation" />\n    <uses-permission android:name="android.permission.REQUEST_INSTALL_PACKAGES" />\n    <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />\n    <uses-permission android:name="android.permission.FOREGROUND_SERVICE_DATA_SYNC" />\n    <uses-permission android:name="android.permission.FOREGROUND_SERVICE_SPECIAL_USE" />\n    <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />\n    <uses-permission android:name="android.permission.WAKE_LOCK" />\n    <uses-permission android:name="android.permission.REQUEST_IGNORE_BATTERY_OPTIMIZATIONS" />\n    <application|' "$MANIFEST"
           fi
           if [ -f "$MANIFEST" ] && ! grep -q "SshKeepAliveService" "$MANIFEST"; then
-            sed -i 's|</application>|    <service android:name=".SshKeepAliveService" android:exported="false" android:foregroundServiceType="dataSync" />\n    </application>|' "$MANIFEST"
+            sed -i 's|</application>|    <service android:name=".SshKeepAliveService" android:exported="false" android:foregroundServiceType="specialUse">\n            <property android:name="android.app.PROPERTY_SPECIAL_USE_FGS_SUBTYPE" android:value="Persistent SSH terminal sessions and background AI agent tasks" />\n        </service>\n    </application>|' "$MANIFEST"
           fi
           mkdir -p src-tauri/gen/android/app/src/main/res/xml
           cat > src-tauri/gen/android/app/src/main/res/xml/file_paths.xml <<'EOF'
@@ -305,9 +305,9 @@ jobs:
           EOF
 
           # 4. Create SshKeepAliveService.kt + Patch MainActivity.kt:
-          #    - Foreground service keeps Rust SSH TCP sockets alive when Android app is backgrounded
+          #    - Foreground service (specialUse on API 34+, WakeLock + WifiLock) keeps SSH TCP sockets & background AI/plugin tasks alive across Android 8-17 / ColorOS 14-17
           #    - Native WindowInsets padding so nothing ever overlaps the top status bar
-          #    - ISSHAndroidUpdater & ISSHAndroidKeepAlive JS bridges
+          #    - ISSHAndroidUpdater, ISSHAndroidKeepAlive, ISSHAndroidSystemUI, and generic ISSHAndroidHttp streaming JS bridges
           MAIN_ACT=$(find src-tauri/gen/android/app/src/main/java -name "MainActivity.kt" | head -n 1)
           if [ -n "$MAIN_ACT" ]; then
             PKG_LINE=$(head -n 1 "$MAIN_ACT")
@@ -319,35 +319,104 @@ jobs:
           import android.app.NotificationManager
           import android.app.PendingIntent
           import android.app.Service
+          import android.content.Context
           import android.content.Intent
-          import android.content.pm.ServiceInfo
+          import android.net.wifi.WifiManager
           import android.os.Build
           import android.os.IBinder
+          import android.os.PowerManager
 
           class SshKeepAliveService : Service() {
             companion object {
               const val CHANNEL_ID = "issh_ssh_keepalive"
               const val NOTIF_ID = 1001
               const val EXTRA_COUNT = "session_count"
+              const val EXTRA_TASK_COUNT = "task_count"
+              const val EXTRA_STATUS_TEXT = "status_text"
+              // ServiceInfo.FOREGROUND_SERVICE_TYPE_SPECIAL_USE (API 34+, 0x40000000)
+              private const val FGS_TYPE_SPECIAL_USE = 1073741824
             }
+
+            private var wakeLock: PowerManager.WakeLock? = null
+            private var wifiLock: WifiManager.WifiLock? = null
 
             override fun onBind(intent: Intent?): IBinder? = null
 
             override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
-              val count = intent?.getIntExtra(EXTRA_COUNT, 1) ?: 1
-              if (count <= 0) {
-                stopForeground(STOP_FOREGROUND_REMOVE)
+              val sshCount = intent?.getIntExtra(EXTRA_COUNT, 0) ?: 0
+              val taskCount = intent?.getIntExtra(EXTRA_TASK_COUNT, 0) ?: 0
+              val statusText = intent?.getStringExtra(EXTRA_STATUS_TEXT) ?: ""
+              if (sshCount <= 0 && taskCount <= 0) {
+                releaseLocks()
+                try {
+                  stopForeground(STOP_FOREGROUND_REMOVE)
+                } catch (_: Exception) {}
                 stopSelf()
                 return START_NOT_STICKY
               }
+              acquireLocks()
               ensureChannel()
-              val notif = buildNotification(count)
-              if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-                startForeground(NOTIF_ID, notif, ServiceInfo.FOREGROUND_SERVICE_TYPE_DATA_SYNC)
-              } else {
-                startForeground(NOTIF_ID, notif)
+              val notif = buildNotification(sshCount, taskCount, statusText)
+              try {
+                if (Build.VERSION.SDK_INT >= 34) {
+                  startForeground(NOTIF_ID, notif, FGS_TYPE_SPECIAL_USE)
+                } else {
+                  startForeground(NOTIF_ID, notif)
+                }
+              } catch (_: Exception) {
+                try {
+                  startForeground(NOTIF_ID, notif)
+                } catch (_: Exception) {}
               }
               return START_STICKY
+            }
+
+            override fun onDestroy() {
+              releaseLocks()
+              super.onDestroy()
+            }
+
+            private fun acquireLocks() {
+              try {
+                if (wakeLock == null) {
+                  val pm = getSystemService(Context.POWER_SERVICE) as? PowerManager
+                  wakeLock = pm?.newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, "issh:keepalive")?.apply {
+                    setReferenceCounted(false)
+                  }
+                }
+                if (wakeLock?.isHeld == false) {
+                  // Renew with a safe 12h cap; refreshed automatically on state updates
+                  wakeLock?.acquire(12L * 60L * 60L * 1000L)
+                }
+              } catch (_: Exception) {}
+              try {
+                if (wifiLock == null) {
+                  val wm = applicationContext.getSystemService(Context.WIFI_SERVICE) as? WifiManager
+                  val mode = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                    WifiManager.WIFI_MODE_FULL_LOW_LATENCY
+                  } else {
+                    @Suppress("DEPRECATION")
+                    WifiManager.WIFI_MODE_FULL_HIGH_PERF
+                  }
+                  wifiLock = wm?.createWifiLock(mode, "issh:wifi_keepalive")?.apply {
+                    setReferenceCounted(false)
+                  }
+                }
+                if (wifiLock?.isHeld == false) {
+                  wifiLock?.acquire()
+                }
+              } catch (_: Exception) {}
+            }
+
+            private fun releaseLocks() {
+              try {
+                if (wakeLock?.isHeld == true) wakeLock?.release()
+              } catch (_: Exception) {}
+              wakeLock = null
+              try {
+                if (wifiLock?.isHeld == true) wifiLock?.release()
+              } catch (_: Exception) {}
+              wifiLock = null
             }
 
             private fun ensureChannel() {
@@ -356,10 +425,10 @@ jobs:
                 if (mgr.getNotificationChannel(CHANNEL_ID) == null) {
                   val ch = NotificationChannel(
                     CHANNEL_ID,
-                    "SSH 后台保活",
+                    "SSH 与后台任务保活",
                     NotificationManager.IMPORTANCE_LOW
                   ).apply {
-                    description = "保持 SSH 会话在后台不断连"
+                    description = "保持 SSH 会话与 AI / 后台任务在切后台时不断连"
                     setShowBadge(false)
                   }
                   mgr.createNotificationChannel(ch)
@@ -367,7 +436,7 @@ jobs:
               }
             }
 
-            private fun buildNotification(count: Int): Notification {
+            private fun buildNotification(sshCount: Int, taskCount: Int, customText: String): Notification {
               val openIntent = Intent(this, MainActivity::class.java).apply {
                 flags = Intent.FLAG_ACTIVITY_SINGLE_TOP or Intent.FLAG_ACTIVITY_CLEAR_TOP
               }
@@ -383,11 +452,20 @@ jobs:
                 @Suppress("DEPRECATION")
                 Notification.Builder(this)
               }
+              val text = if (customText.isNotBlank()) {
+                customText
+              } else {
+                val parts = mutableListOf<String>()
+                if (sshCount > 0) parts.add("$sshCount 个 SSH 会话")
+                if (taskCount > 0) parts.add("$taskCount 个后台任务运行中")
+                parts.joinToString(" · ").ifEmpty { "ISSH 后台保活运行中" }
+              }
               return builder
-                .setContentTitle("ISSH")
-                .setContentText("$count 个 ISSH 会话 running")
+                .setContentTitle("ISSH 后台运行中")
+                .setContentText(text)
                 .setSmallIcon(applicationInfo.icon)
                 .setOngoing(true)
+                .setOnlyAlertOnce(true)
                 .setContentIntent(pi)
                 .build()
             }
@@ -398,7 +476,9 @@ jobs:
           import android.app.Notification
           import android.app.NotificationChannel
           import android.app.NotificationManager
+          import android.app.PendingIntent
           import android.content.ClipboardManager
+          import android.content.ComponentName
           import android.content.Context
           import android.content.Intent
           import android.content.pm.PackageManager
@@ -411,6 +491,8 @@ jobs:
           import android.os.Build
           import android.os.Bundle
           import android.os.Environment
+          import android.os.PowerManager
+          import android.provider.Settings
           import android.view.InputDevice
           import android.view.KeyEvent
           import android.view.MotionEvent
@@ -430,8 +512,10 @@ jobs:
           import androidx.core.view.WindowInsetsCompat
           import androidx.core.view.WindowInsetsControllerCompat
           import org.json.JSONObject
+          import java.io.BufferedReader
           import java.io.File
           import java.io.FileOutputStream
+          import java.io.InputStreamReader
           import java.net.HttpURLConnection
           import java.net.URL
 
@@ -439,6 +523,7 @@ jobs:
             private var appWebView: WebView? = null
             private var lastBackPressedAt: Long = 0L
             private var immersiveFullscreen: Boolean = false
+            @Volatile var hasActiveKeepAlive: Boolean = false
             @Volatile private var rdpHardwareCapture: Boolean = false
             @Volatile private var hidePointerCursor: Boolean = false
             private val capturedDownKeys = HashSet<Int>()
@@ -962,6 +1047,26 @@ jobs:
               })
             }
 
+            override fun onPause() {
+              super.onPause()
+              if (hasActiveKeepAlive) {
+                try {
+                  appWebView?.onResume()
+                  appWebView?.resumeTimers()
+                } catch (_: Exception) {}
+              }
+            }
+
+            override fun onStop() {
+              super.onStop()
+              if (hasActiveKeepAlive) {
+                try {
+                  appWebView?.onResume()
+                  appWebView?.resumeTimers()
+                } catch (_: Exception) {}
+              }
+            }
+
             private fun isPermissionKnownBySystem(perm: String): Boolean {
               return try {
                 packageManager.getPermissionInfo(perm, 0)
@@ -986,6 +1091,10 @@ jobs:
                     ContextCompat.checkSelfPermission(this, nearbyPerm) != PackageManager.PERMISSION_GRANTED
                   ) {
                     toRequest.add(nearbyPerm)
+                  }
+                  val notifPerm = "android.permission.POST_NOTIFICATIONS"
+                  if (ContextCompat.checkSelfPermission(this, notifPerm) != PackageManager.PERMISSION_GRANTED) {
+                    toRequest.add(notifPerm)
                   }
                 }
                 if (toRequest.isNotEmpty()) {
@@ -1013,6 +1122,7 @@ jobs:
               webView.addJavascriptInterface(AndroidUpdaterBridge(this, webView), "ISSHAndroidUpdater")
               webView.addJavascriptInterface(AndroidKeepAliveBridge(this), "ISSHAndroidKeepAlive")
               webView.addJavascriptInterface(AndroidSystemUIBridge(this), "ISSHAndroidSystemUI")
+              webView.addJavascriptInterface(AndroidNativeHttpBridge(this, webView), "ISSHAndroidHttp")
               webView.postDelayed({ pushLanNetHandlesToWebView() }, 800L)
             }
 
@@ -1143,14 +1253,26 @@ jobs:
             }
 
             private class AndroidKeepAliveBridge(private val activity: MainActivity) {
+              private val taskChannelId = "issh_task_events"
+              private var taskNotifSeq = 3001
+
               @JavascriptInterface
               fun setActiveSessions(count: Int) {
+                setKeepAliveState(count, 0, "")
+              }
+
+              @JavascriptInterface
+              fun setKeepAliveState(sshCount: Int, taskCount: Int, statusText: String) {
+                val active = sshCount > 0 || taskCount > 0
+                activity.hasActiveKeepAlive = active
                 activity.runOnUiThread {
                   try {
                     val intent = Intent(activity, SshKeepAliveService::class.java).apply {
-                      putExtra(SshKeepAliveService.EXTRA_COUNT, count)
+                      putExtra(SshKeepAliveService.EXTRA_COUNT, sshCount)
+                      putExtra(SshKeepAliveService.EXTRA_TASK_COUNT, taskCount)
+                      putExtra(SshKeepAliveService.EXTRA_STATUS_TEXT, statusText)
                     }
-                    if (count > 0) {
+                    if (active) {
                       if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
                         ContextCompat.startForegroundService(activity, intent)
                       } else {
@@ -1160,9 +1282,289 @@ jobs:
                       activity.stopService(intent)
                     }
                   } catch (_: Exception) {
-                    // Ignore foreground service restriction on background start
+                    // Ignore foreground service restriction if launched purely from background
                   }
                 }
+              }
+
+              @JavascriptInterface
+              fun getKeepAliveStatus(): String {
+                val obj = JSONObject()
+                try {
+                  val pm = activity.getSystemService(Context.POWER_SERVICE) as? PowerManager
+                  val ignoring = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
+                    pm?.isIgnoringBatteryOptimizations(activity.packageName) == true
+                  } else {
+                    true
+                  }
+                  val notifOk = if (Build.VERSION.SDK_INT >= 33) {
+                    ContextCompat.checkSelfPermission(
+                      activity,
+                      "android.permission.POST_NOTIFICATIONS"
+                    ) == PackageManager.PERMISSION_GRANTED
+                  } else {
+                    true
+                  }
+                  obj.put("ignoringBatteryOptimizations", ignoring)
+                  obj.put("notificationsEnabled", notifOk)
+                  obj.put("manufacturer", Build.MANUFACTURER ?: "")
+                  obj.put("model", Build.MODEL ?: "")
+                  obj.put("sdkInt", Build.VERSION.SDK_INT)
+                } catch (_: Exception) {}
+                return obj.toString()
+              }
+
+              @JavascriptInterface
+              fun requestNotificationsPermission() {
+                activity.runOnUiThread {
+                  try {
+                    if (Build.VERSION.SDK_INT >= 33 &&
+                      ContextCompat.checkSelfPermission(
+                        activity,
+                        "android.permission.POST_NOTIFICATIONS"
+                      ) != PackageManager.PERMISSION_GRANTED
+                    ) {
+                      ActivityCompat.requestPermissions(
+                        activity,
+                        arrayOf("android.permission.POST_NOTIFICATIONS"),
+                        2004
+                      )
+                      return@runOnUiThread
+                    }
+                    val intent = Intent(Settings.ACTION_APP_NOTIFICATION_SETTINGS).apply {
+                      putExtra(Settings.EXTRA_APP_PACKAGE, activity.packageName)
+                      addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                    }
+                    activity.startActivity(intent)
+                  } catch (_: Exception) {
+                    openAppDetails()
+                  }
+                }
+              }
+
+              @JavascriptInterface
+              fun requestBatteryExemption() {
+                activity.runOnUiThread {
+                  try {
+                    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
+                      val intent = Intent(Settings.ACTION_REQUEST_IGNORE_BATTERY_OPTIMIZATIONS).apply {
+                        data = Uri.parse("package:${activity.packageName}")
+                      }
+                      activity.startActivity(intent)
+                      return@runOnUiThread
+                    }
+                  } catch (_: Exception) {}
+                  try {
+                    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
+                      activity.startActivity(Intent(Settings.ACTION_IGNORE_BATTERY_OPTIMIZATION_SETTINGS))
+                      return@runOnUiThread
+                    }
+                  } catch (_: Exception) {}
+                  openAppDetails()
+                }
+              }
+
+              @JavascriptInterface
+              fun openOemBackgroundSettings() {
+                activity.runOnUiThread {
+                  val candidates = listOf(
+                    // ColorOS / OPlus (OPPO / OnePlus / Realme — ColorOS 12~17)
+                    ComponentName("com.oplus.battery", "com.oplus.powermanager.fuelgaue.PowerUsageModelActivity"),
+                    ComponentName("com.oplus.battery", "com.oplus.powermanager.fuelgaue.PowerControlActivity"),
+                    ComponentName("com.coloros.oppoguardelf", "com.coloros.powermanager.fuelgaue.PowerUsageModelActivity"),
+                    ComponentName("com.coloros.safecenter", "com.coloros.safecenter.permission.startup.StartupAppListActivity"),
+                    // Xiaomi HyperOS / MIUI
+                    ComponentName("com.miui.securitycenter", "com.miui.permcenter.autostart.AutoStartManagementActivity"),
+                    ComponentName("com.miui.powerkeeper", "com.miui.powerkeeper.ui.HiddenAppsConfigActivity"),
+                    // Huawei / Honor
+                    ComponentName("com.huawei.systemmanager", "com.huawei.systemmanager.startupmgr.ui.StartupNormalAppListActivity"),
+                    // vivo OriginOS
+                    ComponentName("com.iqoo.powersaving", "com.iqoo.powersaving.PowerSavingManagerActivity"),
+                    // Samsung OneUI
+                    ComponentName("com.samsung.android.lool", "com.samsung.android.sm.battery.ui.BatteryActivity")
+                  )
+                  for (cn in candidates) {
+                    try {
+                      val intent = Intent().apply {
+                        component = cn
+                        putExtra("package_name", activity.packageName)
+                        putExtra("package_label", "ISSH")
+                        addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                      }
+                      if (activity.packageManager.resolveActivity(intent, 0) != null) {
+                        activity.startActivity(intent)
+                        return@runOnUiThread
+                      }
+                    } catch (_: Exception) {}
+                  }
+                  openAppDetails()
+                }
+              }
+
+              private fun openAppDetails() {
+                try {
+                  val intent = Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS).apply {
+                    data = Uri.parse("package:${activity.packageName}")
+                    addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                  }
+                  activity.startActivity(intent)
+                } catch (_: Exception) {}
+              }
+
+              @JavascriptInterface
+              fun notifyTaskEvent(title: String, body: String) {
+                activity.runOnUiThread {
+                  try {
+                    val mgr = activity.getSystemService(NotificationManager::class.java) ?: return@runOnUiThread
+                    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                      val ch = NotificationChannel(
+                        taskChannelId,
+                        "ISSH 任务提醒",
+                        NotificationManager.IMPORTANCE_DEFAULT
+                      )
+                      mgr.createNotificationChannel(ch)
+                    }
+                    val openIntent = Intent(activity, MainActivity::class.java).apply {
+                      flags = Intent.FLAG_ACTIVITY_SINGLE_TOP or Intent.FLAG_ACTIVITY_CLEAR_TOP
+                    }
+                    val pi = PendingIntent.getActivity(
+                      activity,
+                      1,
+                      openIntent,
+                      PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
+                    )
+                    val builder = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                      Notification.Builder(activity, taskChannelId)
+                    } else {
+                      @Suppress("DEPRECATION")
+                      Notification.Builder(activity)
+                    }
+                    mgr.notify(
+                      taskNotifSeq++,
+                      builder
+                        .setContentTitle(title)
+                        .setContentText(body)
+                        .setSmallIcon(activity.applicationInfo.icon)
+                        .setAutoCancel(true)
+                        .setContentIntent(pi)
+                        .build()
+                    )
+                  } catch (_: Exception) {}
+                }
+              }
+            }
+
+            /**
+             * Generic background-safe native streaming HTTP bridge (ISSHAndroidHttp).
+             * Runs outside Chromium WebView's suspended network stack so SSE / NDJSON /
+             * Agent / Plugin HTTP calls continue uninterrupted when Android is backgrounded.
+             */
+            private class AndroidNativeHttpBridge(
+              private val activity: MainActivity,
+              private val webView: WebView
+            ) {
+              private val activeConns = java.util.concurrent.ConcurrentHashMap<String, HttpURLConnection>()
+              private val abortedIds = java.util.Collections.newSetFromMap(
+                java.util.concurrent.ConcurrentHashMap<String, Boolean>()
+              )
+
+              private fun emit(reqId: String, type: String, data: String = "", status: Int = 0) {
+                val payload = JSONObject().apply {
+                  put("reqId", reqId)
+                  put("type", type)
+                  put("data", data)
+                  put("status", status)
+                }.toString()
+                activity.runOnUiThread {
+                  try {
+                    webView.evaluateJavascript(
+                      "window.__isshOnAndroidHttpEvent && window.__isshOnAndroidHttpEvent($payload);",
+                      null
+                    )
+                  } catch (_: Exception) {}
+                }
+              }
+
+              @JavascriptInterface
+              fun abortStream(reqId: String) {
+                abortedIds.add(reqId)
+                try {
+                  activeConns.remove(reqId)?.disconnect()
+                } catch (_: Exception) {}
+              }
+
+              @JavascriptInterface
+              fun startStream(
+                reqId: String,
+                method: String,
+                urlStr: String,
+                headersJson: String,
+                body: String
+              ) {
+                Thread {
+                  var conn: HttpURLConnection? = null
+                  try {
+                    conn = (URL(urlStr).openConnection() as HttpURLConnection).apply {
+                      requestMethod = method.ifBlank { "POST" }
+                      connectTimeout = 20_000
+                      readTimeout = 180_000
+                      instanceFollowRedirects = true
+                      doInput = true
+                      if (body.isNotEmpty()) {
+                        doOutput = true
+                      }
+                    }
+                    activeConns[reqId] = conn
+                    if (headersJson.isNotBlank()) {
+                      val hdrObj = JSONObject(headersJson)
+                      val keys = hdrObj.keys()
+                      while (keys.hasNext()) {
+                        val k = keys.next()
+                        conn.setRequestProperty(k, hdrObj.optString(k, ""))
+                      }
+                    }
+                    if (body.isNotEmpty()) {
+                      val bytes = body.toByteArray(Charsets.UTF_8)
+                      conn.setFixedLengthStreamingMode(bytes.size)
+                      conn.outputStream.use { it.write(bytes) }
+                    }
+                    val code = conn.responseCode
+                    if (abortedIds.contains(reqId)) {
+                      emit(reqId, "abort", "", code)
+                      return@Thread
+                    }
+                    if (code !in 200..299) {
+                      val errStream = conn.errorStream ?: conn.inputStream
+                      val errText = errStream?.bufferedReader(Charsets.UTF_8)?.use { it.readText() } ?: ""
+                      emit(reqId, "error", errText.take(600), code)
+                      return@Thread
+                    }
+                    emit(reqId, "open", "", code)
+                    BufferedReader(InputStreamReader(conn.inputStream, Charsets.UTF_8)).use { reader ->
+                      while (!abortedIds.contains(reqId)) {
+                        val line = reader.readLine() ?: break
+                        emit(reqId, "line", line, code)
+                      }
+                    }
+                    if (abortedIds.contains(reqId)) {
+                      emit(reqId, "abort", "", code)
+                    } else {
+                      emit(reqId, "done", "", code)
+                    }
+                  } catch (e: Exception) {
+                    if (abortedIds.contains(reqId)) {
+                      emit(reqId, "abort", "", 0)
+                    } else {
+                      emit(reqId, "error", e.message ?: "Native HTTP stream failed", 0)
+                    }
+                  } finally {
+                    activeConns.remove(reqId)
+                    abortedIds.remove(reqId)
+                    try {
+                      conn?.disconnect()
+                    } catch (_: Exception) {}
+                  }
+                }.start()
               }
             }
 

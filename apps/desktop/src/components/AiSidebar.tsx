@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useRef, useState } from 'react';
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import { createPortal } from 'react-dom';
 import { marked } from 'marked';
 import {
@@ -43,6 +43,10 @@ import type {
   HostConfig,
 } from '@issh/core';
 import type { AppSshTransport } from '../transport';
+import {
+  acquireKeepAliveLease,
+  notifyBackgroundTaskEvent,
+} from '../utils/keepAlive';
 import {
   AGENT_TOOLS,
   PLAN_TOOLS,
@@ -658,6 +662,7 @@ function ToolStepCard({ step }: { step: ToolStepLog }) {
 
 interface AiSidebarProps {
   standalone?: boolean;
+  visible?: boolean;
   activeSessionId: string | null;
   connectedContexts: TerminalSnapshotContext[];
   savedHosts?: HostConfig[];
@@ -674,6 +679,7 @@ interface AiSidebarProps {
 
 export function AiSidebar({
   standalone = false,
+  visible = true,
   activeSessionId,
   connectedContexts,
   savedHosts = [],
@@ -747,6 +753,7 @@ export function AiSidebar({
 
   const abortRef = useRef<AbortController | null>(null);
   const scrollRef = useRef<HTMLDivElement>(null);
+  const stickToBottomRef = useRef(true);
   const skipNextThreadSyncEmitRef = useRef(false);
   const prevRunningRef = useRef(false);
 
@@ -857,12 +864,26 @@ export function AiSidebar({
     };
   }, []);
 
-  useEffect(() => {
-    scrollRef.current?.scrollTo({
-      top: scrollRef.current.scrollHeight,
-      behavior: 'smooth',
-    });
-  }, [activeThread?.messages, pendingApproval]);
+  const scrollToBottomInstant = useCallback(() => {
+    const el = scrollRef.current;
+    if (!el) return;
+    el.scrollTop = el.scrollHeight;
+  }, []);
+
+  // 打开 AI 面板或切换对话线程时直接定位到底部（无从顶到底的滚动动画）
+  useLayoutEffect(() => {
+    if (!visible) return;
+    stickToBottomRef.current = true;
+    scrollToBottomInstant();
+    const rafId = window.requestAnimationFrame(scrollToBottomInstant);
+    return () => window.cancelAnimationFrame(rafId);
+  }, [visible, activeThread?.id, scrollToBottomInstant]);
+
+  // 新消息/流式输出/审批卡片到来时，仅当用户处于底部时瞬时贴底（避免打断用户上翻看历史）
+  useLayoutEffect(() => {
+    if (!visible || !stickToBottomRef.current) return;
+    scrollToBottomInstant();
+  }, [visible, activeThread?.messages, pendingApproval, scrollToBottomInstant]);
 
   // Close popovers on Escape or clicking anywhere outside
   useEffect(() => {
@@ -1108,6 +1129,10 @@ export function AiSidebar({
     }
 
     return new Promise((resolve) => {
+      notifyBackgroundTaskEvent(
+        'ISSH AI 等待确认',
+        `操作 ${toolName}（${targetLabel}）需要你的确认才能继续执行`
+      );
       setPendingApproval({
         toolName,
         targetLabel,
@@ -1126,6 +1151,7 @@ export function AiSidebar({
   const handleSend = async () => {
     const text = input.trim();
     if (!text || running) return;
+    stickToBottomRef.current = true;
     if (
       !activeProvider.apiKey.trim() &&
       !activeProvider.baseUrl.includes('localhost') &&
@@ -1153,6 +1179,7 @@ export function AiSidebar({
 
     setInput('');
     setRunning(true);
+    const releaseKeepAlive = acquireKeepAliveLease('ai-agent', 'AI 任务运行中');
     const abort = new AbortController();
     abortRef.current = abort;
 
@@ -1432,6 +1459,10 @@ export function AiSidebar({
           }
         }
       }
+      notifyBackgroundTaskEvent(
+        'ISSH AI 任务已完成',
+        (finalAssistantText || 'AI 已完成本轮回复').replace(/\s+/g, ' ').slice(0, 80)
+      );
       if (shouldSummarizeTitle) {
         const { provider: titleProvider } = resolveAssistedReviewerProvider(settings);
         void generateThreadTitle(titleProvider, text, finalAssistantText).then((summary) => {
@@ -1448,6 +1479,7 @@ export function AiSidebar({
     } catch (err) {
       if ((err as Error).name !== 'AbortError') {
         const errMsg = err instanceof Error ? err.message : String(err);
+        notifyBackgroundTaskEvent('ISSH AI 任务中断', errMsg.slice(0, 80));
         updateActiveMessages((prev) =>
           prev.map((m) =>
             m.id === assistantId
@@ -1462,6 +1494,7 @@ export function AiSidebar({
         );
       }
     } finally {
+      releaseKeepAlive();
       setRunning(false);
       setPendingApproval(null);
       abortRef.current = null;
@@ -1699,7 +1732,16 @@ export function AiSidebar({
       </header>
 
       {/* Chat Stream */}
-      <div ref={scrollRef} className="min-h-0 flex-1 space-y-3 overflow-y-auto p-3.5">
+      <div
+        ref={scrollRef}
+        onScroll={(e) => {
+          const el = e.currentTarget;
+          if (el.clientHeight <= 0) return;
+          stickToBottomRef.current =
+            el.scrollHeight - el.scrollTop - el.clientHeight <= 48;
+        }}
+        className="min-h-0 flex-1 space-y-3 overflow-y-auto p-3.5"
+      >
         {activeThread.messages.length === 0 ? (
           <div className="flex h-full flex-col items-center justify-center gap-2.5 px-4 text-center">
             <div className="flex h-10 w-10 items-center justify-center rounded-2xl bg-violet-500/15 text-violet-400">
